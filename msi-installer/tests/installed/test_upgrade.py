@@ -5,7 +5,6 @@ A separate file, run after `test_lifecycle.py`: the upgrade refuses a machine wi
 module fixture keeps Hole installed until its last test.
 """
 
-import hashlib
 import json
 import os
 import shutil
@@ -15,13 +14,13 @@ from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
-from member import ADMINISTRATORS_SID, UnelevatedMember
-from rich.console import Console
+from member import ADMINISTRATORS_SID, signed_in_person
+from releases import release_asset_url, released_asset
 from support import (
     BIN_DIR,
-    BRIDGE_LOG,
     CLI_LOG,
     INSTALL_DIR,
+    NO_LAUNCH,
     OTHER_DIR,
     RESTART_MANAGER_DISABLED,
     RESTART_MANAGER_PROPERTY,
@@ -48,7 +47,7 @@ from support import gsudo_environment, msi_path, service_registered  # noqa: F40
 from windows_installer import installed_hole_product_codes, msi_product_code, set_msi_property
 
 import msi_installer
-from conftest import NS, REPO_ROOT, WXS_PATH, find_package
+from conftest import NS, WXS_PATH, find_package
 
 pytestmark = pytest.mark.system_wide
 
@@ -113,22 +112,13 @@ def test_upgrade_over_a_running_bridge(msi_path: Path, previous_hole: str):
 CHANGE_RIGHTS = Path(__file__).with_name("change_rights.py")
 
 # A release whose installer had a folder choice. It stays this one: later installers have none.
-CHOOSABLE_FOLDER_RELEASE = (
-    "https://github.com/bindreams/hole/releases/download/releases%2Fhole%2Fv0.7.1/hole-0.7.1-windows-amd64.msi"
-)
+CHOOSABLE_FOLDER_RELEASE = release_asset_url("0.7.1", "windows-amd64.msi")
 CHOOSABLE_FOLDER_SHA256 = "51337a58f3f4b2fa92d288ea2e425ba71cfb3850a50fbd1c9254bc476192e0bb"
-
-# An app started from the other folder would stay running: the run's own kill does not look there.
-NO_LAUNCH = "SUPPRESS_LAUNCH=1"
 
 
 @pytest.fixture(scope="module")
 def choosable_folder_msi() -> Path:
-    cached = REPO_ROOT / ".cache" / "installer-e2e" / CHOOSABLE_FOLDER_RELEASE.rsplit("/", 1)[1]
-    if not cached.is_file() or hashlib.sha256(cached.read_bytes()).hexdigest() != CHOOSABLE_FOLDER_SHA256:
-        cached.parent.mkdir(parents=True, exist_ok=True)
-        msi_installer._download_file(CHOOSABLE_FOLDER_RELEASE, cached, CHOOSABLE_FOLDER_SHA256, Console(stderr=True))
-    return cached
+    return released_asset(CHOOSABLE_FOLDER_RELEASE, CHOOSABLE_FOLDER_SHA256)
 
 
 @pytest.fixture
@@ -182,10 +172,8 @@ def rights_of_the_unelevated_person(paths: list[Path], environment: dict[str, st
     It is asked about the person's own scratch folder too: were they refused there, the other answers would show
     nothing.
     """
-    scratch = log_dir() / "install-folder"
-    shutil.rmtree(scratch, ignore_errors=True)
-    scratch.mkdir(parents=True)
-    person = UnelevatedMember(take_log_baseline(BRIDGE_LOG), environment, scratch)
+    person = signed_in_person("install-folder", environment)
+    scratch = person.scratch
     record = person.recorded_command(Path(sys.executable), str(CHANGE_RIGHTS), str(scratch), *map(str, paths))
     assert record["exit_code"] == 0, f"change_rights.py failed: {record}"
     assert ADMINISTRATORS_SID not in record["enabled_group_sids"], "the child is still an administrator"
@@ -227,6 +215,7 @@ def test_upgrade_moves_an_install_to_program_files(
         uninstall_log=log_dir() / f"{stem}-uninstall.log",
         restart_manager=RestartManager.OFF,
         installed_later=[msi_path],
+        # An app started from the other folder would stay running: the run's own kill does not look there.
         install_properties=(*folder_properties(other_folder), NO_LAUNCH),
     ):
         assert service_image() == other_folder / "bin" / "hole.exe", "the release ignored the folder it was given"

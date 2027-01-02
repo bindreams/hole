@@ -96,6 +96,34 @@ fn read_refuses_a_fifo_at_the_name_and_does_not_block() {
     assert_eq!(Refusal::from_error(&err), Some(&Refusal::NotRegular));
 }
 
+/// A second name takes nothing from a file: its owner wrote what is in it.
+#[cfg(unix)]
+#[skuld::test]
+fn read_of_owner_reads_that_accounts_file_alone() {
+    use crate::dir::Refusal;
+    use std::os::unix::fs::MetadataExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("status.json");
+    std::fs::write(&file, b"line").unwrap();
+    std::fs::hard_link(&file, tmp.path().join("second")).unwrap();
+    plant_file_symlink(&file, &tmp.path().join("link"));
+    std::fs::create_dir(tmp.path().join("folder")).unwrap();
+    let owner = std::fs::metadata(&file).unwrap().uid();
+    let dir = ReadDir::open(tmp.path()).unwrap();
+
+    for (file, uid, expected) in [
+        ("status.json", owner, Ok(b"line".to_vec())),
+        ("second", owner, Ok(b"line".to_vec())),
+        ("status.json", owner + 1, Err(Some(Refusal::ForeignFile))),
+        ("link", owner, Err(Some(Refusal::Symlink))),
+        ("folder", owner, Err(Some(Refusal::NotRegular))),
+    ] {
+        let read = dir.read_of_owner(&name(file), uid);
+        let read = read.map_err(|e| Refusal::from_error(&e).copied());
+        assert_eq!(read, expected, "{file} of {uid}");
+    }
+}
+
 #[skuld::test]
 fn a_file_open_for_reading_does_not_block_a_replace_of_it() {
     // A reader that shares delete, as `std::fs::read` does: the store of a versioned file replaces the

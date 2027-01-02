@@ -16,6 +16,19 @@ fn service_description_is_set() {
     assert!(!SERVICE_DESCRIPTION.is_empty());
 }
 
+/// galoshes unpacks into the folder this names, and the kill switch lets out what is there.
+#[skuld::test]
+fn the_service_source_is_beside_the_bridge_with_the_accounts_own_local_app_data() {
+    use crate::proxy::{BridgeExe, PluginSource};
+    match service_plugin_source() {
+        PluginSource::InstallDir {
+            exe: BridgeExe::Running,
+            runtime_dir: Some(dir),
+        } => assert_eq!(dir, PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[skuld::test]
 fn stop_pending_status_carries_the_phase_checkpoint_and_hint() {
     use crate::service_stop::StopPhase;
@@ -304,11 +317,8 @@ fn sweep_recheck_admits_an_indeterminate_marker_path() {
 #[skuld::test]
 fn shutdown_reason_treats_an_indeterminate_marker_as_a_process_exit_not_a_user_stop() {
     // Reporting CutoverRestart here would misattribute the shutdown to an
-    // update cutover that never happened; reporting UserStopped would wrongly
-    // move the target to `Off` on a plain machine shutdown. `ProcessExiting`
-    // leaves the target unchanged either way, so an indeterminate marker
-    // reads the same as an absent one: a clean exit, not a disarm-or-drop
-    // decision either kind of stop would make.
+    // update cutover that never happened: an indeterminate marker
+    // reads the same as an absent one: a clean exit.
     use crate::target::SessionEvent;
     let base = tempfile::tempdir().unwrap();
     let dir = unprobeable_log_dir(base.path());
@@ -405,10 +415,34 @@ fn the_registered_service_runs_the_bridge_as_local_system_whatever_its_start_typ
                 "--log-dir",
                 "logs",
                 "--state-dir",
-                "state"
+                "state",
+                "--chown-dirs"
             ],
             "{start:?}"
         );
+    }
+}
+
+#[skuld::test]
+fn a_service_that_could_not_repair_its_folder_exits_with_the_systems_error() {
+    use crate::own_folders::service::ServiceFolder;
+    use crate::own_folders::Reason;
+    let not_repaired = |error| ServiceFolderError {
+        folder: ServiceFolder::Root,
+        reason: Reason::NotTaken {
+            path: "hole".into(),
+            error,
+        },
+    };
+    let denied = ::windows::core::Error::from(::windows::Win32::Foundation::ERROR_ACCESS_DENIED.to_hresult());
+    let table: [(Box<dyn std::error::Error>, u32); 4] = [
+        (not_repaired(denied.into()).into(), 5),
+        (not_repaired(std::io::Error::from_raw_os_error(32)).into(), 32),
+        (not_repaired(std::io::Error::other("no code")).into(), 1),
+        (std::io::Error::from_raw_os_error(5).into(), 1),
+    ];
+    for (error, code) in table {
+        assert_eq!(exit_code_of(&*error), code, "{error}");
     }
 }
 

@@ -162,7 +162,6 @@ async fn run(interrupts: &mut Interrupts) -> Result<ExitCode> {
     let gui_bin = repo_root.join("target").join("debug").join(bin_name);
     let socket_path = std::env::temp_dir().join("hole-dev.sock");
     let state_dir = std::env::temp_dir().join("hole-dev").join("state");
-    std::fs::create_dir_all(&state_dir).context("creating bridge state dir")?;
 
     // 4. Leaked-vite preflight: vite uses strictPort ==================================================================
     if port_in_use(VITE_PORT).await {
@@ -340,6 +339,7 @@ async fn startup_and_supervise(
         &bridge_bin.to_string_lossy(),
         &socket_path.to_string_lossy(),
         &state_dir.to_string_lossy(),
+        &run_dir.to_string_lossy(),
         &ready.notify_arg(),
     );
     let mut cmd = Command::new();

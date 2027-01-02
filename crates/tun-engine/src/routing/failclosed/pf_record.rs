@@ -25,6 +25,7 @@ use crate::error::RoutingError;
 
 /// A persisted pf cover record, which names the `pfctl -E` token it holds.
 pub trait PfRecord: VersionedState + Clone {
+    /// Empty when the record names none.
     fn pf_token(&self) -> &str;
 }
 
@@ -44,7 +45,7 @@ impl<T: PfRecord> StateFile<T> {
             StateFile::Absent => Ok(None),
             StateFile::Unreadable => Err(unread_record()),
             StateFile::Unusable { pf_token } => Ok(pf_token.as_deref()),
-            StateFile::Present(record) => Ok(Some(record.pf_token())),
+            StateFile::Present(record) => Ok(Some(record.pf_token()).filter(|token| !token.is_empty())),
         }
     }
 }

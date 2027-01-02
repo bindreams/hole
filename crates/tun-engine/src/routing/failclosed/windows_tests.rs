@@ -2,16 +2,77 @@ use super::*;
 use std::net::IpAddr;
 
 use super::super::clearance_tests::pairs;
+use super::keys::{
+    appid_filter_guid, APPID_SLOTS, FILTER_GUIDS, LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS, LOCKDOWN_FILTER_GUIDS,
+};
+use crate::link::LINK_MESSAGES;
 use crate::GLOBAL_NET_STATE;
 
-// GUID-only views of the swept key lists. The production lists carry each
-// key's `KeyLifetime` (see `SweptKey`); the tests below are about GUID set
-// membership and disjointness, which the lifetime does not bear on.
+/// The keys that "Lockdown off" deletes in every release from 0.3.0 on, as their sources have them.
+const DELETED_BY_EVERY_RELEASE: [u128; 20] = [
+    0x216a841b_f264_4047_8881_39f24b4d6dce,
+    0x4d9cd0a2_c48f_40cf_8225_89ce3f8a1376,
+    0x04216435_0209_4b16_95c4_41f7c26af397,
+    0x316261ca_7bd2_4949_a64b_08f6ddd66519,
+    0x38bea56b_116b_4df8_8cac_280ef661d248,
+    0xf733418b_a1c8_4365_85b5_d5ce8810b144,
+    0x4710d661_94cb_4fc7_ab52_f03f75774d3e,
+    0x20af67ac_58ec_41e6_a49d_6fd2ed55c184,
+    0xfcd09bee_0a6a_7bb7_de78_f59dcf653693,
+    0xda582b53_9a85_b667_c519_e80db74ab67e,
+    0x2f10387e_8f54_4f82_91ca_44aa862d945e,
+    0xd766a20f_050a_4c40_8de3_33bf259b7e34,
+    // The slots for programs, IPv4 and IPv6 of each.
+    0xf611568d_6af6_4127_8600_2d3239500000,
+    0xf611568d_6af6_4127_8600_2d3239500001,
+    0xf611568d_6af6_4127_8600_2d3239500100,
+    0xf611568d_6af6_4127_8600_2d3239500101,
+    0xf611568d_6af6_4127_8600_2d3239500200,
+    0xf611568d_6af6_4127_8600_2d3239500201,
+    0xf611568d_6af6_4127_8600_2d3239500300,
+    0xf611568d_6af6_4127_8600_2d3239500301,
+];
+
+/// The keys that releases up to 0.7.2 do not have and so leave behind, all of them permits: packets of
+/// multicast over loopback (IPv4, IPv6), connects and packets of each of [`LINK_MESSAGES`], connects of multicast over
+/// loopback. A build
+/// finds its predecessor's filters by them.
+const LEFT_BY_OLDER_RELEASES: [u128; 16] = [
+    0x36df8ae8_47f6_4448_9a36_570a8a8fa736,
+    0xf39c2d10_5e0b_442e_a349_3002265d14d7,
+    0x3fe94af4_26e2_4581_8de6_6c3c242b300c,
+    0x33d22aa7_b959_4457_8666_250872d43fa3,
+    0x753c16cb_a834_486f_8b31_82db989cedfb,
+    0x6f9e5fe1_0d41_4da7_adff_9926f9a18ca5,
+    0x845614c2_501a_4ef8_9e18_f0b2a30ea984,
+    0xdf489308_5d6a_4e24_8384_84d095b26b1c,
+    0x82ada48a_12a2_4424_8f33_4e55f177a051,
+    0x4a4ca059_564e_4dda_a4b9_fbd3bd5a6998,
+    0x4789d958_2280_45df_b7fe_5147ce77c545,
+    0x85502f56_a845_4c71_abab_240a9a3ce360,
+    0xb847074d_6e3a_4a5f_a44f_4f73388f2603,
+    0xed39c887_3512_479f_8402_ff9f9dc39d5f,
+    0x05384119_6e03_48ce_b14d_ec5c16ab7cf0,
+    0xe811a9de_a95e_4642_bf13_2566b070d773,
+];
+
+fn guids(keys: &[Key]) -> Vec<GUID> {
+    keys.iter().map(|key| key.guid()).collect()
+}
 fn swept_lockdown_guids() -> Vec<GUID> {
-    swept_lockdown_keys().into_iter().map(|k| k.guid).collect()
+    guids(&lockdown_keys())
 }
 fn swept_transient_guids() -> Vec<GUID> {
-    swept_transient_keys().into_iter().map(|k| k.guid).collect()
+    guids(&transient_keys())
+}
+
+/// What a sweep of both covers deletes.
+fn swept_keys() -> Vec<SweptKey> {
+    lockdown_keys()
+        .into_iter()
+        .chain(transient_keys())
+        .map(SweptKey::from)
+        .collect()
 }
 
 fn v4() -> IpAddr {
@@ -335,16 +396,41 @@ fn resolver_permit_guid_matches_its_own_ip_family() {
 fn luid() -> u64 {
     0x0000_0006_0000_0000 // a representative NET_LUID value
 }
-fn plugin_path() -> std::path::PathBuf {
-    std::path::PathBuf::from(r"C:\Program Files\Hole\ex-ray.exe")
+
+/// This program, and one beside it that is not there.
+fn programs() -> ProgramIds {
+    let this = std::env::current_exe().unwrap();
+    let other = this.with_file_name("not-there.exe");
+    ProgramIds::of(&OwnPrograms::of_files(vec![this, other])).expect("two programs")
 }
-fn bridge_path() -> std::path::PathBuf {
-    std::path::PathBuf::from(r"C:\Program Files\Hole\hole.exe")
+
+fn program_permits(spec: &CoverSpec) -> Vec<(GUID, Layer, ProgramIds)> {
+    let filters = spec.filters.iter();
+    filters
+        .filter_map(|f| match &f.condition {
+            Condition::Programs(programs) => Some((f.guid, f.layer, programs.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A filter that names no program would let every one out.
+#[skuld::test]
+fn a_cover_for_no_programs_has_no_program_permit() {
+    let spec = build_lockdown_spec(v4(), luid(), None);
+    assert_eq!(program_permits(&spec), []);
+    for slot in (0..3).flat_map(|slot| [appid_filter_guid(slot, false), appid_filter_guid(slot, true)]) {
+        assert!(spec.filters.iter().all(|f| f.guid != slot), "{slot:?}");
+        assert!(
+            guids(&spec.pre_delete).contains(&slot),
+            "{slot:?} of the cover before it stays"
+        );
+    }
 }
 
 #[skuld::test]
 fn lockdown_spec_permits_loopback_tun_appids_and_server_then_blocks() {
-    let s = build_lockdown_spec(v4(), luid(), &[plugin_path(), bridge_path()]);
+    let s = build_lockdown_spec(v4(), luid(), Some(&programs()));
     // loopback on all four ALE layers (CONNECT + RECV_ACCEPT) by the deterministic
     // address-range matcher — see spec_permits_loopback_on_all_four_ale_layers for
     // why the accept side matters and why the flag is unreliable.
@@ -368,13 +454,14 @@ fn lockdown_spec_permits_loopback_tun_appids_and_server_then_blocks() {
         .filter(|f| f.action == Action::Permit && matches!(f.condition, Condition::LocalInterface(l) if l == luid()))
         .count();
     assert_eq!(tun, 2, "TUN LUID permit on V4 and V6");
-    // one AppId permit per binary, on both layers
-    let appids = s
-        .filters
-        .iter()
-        .filter(|f| f.action == Action::Permit && matches!(f.condition, Condition::AppId(_)))
-        .count();
-    assert_eq!(appids, 4, "two binaries x V4+V6");
+    assert_eq!(
+        program_permits(&s),
+        [
+            (appid_filter_guid(0, false), Layer::ConnectV4, programs()),
+            (appid_filter_guid(0, true), Layer::ConnectV6, programs()),
+        ],
+        "one permit for all programs on V4 and on V6"
+    );
     // server permit, on the v4 layer only
     let server: Vec<_> = s
         .filters
@@ -401,9 +488,76 @@ fn lockdown_spec_permits_loopback_tun_appids_and_server_then_blocks() {
 }
 
 #[skuld::test]
+fn lockdown_spec_lets_loopback_and_the_messages_of_the_link_out_and_no_other_multicast() {
+    use Action::{Block, Permit};
+    use Layer::{ConnectV4, ConnectV6, PacketV4, PacketV6};
+    let messages: Vec<(u8, u16)> = LINK_MESSAGES.iter().map(|m| (m.protocol, m.from)).collect();
+    assert_eq!(
+        messages,
+        [(58, 133), (58, 135), (58, 136), (58, 143), (17, 546), (17, 68)]
+    );
+    let link = |index: usize| Condition::Link(LINK_MESSAGES[index]);
+
+    for server in [v4(), v6()] {
+        let spec = build_lockdown_spec(server, luid(), Some(&programs()));
+        let held: Vec<_> = LEFT_BY_OLDER_RELEASES
+            .into_iter()
+            .chain([
+                0xf611568d_6af6_4127_8600_2d3239500300,
+                0xf611568d_6af6_4127_8600_2d3239500301,
+            ])
+            .map(|key| {
+                let mut with_key = spec.filters.iter().filter(|f| f.guid.to_u128() == key);
+                let f = with_key.next().unwrap_or_else(|| panic!("key {key:x} names no filter"));
+                assert!(with_key.next().is_none(), "key {key:x} names two filters");
+                (f.layer, f.action, f.condition.clone())
+            })
+            .collect();
+        assert_eq!(
+            held,
+            [
+                (PacketV4, Permit, Condition::LoopbackGroup(Stage::Packet, Family::V4)),
+                (PacketV6, Permit, Condition::LoopbackGroup(Stage::Packet, Family::V6)),
+                (ConnectV6, Permit, link(0)),
+                (PacketV6, Permit, link(0)),
+                (ConnectV6, Permit, link(1)),
+                (PacketV6, Permit, link(1)),
+                (ConnectV6, Permit, link(2)),
+                (PacketV6, Permit, link(2)),
+                (ConnectV6, Permit, link(3)),
+                (PacketV6, Permit, link(3)),
+                (ConnectV6, Permit, link(4)),
+                (PacketV6, Permit, link(4)),
+                (ConnectV4, Permit, link(5)),
+                (PacketV4, Permit, link(5)),
+                (ConnectV4, Permit, Condition::LoopbackGroup(Stage::Connect, Family::V4)),
+                (ConnectV6, Permit, Condition::LoopbackGroup(Stage::Connect, Family::V6)),
+                (PacketV4, Block, Condition::Group),
+                (PacketV6, Block, Condition::Group),
+            ]
+        );
+    }
+}
+
+#[skuld::test]
+fn every_persistent_block_of_the_lockdown_cover_has_a_key_that_every_release_deletes() {
+    // A block under any other key would stay, in force at every boot, once an older release is installed over this one.
+    for server in [v4(), v6()] {
+        let stranded: Vec<(GUID, Layer)> = build_lockdown_spec(server, luid(), Some(&programs()))
+            .filters
+            .iter()
+            .filter(|f| f.action == Action::Block && f.lifetime == FilterLifetime::PERSISTENT)
+            .filter(|f| !DELETED_BY_EVERY_RELEASE.contains(&f.guid.to_u128()))
+            .map(|f| (f.guid, f.layer))
+            .collect();
+        assert_eq!(stranded, [], "blocks that an older release leaves in force");
+    }
+}
+
+#[skuld::test]
 fn lockdown_spec_permits_outweigh_block() {
     // Weight-only arbitration in one sublayer (see the const assert above).
-    let s = build_lockdown_spec(v6(), luid(), &[plugin_path()]);
+    let s = build_lockdown_spec(v6(), luid(), Some(&programs()));
     for f in &s.filters {
         match f.action {
             Action::Permit => assert_eq!(f.weight, PERMIT_WEIGHT),
@@ -414,7 +568,7 @@ fn lockdown_spec_permits_outweigh_block() {
 
 #[skuld::test]
 fn lockdown_spec_uses_distinct_guids_from_transient_cover() {
-    let lock = build_lockdown_spec(v4(), luid(), &[plugin_path()]);
+    let lock = build_lockdown_spec(v4(), luid(), Some(&programs()));
     let cover = build_cover_spec(v4(), Some(resolver_v4()));
     let lock_guids: std::collections::HashSet<_> = lock.filters.iter().map(|f| f.guid).collect();
     let cover_guids: std::collections::HashSet<_> = cover.filters.iter().map(|f| f.guid).collect();
@@ -429,7 +583,7 @@ fn lockdown_spec_uses_distinct_guids_from_transient_cover() {
 
 #[skuld::test]
 fn lockdown_spec_v6_server_lands_on_v6_layer() {
-    let s = build_lockdown_spec(v6(), luid(), &[plugin_path()]);
+    let s = build_lockdown_spec(v6(), luid(), Some(&programs()));
     let server: Vec<_> = s
         .filters
         .iter()
@@ -446,7 +600,7 @@ fn lockdown_spec_blockall_has_boottime_twins() {
     // both a Persistent AND a Boottime block, the latter keyed on the fixed
     // LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS pair (see kill-switch-windows.md,
     // "The boot window").
-    let s = build_lockdown_spec(v4(), luid(), &[plugin_path()]);
+    let s = build_lockdown_spec(v4(), luid(), Some(&programs()));
     let blocks: Vec<_> = s.filters.iter().filter(|f| f.action == Action::Block).collect();
 
     for (layer, boottime_guid) in [
@@ -469,16 +623,12 @@ fn lockdown_spec_blockall_has_boottime_twins() {
 
 #[skuld::test]
 fn every_lockdown_filter_is_swept_under_the_lifetime_it_is_installed_with() {
-    // The invariant, stated over the two lists that could disagree. `build_lockdown_spec` stamps a WFP lifetime flag on
-    // an object; `swept_lockdown_keys` records what a delete of that object's key proves. A filter added
-    // `FWPM_FILTER_FLAG_BOOTTIME` whose key is swept as `Persistent` makes `release_all` report a proof of removal it
-    // never observed, and the MSI deletes `hole.exe` on the strength of it. One `LOCKDOWN_BOOTTIME_TWINS` entry feeds
-    // both sites for the twins; this asserts it for every lockdown filter, including the App-ID ones, whose two lists
-    // are built independently.
-    let spec = build_lockdown_spec(v4(), luid(), &[plugin_path()]);
-    let swept: std::collections::HashMap<GUID, FilterLifetime> = swept_lockdown_keys()
+    // A filter added `FWPM_FILTER_FLAG_BOOTTIME` whose key is swept as `Persistent` makes `release_all` report a proof of
+    // removal it never observed, and the MSI deletes `hole.exe` on the strength of it.
+    let spec = build_lockdown_spec(v4(), luid(), Some(&programs()));
+    let swept: std::collections::HashMap<GUID, FilterLifetime> = lockdown_keys()
         .into_iter()
-        .map(|k| (k.guid, k.lifetime))
+        .map(|key| (key.guid(), key.lifetime()))
         .collect();
     for f in &spec.filters {
         let sweep_lifetime = swept
@@ -498,9 +648,9 @@ fn every_transient_filter_is_swept_under_the_lifetime_it_is_installed_with() {
     // which is exactly why it needs the guard: nothing else would notice one
     // arriving on only one of the two lists.
     let spec = build_cover_spec(v4(), Some(resolver_v4()));
-    let swept: std::collections::HashMap<GUID, FilterLifetime> = swept_transient_keys()
+    let swept: std::collections::HashMap<GUID, FilterLifetime> = transient_keys()
         .into_iter()
-        .map(|k| (k.guid, k.lifetime))
+        .map(|key| (key.guid(), key.lifetime()))
         .collect();
     for f in &spec.filters {
         let sweep_lifetime = swept
@@ -520,7 +670,7 @@ fn lockdown_spec_permits_are_never_boottime() {
     // runtime-discovered values that would be stale pre-BFE, and a boot-time loopback/App-ID
     // permit has no hand-off to its persistent counterpart). See kill-switch-windows.md,
     // "The boot window".
-    let s = build_lockdown_spec(v4(), luid(), &[plugin_path()]);
+    let s = build_lockdown_spec(v4(), luid(), Some(&programs()));
     for f in s.filters.iter().filter(|f| f.action == Action::Permit) {
         assert_eq!(
             f.lifetime,
@@ -537,7 +687,7 @@ fn lockdown_spec_permits_are_never_boottime() {
 #[skuld::test]
 fn all_swept_guids_cover_both_covers() {
     // The lockdown sweep must iterate every fixed lockdown GUID plus the
-    // per-binary App-ID GUIDs so an intent-OFF leftover is fully cleaned.
+    // App-ID GUIDs so an intent-OFF leftover is fully cleaned.
     let swept = swept_lockdown_guids();
     for g in LOCKDOWN_FILTER_GUIDS {
         assert!(swept.contains(&g), "lockdown GUID {g:?} must be swept");
@@ -545,7 +695,10 @@ fn all_swept_guids_cover_both_covers() {
     for g in LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS {
         assert!(swept.contains(&g), "boot-time block-all GUID {g:?} must be swept");
     }
-    for i in 0..MAX_APPID_BINARIES {
+    for g in LEFT_BY_OLDER_RELEASES.map(GUID::from_u128) {
+        assert!(swept.contains(&g), "permit {g:?} must be swept");
+    }
+    for i in 0..APPID_SLOTS {
         assert!(swept.contains(&appid_filter_guid(i, false)));
         assert!(swept.contains(&appid_filter_guid(i, true)));
     }
@@ -577,92 +730,6 @@ fn all_swept_guids_are_mutually_distinct() {
 }
 
 #[skuld::test]
-fn adopt_deletes_volatile_permits() {
-    // Adopt keeps the host fail-closed but drops the VOLATILE permits — the
-    // TUN-LUID pair (LUID dead after teardown) AND the server-IP pair (the
-    // server changes between connects). Both are re-added fresh by the next
-    // connect's engage with current values. The fail-closed floor (block-all,
-    // loopback, App-ID) stays in force.
-    let adopt = adopt_delete_guids();
-    assert_eq!(adopt.len(), 4, "TUN V4/V6 + server V4/V6");
-    for &i in &LOCKDOWN_TUN_GUID_INDICES {
-        assert!(
-            adopt.contains(&LOCKDOWN_FILTER_GUIDS[i]),
-            "Adopt must delete the TUN permit at index {i}"
-        );
-    }
-    for &i in &LOCKDOWN_SERVER_GUID_INDICES {
-        assert!(
-            adopt.contains(&LOCKDOWN_FILTER_GUIDS[i]),
-            "Adopt must delete the server permit at index {i}"
-        );
-    }
-    // It must NOT delete the fail-closed floor: block-all or loopback.
-    assert!(
-        !adopt.contains(&LOCKDOWN_FILTER_GUIDS[6]),
-        "Adopt must NOT delete block-all V4"
-    );
-    assert!(
-        !adopt.contains(&LOCKDOWN_FILTER_GUIDS[7]),
-        "Adopt must NOT delete block-all V6"
-    );
-    assert!(
-        !adopt.contains(&LOCKDOWN_FILTER_GUIDS[0]),
-        "Adopt must NOT delete loopback CONNECT V4"
-    );
-    assert!(
-        !adopt.contains(&LOCKDOWN_FILTER_GUIDS[1]),
-        "Adopt must NOT delete loopback CONNECT V6"
-    );
-    assert!(
-        !adopt.contains(&LOCKDOWN_FILTER_GUIDS[8]),
-        "Adopt must NOT delete loopback RECV_ACCEPT V4 (fail-closed floor)"
-    );
-    assert!(
-        !adopt.contains(&LOCKDOWN_FILTER_GUIDS[9]),
-        "Adopt must NOT delete loopback RECV_ACCEPT V6 (fail-closed floor)"
-    );
-}
-
-#[skuld::test]
-fn adopt_drops_server_permit_so_reengage_can_update_it() {
-    // Regression: keeping the fixed-GUID server permit across an Adopt left a
-    // stale IP permitted — the next engage to a different server hits
-    // FWP_E_ALREADY_EXISTS (treated as success) and never updates the address.
-    // Adopt must drop the server GUIDs (so engage re-adds fresh) while keeping
-    // the floor (block-all + loopback + App-ID), which must survive untouched.
-    let adopt: std::collections::HashSet<GUID> = adopt_delete_guids().into_iter().collect();
-
-    // Server permits MUST be in the Adopt-delete set.
-    assert!(adopt.contains(&LOCKDOWN_FILTER_GUIDS[4]), "server V4 must be dropped");
-    assert!(adopt.contains(&LOCKDOWN_FILTER_GUIDS[5]), "server V6 must be dropped");
-
-    // The fail-closed floor MUST NOT be in the Adopt-delete set.
-    assert!(!adopt.contains(&LOCKDOWN_FILTER_GUIDS[6]), "block-all V4 stays");
-    assert!(!adopt.contains(&LOCKDOWN_FILTER_GUIDS[7]), "block-all V6 stays");
-    assert!(!adopt.contains(&LOCKDOWN_FILTER_GUIDS[0]), "loopback CONNECT V4 stays");
-    assert!(!adopt.contains(&LOCKDOWN_FILTER_GUIDS[1]), "loopback CONNECT V6 stays");
-    assert!(
-        !adopt.contains(&LOCKDOWN_FILTER_GUIDS[8]),
-        "loopback RECV_ACCEPT V4 stays"
-    );
-    assert!(
-        !adopt.contains(&LOCKDOWN_FILTER_GUIDS[9]),
-        "loopback RECV_ACCEPT V6 stays"
-    );
-    for i in 0..MAX_APPID_BINARIES {
-        assert!(
-            !adopt.contains(&appid_filter_guid(i, false)),
-            "App-ID floor stays (V4 #{i})"
-        );
-        assert!(
-            !adopt.contains(&appid_filter_guid(i, true)),
-            "App-ID floor stays (V6 #{i})"
-        );
-    }
-}
-
-#[skuld::test]
 fn both_specs_permit_loopback_recv_accept_by_address_range() {
     // The accept-side permits must land on the RECV_ACCEPT layers (not a second
     // CONNECT permit) AND match by the deterministic address range, not the
@@ -673,7 +740,7 @@ fn both_specs_permit_loopback_recv_accept_by_address_range() {
     // V4 range on RecvAcceptV4, V6 range on RecvAcceptV6.
     for s in [
         build_cover_spec(v4(), None),
-        build_lockdown_spec(v4(), luid(), &[plugin_path()]),
+        build_lockdown_spec(v4(), luid(), Some(&programs())),
     ] {
         assert!(
             s.filters.iter().any(|f| f.layer == Layer::RecvAcceptV4
@@ -740,7 +807,7 @@ fn every_emitted_filter_guid_is_in_its_sweep_set() {
             );
         }
         let swept: std::collections::HashSet<GUID> = swept_lockdown_guids().into_iter().collect();
-        let lock = build_lockdown_spec(ip, luid(), &[plugin_path(), bridge_path()]);
+        let lock = build_lockdown_spec(ip, luid(), Some(&programs()));
         for f in &lock.filters {
             assert!(
                 swept.contains(&f.guid),
@@ -762,7 +829,7 @@ fn both_specs_permit_loopback_by_address_range_at_connect() {
     // matches deterministically: 127.0.0.0/8 on CONNECT V4, ::1/128 on CONNECT V6.
     for s in [
         build_cover_spec(v4(), None),
-        build_lockdown_spec(v4(), luid(), &[plugin_path()]),
+        build_lockdown_spec(v4(), luid(), Some(&programs())),
     ] {
         let v4_net = s.filters.iter().any(|f| {
             f.layer == Layer::ConnectV4
@@ -829,7 +896,7 @@ fn new_loopbacknet_guids_are_in_their_sweep_floors_and_distinct() {
         );
     }
     let swept: std::collections::HashSet<GUID> = swept_lockdown_guids().into_iter().collect();
-    let lock = build_lockdown_spec(v4(), luid(), &[plugin_path()]);
+    let lock = build_lockdown_spec(v4(), luid(), Some(&programs()));
     for f in lock
         .filters
         .iter()
@@ -883,7 +950,6 @@ fn release_all_first_delete_failure_reports_the_first_real_error_and_inspects_ev
 
 fn key(label: &'static str, lifetime: FilterLifetime) -> SweptKey {
     SweptKey {
-        guid: GUID::from_u128(0x0000_0000_0000_0000_0000_0000_0000_0001),
         label: label.into(),
         lifetime,
         role: KeyRole::Plain,
@@ -910,9 +976,8 @@ pub(super) fn swept(label: &'static str, code: u32) -> (SweptKey, u32) {
 /// its own store at this one, and the twins — which BFE never re-adds —
 /// answer empty.
 pub(super) fn sweep_answering(code: u32, sibling_code: u32) -> Vec<(SweptKey, u32)> {
-    swept_lockdown_keys()
+    swept_keys()
         .into_iter()
-        .chain(swept_transient_keys())
         .map(|k| {
             let answer = if k.role == KeyRole::BootTimeSibling {
                 sibling_code
@@ -957,10 +1022,8 @@ fn a_code_that_is_neither_success_nor_not_found_is_a_failure_not_a_removal() {
 
 // `disengage_lockdown`'s fail-loud verdict ----------------------------------------------------------------------------
 //
-// `hole bridge unlock` flips the persisted kill-switch intent off ONLY on this
-// function's success (`cutover::unlock_with`). An `Ok` over a host it did not
-// unlock leaves the cover engaged with the intent reading "off" — egress
-// blocked and nothing left that will reconcile it.
+// An `Ok` over a host it did not open says that egress is free while the cover
+// is still engaged.
 
 #[skuld::test]
 fn a_refused_delete_fails_the_disengage_instead_of_reporting_success() {
@@ -1062,6 +1125,7 @@ fn release_verdict_over(lockdown_code: u32, transient_code: u32) -> SweepOutcome
 fn a_release_all_whose_lockdown_deletes_failed_still_releases_the_transient_kind() {
     let outcome = release_verdict_over(ACCESS_DENIED, ERROR_SUCCESS.0);
     assert_eq!(outcome.released(), [CoverKind::Transient]);
+    assert_eq!(outcome.failed_kinds(), [CoverKind::Lockdown]);
     assert!(outcome.into_result().is_err(), "the failure still travels");
 }
 
@@ -1069,12 +1133,15 @@ fn a_release_all_whose_lockdown_deletes_failed_still_releases_the_transient_kind
 fn a_release_all_whose_transient_deletes_failed_still_releases_the_lockdown_kind() {
     let outcome = release_verdict_over(ERROR_SUCCESS.0, ACCESS_DENIED);
     assert_eq!(outcome.released(), [CoverKind::Lockdown]);
+    assert_eq!(outcome.failed_kinds(), [CoverKind::Transient]);
     assert!(outcome.into_result().is_err(), "the failure still travels");
 }
 
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
 fn a_release_all_whose_deletes_failed_for_both_kinds_releases_neither() {
-    assert_eq!(release_verdict_over(ACCESS_DENIED, ACCESS_DENIED).released(), []);
+    let outcome = release_verdict_over(ACCESS_DENIED, ACCESS_DENIED);
+    assert_eq!(outcome.released(), []);
+    assert_eq!(outcome.failed_kinds(), [CoverKind::Lockdown, CoverKind::Transient]);
 }
 
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
@@ -1088,6 +1155,7 @@ fn a_release_all_that_found_nothing_to_delete_releases_both_kinds() {
 fn a_release_all_that_could_not_reach_the_firewall_releases_neither_kind() {
     let outcome = sweep_unreachable(0x8032_0001, ArmingWitness::Unset, RELEASE_ALL_UNREACHABLE);
     assert_eq!(outcome.released(), []);
+    assert_eq!(outcome.failed_kinds(), [CoverKind::Transient, CoverKind::Lockdown]);
     let err = outcome.into_result().expect_err("engine open failure");
     assert!(format!("{err}").contains("so nothing could have been deleted"), "{err}");
 }
@@ -1114,11 +1182,10 @@ fn a_disengage_releases_the_lockdown_kind_only_when_every_delete_held() {
     );
 }
 
-// What `bridge unlock` hands back -------------------------------------------------------------------------------------
+// What a disengage hands back -----------------------------------------------------------------------------------------
 //
-// `disengage_lockdown` returns a `Clearance`, not a bare `Ok`: `unlock` exists so there is no next engage.
-// `cutover::unlock_with` writes the intent OFF in the statement after it, and the pre-delete that would clear the key
-// runs only from `engage_lockdown`, which an off intent prevents. So the verdict has to travel.
+// `disengage_lockdown` returns a `Clearance`, not a bare `Ok`: the pre-delete that would clear an unproven key runs only
+// from `engage_lockdown`, which an off intent prevents. So the verdict has to travel.
 
 #[skuld::test]
 fn a_disengage_that_found_nothing_still_reports_what_it_could_not_prove() {
@@ -1172,7 +1239,7 @@ fn a_disengage_that_failed_still_carries_the_sibling_it_already_removed() {
     let mut swept = sweep_answering(FWP_E_FILTER_NOT_FOUND_DWORD, ERROR_SUCCESS.0);
     let denied = swept
         .iter_mut()
-        .find(|(k, _)| k.label == "lockdown app-id filter")
+        .find(|(k, _)| k.label == "App-ID permit V4")
         .expect("the lockdown sweep list carries App-ID permits");
     // ERROR_ACCESS_DENIED: the unelevated run, or a DACL on one filter.
     denied.1 = 5;
@@ -1197,7 +1264,7 @@ fn a_disengage_that_failed_still_carries_the_sibling_it_already_removed() {
     // caller here is the failure itself, which names the same filter.
     assert_eq!(
         pairs(outcome.clearance().leftover_keys()),
-        [TWINS[0], TWINS[1], ("lockdown app-id filter", KeyRole::Plain),],
+        [TWINS[0], TWINS[1], ("App-ID permit V4", KeyRole::Plain),],
         "the set carries the twins the sweep could not prove AND the permit it could not delete"
     );
     assert_eq!(
@@ -1273,9 +1340,8 @@ fn a_not_found_sweep_proves_every_key_but_the_boot_time_twins() {
     // boot-time key's runtime object exists only between kernel start and BFE start, so on every boot where
     // `release_all` actually runs it answers empty whether or not a policy record survives behind it. Reporting that as
     // proof is what would let `RemoveFiles` delete `hole.exe` over a live boot-window block.
-    let swept: Vec<(SweptKey, u32)> = swept_lockdown_keys()
+    let swept: Vec<(SweptKey, u32)> = swept_keys()
         .into_iter()
-        .chain(swept_transient_keys())
         .map(|k| (k, FWP_E_FILTER_NOT_FOUND_DWORD))
         .collect();
     let clearance = Clearance::from_observations(&observations(&swept), ArmingWitness::Unset);
@@ -1294,11 +1360,7 @@ fn a_sweep_that_watched_the_twins_go_proves_the_whole_list_empty() {
     // unproven, the twins included, under the purge assumption on `KeyLifetime::BootTime` that
     // `boottime_privileged_tests` measures the delete removing the live object for. The silence is about keys this
     // sweep watched being deleted, not about keys nobody measured.
-    let swept: Vec<(SweptKey, u32)> = swept_lockdown_keys()
-        .into_iter()
-        .chain(swept_transient_keys())
-        .map(|k| (k, ERROR_SUCCESS.0))
-        .collect();
+    let swept: Vec<(SweptKey, u32)> = swept_keys().into_iter().map(|k| (k, ERROR_SUCCESS.0)).collect();
     let clearance = Clearance::from_observations(&observations(&swept), ArmingWitness::Unset);
     assert!(
         clearance.is_proven(),
@@ -1317,70 +1379,40 @@ fn a_sweep_that_watched_the_twins_go_proves_the_whole_list_empty() {
 // Which key vouches for a twin ========================================================================================
 
 #[skuld::test]
-fn each_twin_names_the_persistent_block_all_it_copies() {
-    // A twin cannot report on itself — its object is not live on the boot a
-    // sweep runs — so `KeyRole::BootTimeSibling` makes some other key answer
-    // "could a record exist here at all". That key has to be the PERSISTENT
-    // half of the same rule, and nothing else: it is added in the same
-    // transaction, never without the twin, and BFE re-adds it every boot.
-    let spec = build_lockdown_spec(v4(), luid(), &[plugin_path()]);
-    assert_eq!(
-        LOCKDOWN_BOOTTIME_TWINS.iter().map(|t| t.sibling).collect::<Vec<_>>(),
-        vec![LOCKDOWN_FILTER_GUIDS[6], LOCKDOWN_FILTER_GUIDS[7]],
-        "the siblings must be the persistent block-all pair"
-    );
-    for twin in LOCKDOWN_BOOTTIME_TWINS.iter() {
-        let sibling = spec
-            .filters
-            .iter()
-            .find(|f| f.guid == twin.sibling)
-            .unwrap_or_else(|| panic!("twin {:?} names a sibling no engage installs", twin.guid));
-        assert_eq!(
-            sibling.lifetime,
-            FilterLifetime::PERSISTENT,
-            "a boot-time sibling would answer empty on the same boots the twin does, vouching for \
-             nothing"
-        );
-        assert_eq!(sibling.action, Action::Block, "the twin copies a BLOCK, not a permit");
-        assert_eq!(
-            sibling.layer, twin.layer,
-            "the two halves of one rule cover the same layer"
-        );
-        assert!(
-            !spec.pre_delete.contains(&twin.sibling),
-            "the sibling is the live floor — an engage that dropped it would also destroy the only \
-             evidence a later sweep has about {:?}",
-            twin.guid
-        );
-    }
-}
-
-#[skuld::test]
-fn the_sweep_marks_exactly_the_twins_siblings_and_nothing_else() {
-    let marked: Vec<GUID> = swept_lockdown_keys()
+fn what_vouches_for_a_twin_is_the_persistent_block_all_it_copies() {
+    // A twin cannot report on itself, since its object is not live on the boot a sweep runs, so
+    // `KeyRole::BootTimeSibling` makes some other key answer "could a record exist here at all". That key has to be the
+    // PERSISTENT half of the same rule: it is added in the same transaction, never without the twin, and BFE re-adds it
+    // every boot.
+    let spec = build_lockdown_spec(v4(), luid(), Some(&programs()));
+    let with_key = |guid: GUID| {
+        let filter = spec.filters.iter().find(|f| f.guid == guid);
+        filter.unwrap_or_else(|| panic!("no engage installs {guid:?}"))
+    };
+    let siblings: Vec<Key> = lockdown_keys()
         .into_iter()
-        .filter(|k| k.role == KeyRole::BootTimeSibling)
-        .map(|k| k.guid)
+        .filter(|key| key.role() == KeyRole::BootTimeSibling)
         .collect();
     assert_eq!(
-        marked,
-        vec![LOCKDOWN_FILTER_GUIDS[6], LOCKDOWN_FILTER_GUIDS[7]],
+        guids(&siblings),
+        [LOCKDOWN_FILTER_GUIDS[6], LOCKDOWN_FILTER_GUIDS[7]],
         "only the persistent block-all pair vouches for a twin"
     );
-    // The twin itself vouches for nothing: its own empty answer is the thing
-    // in question, and marking it would make it prove itself.
-    for k in swept_lockdown_keys() {
-        if LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS.contains(&k.guid) {
-            assert_eq!(k.role, KeyRole::Plain, "a twin must not vouch for itself");
+    for (sibling, twin) in siblings.iter().zip(LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS) {
+        let (persistent, twin) = (with_key(sibling.guid()), with_key(twin));
+        assert_eq!(persistent.lifetime, FilterLifetime::PERSISTENT);
+        assert_eq!(twin.lifetime, FilterLifetime::BOOT_TIME);
+        for half in [persistent, twin] {
+            assert_eq!((half.action, &half.condition), (Action::Block, &Condition::Any));
         }
+        assert_eq!(persistent.layer, twin.layer, "the two halves of one rule");
+        assert!(
+            !spec.pre_delete.contains(sibling),
+            "an engage that dropped the live floor would destroy the only evidence a later sweep has about its twin"
+        );
     }
-    // The transient cover has no boot-time half, so none of its keys is
-    // evidence about one — a stranded transient cover on a host that never
-    // armed the kill switch must not make the report fire.
-    assert!(
-        swept_transient_keys().iter().all(|k| k.role == KeyRole::Plain),
-        "no transient key vouches for a boot-time twin"
-    );
+    // A stranded transient cover on a host that never armed the kill switch must not make the report fire.
+    assert!(transient_keys().iter().all(|key| key.role() == KeyRole::Plain));
 }
 
 #[skuld::test]
@@ -1429,9 +1461,9 @@ fn every_boot_time_filter_belongs_to_a_spec_that_fails_on_a_stale_key() {
     // property neither of those two states. Every spec both builders can
     // produce, so a future boot-time filter in either one has to land here.
     let specs = [
-        build_lockdown_spec(v4(), luid(), &[]),
-        build_lockdown_spec(v4(), luid(), &[plugin_path(), bridge_path()]),
-        build_lockdown_spec(v6(), luid(), &[plugin_path()]),
+        build_lockdown_spec(v4(), luid(), None),
+        build_lockdown_spec(v4(), luid(), Some(&programs())),
+        build_lockdown_spec(v6(), luid(), Some(&programs())),
         build_cover_spec(v4(), None),
         build_cover_spec(v4(), Some(resolver_v4())),
         build_cover_spec(v6(), Some(resolver_v6())),
@@ -1469,28 +1501,6 @@ fn every_boot_time_filter_belongs_to_a_spec_that_fails_on_a_stale_key() {
         boot_time_filters > 0,
         "no spec produced a boot-time filter, so the assertion above never ran"
     );
-}
-
-#[skuld::test]
-fn adopt_does_not_delete_the_address_range_loopback_floor() {
-    // The address-range loopback permits are floor, not volatile: Adopt must keep
-    // them (only the TUN-LUID + server-IP pairs are dropped). adopt_delete_guids
-    // is keyed on the [2,3] / [4,5] indices, which the appended GUIDs do not touch.
-    let adopt: std::collections::HashSet<GUID> = adopt_delete_guids().into_iter().collect();
-    let lock = build_lockdown_spec(v4(), luid(), &[plugin_path()]);
-    for f in lock
-        .filters
-        .iter()
-        .filter(|f| matches!(f.condition, Condition::LoopbackNet(_)))
-    {
-        assert!(
-            !adopt.contains(&f.guid),
-            "Adopt must NOT delete the address-range loopback floor {:?}",
-            f.guid
-        );
-    }
-    // Adopt still drops exactly the four volatile permits — unchanged by this fix.
-    assert_eq!(adopt.len(), 4, "adopt_delete_guids unchanged: TUN V4/V6 + server V4/V6");
 }
 
 // Cover presence ======================================================================================================
@@ -1540,194 +1550,219 @@ fn an_access_denied_code_is_never_absent() {
     );
 }
 
-#[skuld::test]
-fn an_interrupted_sweep_still_reads_as_live() {
-    // The sweeps loop delete-by-key with every return code discarded, so a
-    // sweep killed part-way (say after index 6, leaving block-all V6) survives
-    // a reboot as a PARTIAL cover. One found GUID is enough to report Live —
-    // otherwise that partial cover would answer Absent forever.
-    let nf = FWP_E_FILTER_NOT_FOUND_DWORD;
-    let mut codes = vec![nf; swept_lockdown_guids().len()];
-    for i in 0..codes.len() {
-        let mut one = codes.clone();
-        one[i] = ERROR_SUCCESS.0;
-        assert_eq!(
-            classify_presence(true, &one),
-            CoverPresence::Live,
-            "a single surviving filter at index {i} must read as Live"
-        );
+/// What the firewall answers for a key when it holds the filters of `held` and no others.
+fn holding(held: &[GUID]) -> impl Fn(&GUID) -> u32 + use<'_> {
+    |guid| {
+        if held.contains(guid) {
+            ERROR_SUCCESS.0
+        } else {
+            FWP_E_FILTER_NOT_FOUND_DWORD
+        }
     }
-    codes[0] = ERROR_SUCCESS.0;
-    assert_eq!(classify_presence(true, &codes), CoverPresence::Live);
+}
+
+fn presence(read: impl FnMut(&GUID) -> u32) -> CoverPresence {
+    presence_of_the_lockdown_cover(read).0
 }
 
 #[skuld::test]
-fn presence_probes_every_swept_lockdown_guid() {
-    // `lockdown_cover_presence` iterates exactly `swept_lockdown_guids()` — the
-    // same set the sweeps delete — so no residue the sweep would remove can
-    // hide from the probe.
-    let probed = swept_lockdown_guids();
-    assert_eq!(
-        probed.len(),
-        LOCKDOWN_FILTER_GUIDS.len() + LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS.len() + MAX_APPID_BINARIES * 2,
-        "the probe must cover the fixed lockdown GUIDs, the boot-time block-all pair, \
-         and every App-ID slot"
-    );
-    assert!(
-        probed.contains(&LOCKDOWN_FILTER_GUIDS[6]),
-        "block-all V4 must be probed"
-    );
-    assert!(
-        probed.contains(&LOCKDOWN_FILTER_GUIDS[7]),
-        "block-all V6 must be probed"
-    );
-    assert!(
-        probed.contains(&LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS[0]),
-        "boot-time block-all V4 must be probed"
-    );
-    assert!(
-        probed.contains(&LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS[1]),
-        "boot-time block-all V6 must be probed"
-    );
-    for i in 0..MAX_APPID_BINARIES {
-        assert!(probed.contains(&appid_filter_guid(i, false)), "App-ID slot {i} V4");
-        assert!(probed.contains(&appid_filter_guid(i, true)), "App-ID slot {i} V6");
+fn an_interrupted_sweep_still_reads_as_live() {
+    // A sweep killed part-way survives a reboot as a PARTIAL cover. One filter under a key that every release deletes is
+    // enough to report Live, or that partial cover would answer Absent forever.
+    let proving = DELETED_BY_EVERY_RELEASE
+        .map(GUID::from_u128)
+        .into_iter()
+        .chain(LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS);
+    for guid in proving {
+        assert_eq!(presence(holding(&[guid])), CoverPresence::Live, "{guid:?} alone");
     }
+}
+
+/// The permits an older release left behind when it lifted the cover, on a computer where nothing blocks.
+#[skuld::test]
+fn permits_alone_are_no_cover_under_any_recorded_intent() {
+    use crate::routing::failclosed::lockdown_state::Intent;
+    use crate::routing::{decide_cover_recovery, CoverRecovery};
+    let left = LEFT_BY_OLDER_RELEASES.map(GUID::from_u128);
+
+    let found = presence(holding(&left));
+    assert_eq!(found, CoverPresence::Absent);
+    for intent in [Intent::On, Intent::Off, Intent::Unset, Intent::Unreadable] {
+        let decision = decide_cover_recovery(intent, found);
+        assert_eq!(
+            (decision.action, decision.record_intent_on),
+            (CoverRecovery::Noop, false),
+            "{intent:?}"
+        );
+    }
+}
+
+#[skuld::test]
+fn a_start_removes_the_permits_of_a_lifted_cover_and_no_others() {
+    let left = LEFT_BY_OLDER_RELEASES.map(GUID::from_u128);
+    let removal = |read: &dyn Fn(&GUID) -> u32| {
+        let mut deleted: Vec<GUID> = Vec::new();
+        let removed = remove_leftover_permits(read, |guid| {
+            deleted.push(*guid);
+            read(guid)
+        })
+        .expect("no delete is refused");
+        deleted.sort_by_key(|guid| guid.to_u128());
+        (removed.len(), deleted)
+    };
+    let mut all = left.to_vec();
+    all.sort_by_key(|guid| guid.to_u128());
+
+    assert_eq!(removal(&holding(&left)), (16, all.clone()), "permits alone");
+    assert_eq!(removal(&holding(&left[..3])), (3, all.clone()), "some of them");
+    assert_eq!(removal(&holding(&[])), (0, all), "a clean computer");
+    // They belong to the cover that stands, be it a residue, or to one that could not be read.
+    for guid in DELETED_BY_EVERY_RELEASE
+        .map(GUID::from_u128)
+        .into_iter()
+        .chain(LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS)
+    {
+        let with_one_more = [&left[..], &[guid]].concat();
+        assert_eq!(removal(&holding(&with_one_more)), (0, vec![]), "beside {guid:?}");
+        let unreadable = |asked: &GUID| match *asked == guid {
+            true => ERROR_ACCESS_DENIED_DWORD,
+            false => holding(&left)(asked),
+        };
+        assert_eq!(removal(&unreadable), (0, vec![]), "{guid:?} cannot be read");
+    }
+}
+
+#[skuld::test]
+fn a_refused_removal_of_a_leftover_permit_is_an_error_that_names_it() {
+    let left = LEFT_BY_OLDER_RELEASES.map(GUID::from_u128);
+    let refused = remove_leftover_permits(holding(&left), |_| ERROR_ACCESS_DENIED_DWORD);
+    let error = refused.expect_err("the delete was refused").to_string();
+    assert!(
+        error.contains("lockdown loopback multicast permit (connect) V4"),
+        "{error}"
+    );
+}
+
+#[skuld::test]
+fn presence_asks_for_every_swept_key_that_every_release_deletes_and_no_other() {
+    let mut asked = Vec::new();
+    presence(|guid| {
+        asked.push(*guid);
+        FWP_E_FILTER_NOT_FOUND_DWORD
+    });
+    asked.sort_by_key(|guid| guid.to_u128());
+    let mut expected: Vec<GUID> = DELETED_BY_EVERY_RELEASE.map(GUID::from_u128).to_vec();
+    expected.extend(LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS);
+    expected.sort_by_key(|guid| guid.to_u128());
+    assert_eq!(asked, expected);
 }
 
 // engage-time volatile-permit refresh =================================================================================
 
 #[skuld::test]
-fn engage_lockdown_refreshes_the_volatile_permits() {
-    // The refresh lives at ENGAGE, not at recovery: `ok_or_exists` treats a
-    // re-add of a fixed-key filter as success, so without a delete first the
-    // stale TUN LUID and the previous server IP would survive a reconnect.
-    let spec = build_lockdown_spec(v4(), luid(), &[plugin_path(), bridge_path()]);
-    // Pinned as literals, not as `lockdown_pre_delete_guids()`: comparing the spec against the expression
-    // `build_lockdown_spec` builds it from is a tautology that cannot fail.
+fn engage_lockdown_replaces_all_but_the_floor() {
+    // `ok_or_exists` treats a re-add of a fixed-key filter as success, so without a delete first the stale TUN LUID, the
+    // previous server IP, the path of the program before an update, a twin spent by its boot and a link permit that
+    // another release meant differently would survive a reconnect. The keys that are left in place are spelled out.
+    let floor = [0, 1, 6, 7, 8, 9, 10, 11].map(|i| GUID::from_u128(DELETED_BY_EVERY_RELEASE[i]));
+    let spec = build_lockdown_spec(v4(), luid(), Some(&programs()));
+    let replaced = guids(&spec.pre_delete);
+    for guid in swept_lockdown_guids() {
+        assert_eq!(replaced.contains(&guid), !floor.contains(&guid), "{guid:?}");
+    }
+    assert_eq!(replaced.len() + floor.len(), swept_lockdown_guids().len());
+
+    // What is deleted and not added back: the server of the other family, and the permits that older releases have for
+    // one program each.
+    let added: Vec<GUID> = spec.filters.iter().map(|f| f.guid).collect();
+    let gone: Vec<GUID> = replaced.into_iter().filter(|guid| !added.contains(guid)).collect();
     assert_eq!(
-        spec.pre_delete,
-        vec![
-            LOCKDOWN_FILTER_GUIDS[2], // TUN V4
-            LOCKDOWN_FILTER_GUIDS[3], // TUN V6
-            LOCKDOWN_FILTER_GUIDS[4], // server V4
-            LOCKDOWN_FILTER_GUIDS[5], // server V6
-            appid_filter_guid(0, false),
-            appid_filter_guid(0, true),
+        gone,
+        [
+            GUID::from_u128(DELETED_BY_EVERY_RELEASE[5]),
             appid_filter_guid(1, false),
             appid_filter_guid(1, true),
             appid_filter_guid(2, false),
             appid_filter_guid(2, true),
-            appid_filter_guid(3, false),
-            appid_filter_guid(3, true),
-            LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS[0],
-            LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS[1],
-        ],
-        "engage must drop exactly the runtime-valued permits — the TUN pair, BOTH server-family \
-         permits and EVERY App-ID slot — plus the boot-time twins, before adding anything"
-    );
-
-    // Every deleted key is either re-added with this attempt's fresh values
-    // (the TUN pair, and the server permit for THIS family) or deliberately
-    // left deleted (the other family's stale server permit).
-    let added: std::collections::HashSet<GUID> = spec.filters.iter().map(|f| f.guid).collect();
-    for &i in &LOCKDOWN_TUN_GUID_INDICES {
-        assert!(
-            added.contains(&LOCKDOWN_FILTER_GUIDS[i]),
-            "the TUN permit at index {i} must be re-added fresh after the delete"
-        );
-    }
-    assert!(
-        added.contains(&LOCKDOWN_FILTER_GUIDS[4]),
-        "a v4 server must have its v4 permit re-added"
-    );
-    assert!(
-        !added.contains(&LOCKDOWN_FILTER_GUIDS[5]),
-        "the other family's server permit stays deleted, not re-added stale"
-    );
-
-    // The fail-closed floor is never dropped by an engage either.
-    for guid in [
-        LOCKDOWN_FILTER_GUIDS[6],
-        LOCKDOWN_FILTER_GUIDS[7],
-        LOCKDOWN_FILTER_GUIDS[0],
-        LOCKDOWN_FILTER_GUIDS[1],
-        LOCKDOWN_FILTER_GUIDS[8],
-        LOCKDOWN_FILTER_GUIDS[9],
-    ] {
-        assert!(
-            !spec.pre_delete.contains(&guid),
-            "engage must not delete the fail-closed floor {guid:?}"
-        );
-    }
-    // The App-ID slots are the opposite case, and the reason is the same one
-    // that puts the TUN and server permits here: the key is derived from the
-    // SLOT INDEX, the value is a process image path, and an update-cutover
-    // reuses a slot's key with a new path. Leaving that to `ok_or_exists` kept
-    // the pre-update `hole.exe` permitted and blocked the running one, under a
-    // cover reporting success. Every slot is
-    // dropped, including the ones this engage will not re-add — a config that
-    // loses its plugin shortens `app_ids`, and the vacated slot's permit would
-    // otherwise stand for a binary this bridge no longer runs.
-    for i in 0..MAX_APPID_BINARIES {
-        assert!(
-            spec.pre_delete.contains(&appid_filter_guid(i, false)),
-            "App-ID slot {i} V4 must be dropped before the adds"
-        );
-        assert!(
-            spec.pre_delete.contains(&appid_filter_guid(i, true)),
-            "App-ID slot {i} V6 must be dropped before the adds"
-        );
-    }
-    assert!(
-        added.contains(&appid_filter_guid(0, false)) && added.contains(&appid_filter_guid(1, false)),
-        "the slots in use must be re-added with this engage's paths"
-    );
-    assert!(
-        !added.contains(&appid_filter_guid(2, false)),
-        "an unused slot stays deleted, not re-added stale"
+        ]
     );
 }
 
+/// A refresh knows neither the server nor the tunnel, and it must not open the floor. What it deletes it puts back,
+/// except the permits that older releases have for one program each.
 #[skuld::test]
-fn engage_lockdown_rearms_the_boottime_twins_rather_than_leaving_them_to_ok_or_exists() {
-    // The twins carry FIXED keys, like the volatile permits and unlike nothing
-    // else in the floor — but a boot-time filter is SPENT by the boot it
-    // covered, and Microsoft's pages disagree on what "spent" leaves behind.
-    // Under the "removed" reading (`FwpmFilterAdd0`, "Object Management") a
-    // plain add is enough. Under the "disabled" reading ("Basic Operation",
-    // twice) the object survives with its key occupied, so the add returns
-    // FWP_E_ALREADY_EXISTS, `ok_or_exists` reports Ok, and every engage after
-    // the first re-arms nothing: the kill switch would cover one boot and then
-    // silently stop. This PR refuses to adjudicate that disagreement, so it has
-    // to be right under both — which means the keys must be pre-deleted.
-    let spec = build_lockdown_spec(v4(), luid(), &[plugin_path(), bridge_path()]);
-    for g in LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS {
-        assert!(
-            spec.pre_delete.contains(&g),
-            "the boot-time twin {g:?} must be deleted before it is re-added, or a second engage \
-             in one boot short-circuits on FWP_E_ALREADY_EXISTS and re-arms nothing"
+fn a_refresh_replaces_the_programs_and_the_link_filters_of_the_families_it_is_for() {
+    let engaged = build_lockdown_spec(v4(), luid(), Some(&programs())).filters;
+    let left_alone = DELETED_BY_EVERY_RELEASE[..12].iter().map(|key| GUID::from_u128(*key));
+    let left_alone: Vec<GUID> = left_alone.chain(LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS).collect();
+    for families in [&[][..], &[Family::V4], &[Family::V6], &Family::ALL] {
+        let replaced = engaged
+            .iter()
+            .filter(|f| families.contains(&family_of(f.layer)) && !left_alone.contains(&f.guid));
+        let spec = build_refresh_spec(families, &programs());
+        assert_eq!(
+            spec.filters.iter().map(|f| format!("{f:?}")).collect::<Vec<_>>(),
+            replaced.map(|f| format!("{f:?}")).collect::<Vec<_>>(),
+            "{families:?}"
         );
-    }
 
-    // A pre-delete only helps if the same engage adds the key back — otherwise
-    // it is a disarm, not a re-arm.
-    let added: std::collections::HashSet<GUID> = spec.filters.iter().map(|f| f.guid).collect();
-    for g in LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS {
-        assert!(
-            added.contains(&g),
-            "the boot-time twin {g:?} must be re-added by the same engage that deletes it"
-        );
+        let older = [(1, Family::V4), (1, Family::V6), (2, Family::V4), (2, Family::V6)];
+        let older = older.into_iter().filter(|(_, family)| families.contains(family));
+        let older = older.map(|(slot, family)| appid_filter_guid(slot, family == Family::V6));
+        let expected: std::collections::HashSet<GUID> = spec.filters.iter().map(|f| f.guid).chain(older).collect();
+        let deleted: std::collections::HashSet<GUID> = guids(&spec.pre_delete).into_iter().collect();
+        assert_eq!(deleted, expected, "{families:?}");
+        assert_eq!(spec.stale_key, StaleKeyPolicy::Fail);
     }
+}
 
-    // The PERSISTENT block-all is live and enforcing right now; a refresh must
-    // never drop the floor, not even inside a transaction.
-    for guid in [LOCKDOWN_FILTER_GUIDS[6], LOCKDOWN_FILTER_GUIDS[7]] {
-        assert!(
-            !spec.pre_delete.contains(&guid),
-            "the persistent block-all {guid:?} stays in force across a refresh"
-        );
+fn family_of(layer: Layer) -> Family {
+    match layer {
+        Layer::ConnectV4 | Layer::RecvAcceptV4 | Layer::PacketV4 => Family::V4,
+        Layer::ConnectV6 | Layer::RecvAcceptV6 | Layer::PacketV6 => Family::V6,
     }
+}
+
+/// Without a block the filters would stand with nothing to open, and a refresh that cannot tell must not pass for one
+/// that found none.
+#[skuld::test]
+fn a_refresh_is_for_the_families_whose_block_all_stands() {
+    const DENIED: u32 = ERROR_ACCESS_DENIED_DWORD;
+    const ABSENT: u32 = FWP_E_FILTER_NOT_FOUND_DWORD;
+    let blocked = |v4: u32, v6: u32| {
+        blocked_families(|guid| match guid.to_u128() {
+            key if key == DELETED_BY_EVERY_RELEASE[6] => v4,
+            key if key == DELETED_BY_EVERY_RELEASE[7] => v6,
+            key => panic!("it read {key:x}"),
+        })
+        .map_err(|e| e.to_string())
+    };
+    assert_eq!(blocked(0, 0), Ok(vec![Family::V4, Family::V6]));
+    assert_eq!(blocked(ABSENT, 0), Ok(vec![Family::V6]));
+    assert_eq!(blocked(0, ABSENT), Ok(vec![Family::V4]));
+    assert_eq!(blocked(ABSENT, ABSENT), Ok(vec![]));
+    for (v4, v6, named) in [
+        (DENIED, 0, "lockdown block-all V4"),
+        (ABSENT, DENIED, "lockdown block-all V6"),
+    ] {
+        let error = blocked(v4, v6).unwrap_err();
+        assert!(error.contains(named) && error.contains("0x00000005"), "{error}");
+    }
+}
+
+/// A bridge without elevation starts in socks-only mode while Lockdown is recorded as on.
+#[skuld::test]
+fn a_refresh_by_a_process_that_may_not_change_the_firewall_changes_nothing() {
+    let refused = |code| {
+        if_permitted::<()>(Err(Refused {
+            call: "FwpmTransactionBegin0",
+            code,
+        }))
+    };
+    assert_eq!(if_permitted(Ok(())).unwrap(), Some(()));
+    assert_eq!(refused(ERROR_ACCESS_DENIED_DWORD).unwrap(), None);
+    let error = refused(FWP_E_FILTER_NOT_FOUND_DWORD).unwrap_err().to_string();
+    assert!(error.contains("FwpmTransactionBegin0"), "{error}");
 }
 
 #[skuld::test]
@@ -1740,8 +1775,9 @@ fn the_transient_cover_refreshes_its_runtime_valued_permits_too() {
         build_cover_spec(v4(), None),
         build_cover_spec(v6(), Some(resolver_v4())),
     ] {
+        let replaced = guids(&spec.pre_delete);
         assert_eq!(
-            spec.pre_delete,
+            replaced,
             vec![
                 FILTER_GUIDS[2],  // server V4
                 FILTER_GUIDS[3],  // server V6
@@ -1762,72 +1798,11 @@ fn the_transient_cover_refreshes_its_runtime_valued_permits_too() {
             FILTER_GUIDS[9],
         ] {
             assert!(
-                !spec.pre_delete.contains(&guid),
+                !replaced.contains(&guid),
                 "engage must not delete the transient fail-closed floor {guid:?}"
             );
         }
     }
-}
-
-#[skuld::test]
-fn a_condition_carrying_a_runtime_value_is_told_apart_from_one_that_merely_holds_data() {
-    // The predicate that decides whether `FWP_E_ALREADY_EXISTS` is benign.
-    // `LoopbackNet` is the trap: it CARRIES an `IpAddr` and is still fixed,
-    // because only the address family is read and the family is a property of
-    // the key's layer. Grouping by "holds data" instead of by "can the data
-    // differ between two engages of the same key" would put it on the wrong
-    // side and make every re-engage over an unswept cover fail.
-    for fixed in [
-        Condition::Loopback,
-        Condition::LoopbackNet(v4()),
-        Condition::LoopbackNet(v6()),
-        Condition::Any,
-    ] {
-        assert!(!fixed.carries_runtime_value(), "{fixed:?} is fixed by its key");
-    }
-    for runtime in [
-        Condition::RemoteIp(v4()),
-        Condition::RemoteIpPortTcp(resolver_v4(), RESOLVER_PERMIT_PORT),
-        Condition::LocalInterface(luid()),
-        Condition::AppId(plugin_path()),
-    ] {
-        assert!(
-            runtime.carries_runtime_value(),
-            "{runtime:?} can differ between two engages of the same key"
-        );
-    }
-}
-
-#[skuld::test]
-fn a_boot_time_twin_needs_a_fresh_add_though_its_condition_carries_nothing() {
-    // The gap a condition-only predicate had. A twin's condition is
-    // `Condition::Any` — it carries no value at all — so
-    // `carries_runtime_value` is false and the duplicate-add backstop skipped
-    // exactly the two twin keys. Under the "disabled" reading of
-    // BFE startup, a twin dropping out of the pre-delete list would then give
-    // a silent `Ok` over a kill switch that armed once and stopped.
-    let twin = build_lockdown_spec(v4(), luid(), &[plugin_path()])
-        .filters
-        .into_iter()
-        .find(|f| f.guid == LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS[0])
-        .expect("the V4 boot-time twin");
-    assert_eq!(twin.condition, Condition::Any);
-    assert!(!twin.condition.carries_runtime_value());
-    assert!(
-        twin.requires_fresh_add(),
-        "a boot-time twin is spent by the boot it covered, so its key must be empty when the \
-         re-arm adds it"
-    );
-
-    // The PERSISTENT block-all beside it is the control: fixed by its key, so
-    // a re-add over an unswept cover stays idempotent — which is what lets an
-    // adopted cover be re-engaged at all.
-    let floor = build_lockdown_spec(v4(), luid(), &[plugin_path()])
-        .filters
-        .into_iter()
-        .find(|f| f.guid == LOCKDOWN_FILTER_GUIDS[6])
-        .expect("the V4 persistent block-all");
-    assert!(!floor.requires_fresh_add());
 }
 
 #[skuld::test]
@@ -1839,7 +1814,7 @@ fn the_stale_key_policy_follows_what_the_caller_does_with_a_failed_engage() {
     // rolls the transaction back and leaves whatever cover was in force still
     // in force, so failing costs a connection and never a cover.
     assert_eq!(
-        build_lockdown_spec(v4(), luid(), &[plugin_path()]).stale_key,
+        build_lockdown_spec(v4(), luid(), Some(&programs())).stale_key,
         StaleKeyPolicy::Fail
     );
     // The transient cover's caller logs "host NOT blocked, proceeding open"
@@ -1881,90 +1856,48 @@ fn a_refused_pre_delete_fails_a_lockdown_engage_and_degrades_a_transient_one() {
     assert!(pre_delete_verdict(StaleKeyPolicy::Degrade, &absent).is_ok());
     // A removal that happened is benign too, and an empty list is a no-op.
     assert!(pre_delete_verdict(StaleKeyPolicy::Fail, &[("k", ERROR_SUCCESS.0)]).is_ok());
-    assert!(pre_delete_verdict(StaleKeyPolicy::Fail, &[]).is_ok());
+    assert!(pre_delete_verdict::<&str>(StaleKeyPolicy::Fail, &[]).is_ok());
 }
 
 #[skuld::test]
-fn no_spec_leaves_a_filter_that_needs_a_fresh_add_to_ok_or_exists() {
-    // The F2 invariant over both covers, keyed on `requires_fresh_add` and NOT
-    // on `carries_runtime_value`: every filter whose content can differ from
-    // what is already stored under its key is pre-deleted in the same
-    // transaction. That is two causes — a runtime-discovered value, and a
-    // boot-time twin spent by the boot it covered — and the condition-only
-    // predicate saw only the first, so it skipped exactly the twin keys.
+fn no_spec_keeps_a_filter_whose_content_can_differ_from_what_is_stored() {
     let specs = [
-        build_lockdown_spec(v4(), luid(), &[plugin_path(), bridge_path()]),
-        build_lockdown_spec(v6(), luid(), &[plugin_path()]),
+        build_lockdown_spec(v4(), luid(), Some(&programs())),
+        build_lockdown_spec(v6(), luid(), Some(&programs())),
         build_cover_spec(v4(), Some(resolver_v4())),
         build_cover_spec(v6(), None),
     ];
     for spec in &specs {
-        for f in spec.filters.iter().filter(|f| f.requires_fresh_add()) {
-            assert!(
-                spec.pre_delete.contains(&f.guid),
-                "{:?}/{:?} needs an empty key but is not pre-deleted, so a re-engage would keep \
-                 whatever the previous one stored",
-                f.condition,
-                f.lifetime
+        for f in &spec.filters {
+            let can_differ = match f.condition {
+                // The address selects the family only, and the key names the family too.
+                Condition::Loopback | Condition::LoopbackNet(_) | Condition::Any => {
+                    f.lifetime == FilterLifetime::BOOT_TIME
+                }
+                Condition::RemoteIp(_)
+                | Condition::RemoteIpPortTcp(..)
+                | Condition::LocalInterface(_)
+                | Condition::Programs(_)
+                | Condition::Link(_)
+                | Condition::LoopbackGroup(..)
+                | Condition::Group => true,
+            };
+            let deleted_first = guids(&spec.pre_delete).contains(&f.guid);
+            assert_eq!(
+                (f.at_engage.replaces(), deleted_first),
+                (can_differ, can_differ),
+                "{f:?}"
             );
         }
     }
 }
 
-// Recovery-time TUN-permit reclaim ====================================================================================
-
-#[skuld::test]
-fn should_reclaim_tun_permit_only_when_unresolved() {
-    // A resolving hole-tun means some bridge may be relying on the permit —
-    // never reclaim it. Only a provably-gone name is safe to delete.
-    assert!(
-        !should_reclaim_tun_permit(true),
-        "a resolving hole-tun must never be reclaimed"
-    );
-    assert!(
-        should_reclaim_tun_permit(false),
-        "an unresolvable hole-tun must be reclaimed"
-    );
-}
-
-struct StubResolver {
-    result: std::sync::Mutex<Option<Result<u64, RoutingError>>>,
-    called_with: std::sync::Mutex<Option<String>>,
-}
-
-impl crate::routing::failclosed::LuidResolver for StubResolver {
-    fn resolve(&self, alias: &str) -> Result<u64, RoutingError> {
-        *self.called_with.lock().unwrap() = Some(alias.to_owned());
-        self.result
-            .lock()
-            .unwrap()
-            .take()
-            .expect("resolve called more than once in this test")
-    }
-}
-
-#[skuld::test]
-fn reclaim_stale_tun_permit_resolves_the_given_name() {
-    // Reintroduction proof for a hardcoded-alias regression: the resolver
-    // must see the SAME name the caller passed, not a literal baked into this
-    // function.
-    let resolver = StubResolver {
-        result: std::sync::Mutex::new(Some(Ok(0x1234))),
-        called_with: std::sync::Mutex::new(None),
-    };
-    let dir = tempfile::tempdir().unwrap();
-    reclaim_stale_tun_permit(&CoverLock::acquire(dir.path()), &resolver, "some-other-tun");
-    assert_eq!(
-        resolver.called_with.into_inner().unwrap().as_deref(),
-        Some("some-other-tun"),
-        "reclaim must resolve the exact alias it was given"
-    );
-}
+// Recovery-time TUN-permit delete =====================================================================================
 
 #[skuld::test]
 fn first_delete_failure_treats_access_denied_as_a_genuine_failure() {
     // Mirrors `an_access_denied_code_is_never_absent`: a DACL-denied delete must never be folded away as though the
-    // reclaim succeeded.
+    // delete succeeded.
     let codes = [("TUN-LUID permit", ERROR_ACCESS_DENIED_DWORD)];
     let err = first_delete_failure(&codes).expect("an access-denied delete must be a genuine failure");
     assert!(
@@ -1985,13 +1918,14 @@ fn a_not_found_pre_delete_is_benign_but_any_other_code_aborts_the_engage() {
     // first engage on a clean host finds none of the six; the "removed" reading
     // of BFE startup means a spent twin is gone too. If not-found were fatal,
     // the kill switch could never arm at all.
-    let every_key: Vec<GUID> = lockdown_pre_delete_guids()
-        .into_iter()
-        .chain(transient_pre_delete_guids())
-        .collect();
-    let all_absent: Vec<(&'static str, u32)> = every_key
+    let every_key = [
+        build_lockdown_spec(v4(), luid(), None).pre_delete,
+        build_cover_spec(v4(), None).pre_delete,
+    ]
+    .concat();
+    let all_absent: Vec<(String, u32)> = every_key
         .iter()
-        .map(|g| (pre_delete_label(g), FWP_E_FILTER_NOT_FOUND_DWORD))
+        .map(|key| (key.label(), FWP_E_FILTER_NOT_FOUND_DWORD))
         .collect();
     assert!(
         first_delete_failure(&all_absent).is_none(),
@@ -2003,61 +1937,61 @@ fn a_not_found_pre_delete_is_benign_but_any_other_code_aborts_the_engage() {
     // follows returns FWP_E_ALREADY_EXISTS, `ok_or_exists` reports success, and
     // the engage hands back a cover that was never actually refreshed. That is
     // the silent failure the pre-delete exists to prevent.
-    for (i, guid) in every_key.iter().enumerate() {
+    for (i, key) in every_key.iter().enumerate() {
         let mut codes = all_absent.clone();
-        codes[i] = (pre_delete_label(guid), ERROR_ACCESS_DENIED_DWORD);
+        codes[i].1 = ERROR_ACCESS_DENIED_DWORD;
         let err = first_delete_failure(&codes)
-            .unwrap_or_else(|| panic!("an access-denied pre-delete of {guid:?} must abort the engage"));
+            .unwrap_or_else(|| panic!("an access-denied pre-delete of {key:?} must abort the engage"));
         assert!(
-            err.to_string().contains(pre_delete_label(guid)),
+            err.to_string().contains(&key.label()),
             "the abort must name which key failed, not just that one did: {err}"
         );
     }
 }
 
 #[skuld::test]
-fn every_pre_delete_guid_has_its_own_label() {
-    // A failing pre-delete now ABORTS a kill-switch-armed start, and
-    // `first_delete_failure`'s `"{what} delete failed"` string is the whole
-    // diagnostic — it carries no GUID. So the label must identify the key on
-    // its own, down to the address family: a V6-only failure has ordinary
-    // causes (a host with no IPv6 binding) that a V4 one does not.
-    let guids: Vec<GUID> = lockdown_pre_delete_guids()
-        .into_iter()
-        .chain(transient_pre_delete_guids())
-        .collect();
-    let labels: Vec<&'static str> = guids.iter().map(pre_delete_label).collect();
-    assert!(
-        !labels.contains(&"unnamed pre-delete key"),
-        "every pre-delete key must be named for the operator who sees the abort: {labels:?}"
-    );
-    // One name per key across every diagnostic: the pre-delete abort reads
-    // the same `LOCKDOWN_BOOTTIME_TWINS` label `bridge release-covers` prints
-    // for an unproven key, so an operator handed one string can find the
-    // other.
-    assert_eq!(
-        pre_delete_label(&LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS[0]),
-        "lockdown boot-time block-all V4"
-    );
-    assert_eq!(
-        pre_delete_label(&LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS[1]),
-        "lockdown boot-time block-all V6"
-    );
-    assert_eq!(pre_delete_label(&LOCKDOWN_FILTER_GUIDS[2]), "TUN-LUID permit V4");
-    assert_eq!(pre_delete_label(&LOCKDOWN_FILTER_GUIDS[5]), "server-IP permit V6");
-    assert_eq!(pre_delete_label(&appid_filter_guid(1, true)), "App-ID permit slot 1 V6");
-    // The two covers are separate objects with separate GUIDs, so their
-    // same-role keys are named apart: an operator reading which delete failed
-    // needs to know which engage aborted.
-    assert_eq!(pre_delete_label(&FILTER_GUIDS[3]), "transient server-IP permit V6");
-    assert_eq!(pre_delete_label(&FILTER_GUIDS[10]), "transient resolver permit V4");
-    // One label per key — no two pre-delete failures read alike.
-    let distinct: std::collections::HashSet<&'static str> = labels.iter().copied().collect();
-    assert_eq!(
-        distinct.len(),
-        guids.len(),
-        "each pre-delete key needs its own label, including per family: {labels:?}"
-    );
+fn every_key_has_a_label_of_its_own() {
+    // `first_delete_failure`'s `"{what} delete failed"` is the whole diagnostic of an engage that a pre-delete aborts, and
+    // `bridge release-covers` prints the same label for a key it could not prove empty. So it identifies the key down to
+    // the address family: a V6-only failure has ordinary causes (a host with no IPv6 binding) that a V4 one does not.
+    let keys = [lockdown_keys(), transient_keys()].concat();
+    let labels: std::collections::HashSet<String> = keys.iter().map(|key| key.label()).collect();
+    assert_eq!(labels.len(), keys.len(), "two keys share a label: {labels:?}");
+
+    let label = |guid: GUID| {
+        let key = keys.iter().find(|key| key.guid() == guid);
+        key.expect("a key that is swept").label()
+    };
+    for (guid, expected) in [
+        (LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS[0], "lockdown boot-time block-all V4"),
+        (LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS[1], "lockdown boot-time block-all V6"),
+        (LOCKDOWN_FILTER_GUIDS[2], "TUN-LUID permit V4"),
+        (LOCKDOWN_FILTER_GUIDS[5], "server-IP permit V6"),
+        (LOCKDOWN_FILTER_GUIDS[6], "lockdown block-all V4"),
+        (appid_filter_guid(1, true), "App-ID permit slot 1 V6"),
+        (appid_filter_guid(3, false), "lockdown multicast block V4"),
+        (appid_filter_guid(3, true), "lockdown multicast block V6"),
+        (
+            GUID::from_u128(LEFT_BY_OLDER_RELEASES[1]),
+            "lockdown loopback multicast permit (packets) V6",
+        ),
+        (
+            GUID::from_u128(LEFT_BY_OLDER_RELEASES[14]),
+            "lockdown loopback multicast permit (connect) V4",
+        ),
+        (
+            GUID::from_u128(LEFT_BY_OLDER_RELEASES[4]),
+            "neighbour solicitation permit (connect) V6",
+        ),
+        (
+            GUID::from_u128(LEFT_BY_OLDER_RELEASES[13]),
+            "DHCPv4 permit (packets) V4",
+        ),
+        (FILTER_GUIDS[3], "transient server-IP permit V6"),
+        (FILTER_GUIDS[10], "transient resolver permit V4"),
+    ] {
+        assert_eq!(label(guid), expected);
+    }
 }
 
 /// The text of the item starting at `head`, bounded by its own column-0
@@ -2081,7 +2015,7 @@ fn neither_engage_discards_its_pre_delete_codes() {
     // `add_filter` then fails with a bare FWPM code naming nothing.
     //
     // Structural guard, same technique and same reason as
-    // `reclaim_stale_tun_permit_does_not_discard_delete_codes` below: there is
+    // `delete_tun_permit_does_not_discard_delete_codes` below: there is
     // no fixture in this file that can make a real FwpmFilterDeleteByKey0 fail
     // with an access-denied DACL. Both engages are covered because both
     // pre-delete, and a guard scoped to `engage_lockdown` alone would pass while the transient path discarded
@@ -2117,7 +2051,7 @@ fn neither_engage_discards_its_pre_delete_codes() {
         "issue_pre_deletes must RETURN the verdict on the codes it just collected, as its tail \
          expression:\n{fold}"
     );
-    let verdict = item_body(src, "fn pre_delete_verdict(");
+    let verdict = item_body(src, "fn pre_delete_verdict<");
     assert!(
         verdict.contains("first_delete_failure(codes)"),
         "pre_delete_verdict must fold the codes through first_delete_failure, so a not-found stays \
@@ -2132,16 +2066,13 @@ fn neither_engage_discards_its_pre_delete_codes() {
     // the lockdown engage on the fail-open `Degrade` arm has to red one of
     // those three; a source scan would only restate them, more weakly.
     //
-    // The label mapping is only worth testing if production actually uses it;
-    // a hardcoded string here would leave `pre_delete_label` dead and every
-    // abort message identical.
+    // The labels are only worth testing if production uses them.
     assert!(
-        fold.contains("pre_delete_label(g)"),
-        "issue_pre_deletes must label each pre-delete via pre_delete_label, or the abort cannot \
-         say which key failed:\n{fold}"
+        fold.contains("key.label()"),
+        "issue_pre_deletes must label each pre-delete, or the abort cannot say which key failed:\n{fold}"
     );
 
-    for head in ["pub fn engage(", "pub fn engage_lockdown("] {
+    for head in ["pub fn engage(", "pub fn engage_lockdown(", "pub fn admit_own_traffic("] {
         let body = item_body(src, head);
         assert!(
             body.contains("issue_pre_deletes(engine, &spec.pre_delete, spec.stale_key)"),
@@ -2157,7 +2088,7 @@ fn neither_engage_discards_its_pre_delete_codes() {
 }
 
 #[skuld::test]
-fn reclaim_stale_tun_permit_does_not_discard_delete_codes() {
+fn delete_tun_permit_does_not_discard_delete_codes() {
     // Structural guard, not a proof (mirrors
     // `route_recovery::recover_routes_has_exactly_one_bridge_caller` in the
     // bridge crate): the hazard is
@@ -2169,8 +2100,8 @@ fn reclaim_stale_tun_permit_does_not_discard_delete_codes() {
     // access-denied DACL to observe it (this file has no such fixture).
     let src = include_str!("windows.rs");
     let start = src
-        .find("pub fn reclaim_stale_tun_permit(")
-        .expect("reclaim_stale_tun_permit must exist in windows.rs");
+        .find("fn delete_tun_permit(")
+        .expect("delete_tun_permit must exist in windows.rs");
     let after = &src[start..];
     let next_pub_fn = after[1..].find("\npub fn ").map(|i| i + 1);
     let next_pub_crate_fn = after[1..].find("\npub(crate) fn ").map(|i| i + 1);
@@ -2183,11 +2114,11 @@ fn reclaim_stale_tun_permit_does_not_discard_delete_codes() {
 
     assert!(
         !body.contains("let _ = FwpmFilterDeleteByKey0"),
-        "reclaim_stale_tun_permit must not discard a TUN-permit delete's return code:\n{body}"
+        "delete_tun_permit must not discard a TUN-permit delete's return code:\n{body}"
     );
     assert!(
         body.contains("first_delete_failure"),
-        "reclaim_stale_tun_permit must fold its delete codes through first_delete_failure:\n{body}"
+        "delete_tun_permit must fold its delete codes through first_delete_failure:\n{body}"
     );
 }
 
@@ -2216,7 +2147,7 @@ fn an_unreadable_view_never_concludes_the_twin_is_absent() {
     // that premise the other's `Ok(vec![])` proves nothing — and concluding
     // `Absent` from it fails a fail-FATAL engage, so a lockdown-armed user
     // cannot connect at all.
-    let key = LOCKDOWN_BOOTTIME_TWINS[0].guid;
+    let key = LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS[0];
     let views = [Err(0x8032_0005u32), Ok(vec![])];
     assert_eq!(
         classify_twin_readback(&views, key),
@@ -2237,7 +2168,7 @@ fn a_twin_held_by_the_readable_view_outranks_the_one_that_errored() {
     // The search runs before the error check, so the read that DID find the
     // object is what decides. An error on the other view costs nothing here —
     // finding the twin is the whole point of the read.
-    let key = LOCKDOWN_BOOTTIME_TWINS[0].guid;
+    let key = LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS[0];
     let record = healthy(key);
     assert_eq!(
         classify_twin_readback(&[Err(0x8032_0005), Ok(vec![record])], key),
@@ -2255,11 +2186,14 @@ fn a_read_back_with_no_view_at_all_is_unreadable_and_never_absent() {
     // vacuous reading is the one that fails an engage — the same trap
     // `sibling_evidence` refuses for an empty sibling set.
     assert_eq!(
-        classify_twin_readback(&[], LOCKDOWN_BOOTTIME_TWINS[0].guid),
+        classify_twin_readback(&[], LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS[0]),
         TwinReadback::Unreadable
     );
     assert_eq!(
-        classify_twin_readback(&[Err(0x8032_0005), Err(0x8032_0005)], LOCKDOWN_BOOTTIME_TWINS[0].guid),
+        classify_twin_readback(
+            &[Err(0x8032_0005), Err(0x8032_0005)],
+            LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS[0]
+        ),
         TwinReadback::Unreadable
     );
 }
@@ -2270,7 +2204,7 @@ fn an_unhealthy_twin_is_still_found_so_the_health_checks_can_reject_it() {
     // non-boot-time record must reach `verify_boottime_twins`'s flag checks
     // rather than being classified away as absent, or the two failure messages
     // collapse into one that names the wrong cause.
-    let key = LOCKDOWN_BOOTTIME_TWINS[0].guid;
+    let key = LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS[0];
     let mut sick = healthy(key);
     sick.flags = FWPM_FILTER_FLAG_DISABLED.0;
     assert_eq!(
@@ -2281,23 +2215,12 @@ fn an_unhealthy_twin_is_still_found_so_the_health_checks_can_reject_it() {
 
 #[skuld::test]
 fn a_platform_that_arms_boot_time_keys_also_sweeps_them() {
-    // The flag `commit_and_record` reads to decide whether an engage has a
-    // `boottime_witness` to record. Comparing it against the table it is
-    // DEFINED from would be `x == x` and could not fail; what can is the other
-    // end of the promise — the record is only ever useful if some sweep can
-    // also produce a `WitnessUpdate` for it, and that needs a boot-time key in
-    // the sweep list. The two are built from one table but by different
-    // functions, so a sweep list that stopped carrying the twins would leave
-    // an engage arming a record no sweep ever speaks about again.
-    let twins: &[BootTimeTwin] = &LOCKDOWN_BOOTTIME_TWINS;
-    assert!(
-        !twins.is_empty(),
-        "Windows arms boot-time twins; an empty table would make every engage's witness a lie"
-    );
-    let swept_boot_time: Vec<String> = swept_lockdown_keys()
+    // The flag `commit_and_record` reads to decide whether an engage has a `boottime_witness` to record. The record is
+    // only useful if some sweep can also produce a `WitnessUpdate` for it, and that needs a boot-time key in the list.
+    let swept_boot_time: Vec<String> = lockdown_keys()
         .iter()
-        .filter(|k| k.lifetime.key_lifetime() == KeyLifetime::BootTime)
-        .map(|k| k.label.to_string())
+        .filter(|key| key.lifetime().key_lifetime() == KeyLifetime::BootTime)
+        .map(|key| key.label())
         .collect();
     assert_eq!(
         swept_boot_time,
@@ -2309,4 +2232,15 @@ fn a_platform_that_arms_boot_time_keys_also_sweeps_them() {
         !swept_boot_time.is_empty(),
         "a platform that says it arms boot-time keys must sweep at least one"
     );
+}
+
+/// A sweep that is cut off leaves the keys after that point. A block without the permits of the link would cost the
+/// computer its address, and permits without a block are found by the next start.
+#[skuld::test]
+fn a_sweep_deletes_the_permits_of_the_link_last() {
+    let swept = swept_lockdown_guids();
+    let (first, last) = swept.split_at(swept.len() - LEFT_BY_OLDER_RELEASES.len());
+    let left = LEFT_BY_OLDER_RELEASES.map(GUID::from_u128);
+    assert!(last.iter().all(|guid| left.contains(guid)), "{last:?}");
+    assert!(!first.iter().any(|guid| left.contains(guid)), "{first:?}");
 }

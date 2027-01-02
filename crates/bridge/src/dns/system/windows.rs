@@ -15,7 +15,7 @@
 //!   the mock does not depend on the Win32 crate.
 //!
 //! - [`DnsConfiner`] — the same seam, one layer up, for
-//!   `tun_engine::dns_confine::engage`: production goes through
+//!   `tun_engine::confine::engage`: production goes through
 //!   [`RealDnsConfiner`]; unit tests substitute a mock so `SystemDns::apply`
 //!   is fully testable without elevation or a real WFP engine.
 //!
@@ -41,14 +41,12 @@ use std::io;
 use std::net::IpAddr;
 use std::time::Instant;
 
-use windows::core::{GUID, PCWSTR, PWSTR};
+use windows::core::{GUID, PWSTR};
 use windows::Win32::Foundation::{ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToGuid, FreeInterfaceDnsSettings, GetInterfaceDnsSettings,
-    SetInterfaceDnsSettings, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS3, DNS_INTERFACE_SETTINGS_VERSION1,
-    DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER,
+    FreeInterfaceDnsSettings, GetInterfaceDnsSettings, SetInterfaceDnsSettings, DNS_INTERFACE_SETTINGS,
+    DNS_INTERFACE_SETTINGS3, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER,
 };
-use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 
 // `DnsFlushResolverCache` lives in `dnsapi.dll` but isn't exposed by
 // `windows-rs` 0.62. The signature is stable since Windows 2000: takes no
@@ -58,6 +56,8 @@ use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 unsafe extern "system" {
     fn DnsFlushResolverCache() -> i32;
 }
+
+use tun_engine::device::identity::{alias_luid, luid_guid};
 
 use crate::dns_state::{AdapterId, DnsPrior, DnsPriorAdapter};
 
@@ -88,8 +88,8 @@ pub trait WinDnsBackend: Send + Sync + 'static {
     ///
     /// Takes the LUID, not an alias: the caller (`Dns::apply`) holds the
     /// LUID of the adapter this process opened (`TunIdentity::luid`), and
-    /// resolving the GUID from it directly never re-resolves the name Hole
-    /// requested, which a concurrent bridge's adapter can also answer to.
+    /// resolving the GUID from it never looks up a name, which another
+    /// adapter can have since.
     fn set_servers(&self, luid: u64, servers: &[IpAddr]) -> io::Result<()>;
 
     /// Restore BOTH families of the captured prior DNS state for `adapter`.
@@ -148,7 +148,8 @@ impl WinDnsBackend for Win32Real {
 
     fn set_servers(&self, luid: u64, servers: &[IpAddr]) -> io::Result<()> {
         let started = Instant::now();
-        let guid = luid_to_guid(luid)?;
+        // By the LUID the caller holds: a name looked up again could answer another adapter by now.
+        let guid = luid_guid(luid)?.ok_or(io::ErrorKind::NotFound)?;
         // Set a family only when `servers` carries an address of that family:
         // an empty list clears it and lets Windows revert to the DHCP-assigned
         // resolver (an on-link router, a DNS leak outside the tunnel). A family
@@ -199,13 +200,7 @@ impl WinDnsBackend for Win32Real {
     }
 
     fn restore_family(&self, alias: &str, ipv6: bool, prior: &DnsPrior) -> io::Result<()> {
-        let guid = match alias_to_guid(alias)? {
-            Some(g) => g,
-            None => {
-                tracing::warn!(%alias, "Win32Real::restore_family: adapter not found; skipping");
-                return Ok(());
-            }
-        };
+        let guid = alias_to_guid(alias)?.ok_or(io::ErrorKind::NotFound)?;
         set_one(guid, ipv6, prior)
     }
 
@@ -229,13 +224,13 @@ impl WinDnsBackend for Win32Real {
 
 // DnsConfiner trait ===================================================================================================
 
-/// The bridge-side seam over `tun_engine::dns_confine::engage`. Production
+/// The bridge-side seam over `tun_engine::confine::engage`. Production
 /// [`RealDnsConfiner`] calls it directly; unit tests substitute a mock so
 /// `SystemDns::apply`'s cancel/error handling is testable without elevation
 /// or a real WFP engine. Mirrors [`WinDnsBackend`]'s shape.
 ///
 /// The confinement guard is type-erased to `Box<dyn Any + Send>` because
-/// `tun_engine::dns_confine::DnsConfinement` itself carries no behavior
+/// `tun_engine::confine::Confinement` itself carries no behavior
 /// this trait needs beyond "hold it, then drop it" — `SystemDnsApplied`
 /// never inspects it, only stores and drops it.
 pub trait DnsConfiner: Send + Sync + 'static {
@@ -243,7 +238,7 @@ pub trait DnsConfiner: Send + Sync + 'static {
         &self,
         tun_luid: u64,
         server_ip: IpAddr,
-    ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::dns_confine::DnsConfineError>;
+    ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::confine::ConfineError>;
 }
 
 /// Production [`DnsConfiner`]. Stateless.
@@ -255,8 +250,9 @@ impl DnsConfiner for RealDnsConfiner {
         &self,
         tun_luid: u64,
         server_ip: IpAddr,
-    ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::dns_confine::DnsConfineError> {
-        tun_engine::dns_confine::engage(tun_luid, server_ip).map(|c| Box::new(c) as Box<dyn std::any::Any + Send>)
+    ) -> Result<Box<dyn std::any::Any + Send>, tun_engine::confine::ConfineError> {
+        let spec = tun_engine::confine::spec::dns(tun_luid, server_ip);
+        tun_engine::confine::engage(&spec).map(|c| Box::new(c) as Box<dyn std::any::Any + Send>)
     }
 }
 
@@ -266,45 +262,10 @@ impl DnsConfiner for RealDnsConfiner {
 /// "wintun" to its GUID. Returns `Ok(None)` when the alias does not match
 /// any adapter — every other failure is `Err`.
 fn alias_to_guid(alias: &str) -> io::Result<Option<GUID>> {
-    let wide: Vec<u16> = alias.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut luid = NET_LUID_LH::default();
-    // SAFETY: `wide` is a NUL-terminated UTF-16 buffer; `luid` is an owned
-    // `NET_LUID_LH` whose address is valid for the call.
-    let rc: WIN32_ERROR = unsafe { ConvertInterfaceAliasToLuid(PCWSTR(wide.as_ptr()), &mut luid) };
-    if rc != ERROR_SUCCESS {
-        // ERROR_INVALID_PARAMETER (87) is what `ConvertInterfaceAliasToLuid`
-        // returns when the alias doesn't match an installed adapter — map
-        // that to `Ok(None)` so a missing alias is skipped silently rather
-        // than erroring.
-        if rc.0 == 87 {
-            return Ok(None);
-        }
-        return Err(io::Error::from_raw_os_error(rc.0 as i32));
+    match alias_luid(alias)? {
+        Some(luid) => luid_guid(luid),
+        None => Ok(None),
     }
-    let mut guid = GUID::zeroed();
-    // SAFETY: `luid` and `guid` are owned values whose addresses are valid.
-    let rc: WIN32_ERROR = unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) };
-    if rc != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(rc.0 as i32));
-    }
-    Ok(Some(guid))
-}
-
-/// Resolve a raw interface LUID directly to its GUID — no name lookup, no
-/// alias round-trip. The sanctioned way `set_servers` targets the adapter
-/// the caller already holds by LUID (`TunIdentity::luid`), instead of
-/// `alias_to_guid`'s `ConvertInterfaceAliasToLuid` re-resolving a name that
-/// might belong to a different adapter by the time this runs.
-fn luid_to_guid(luid: u64) -> io::Result<GUID> {
-    let net_luid = NET_LUID_LH { Value: luid };
-    let mut guid = GUID::zeroed();
-    // SAFETY: `net_luid` and `guid` are owned values whose addresses are
-    // valid for the call.
-    let rc: WIN32_ERROR = unsafe { ConvertInterfaceLuidToGuid(&net_luid, &mut guid) };
-    if rc != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(rc.0 as i32));
-    }
-    Ok(guid)
 }
 
 /// The `Version` stamped into every `DNS_INTERFACE_SETTINGS` this module

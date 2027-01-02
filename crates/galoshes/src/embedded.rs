@@ -1,9 +1,9 @@
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
+use util::unpacked_ex_ray;
 
 /// An executable compiled into galoshes, to be extracted and run from disk.
 pub struct EmbeddedBinary {
@@ -91,7 +91,7 @@ impl EmbeddedBinary {
             .with_context(|| format!("verification failed after extraction of {}", self.name))
     }
 
-    /// Verify embedded hash, write via tempfile, set permissions, atomic rename.
+    /// Verify the embedded hash, then put the file at `target` whole ([`publish`]).
     fn extract(&self, target: &Path) -> Result<()> {
         // Verify that our embedded data matches the expected hash.
         let actual_hash = sha256_bytes(self.data);
@@ -104,21 +104,7 @@ impl EmbeddedBinary {
             );
         }
 
-        let parent = target.parent().context("target path has no parent directory")?;
-
-        // Write to a temporary file in the same directory (for atomic rename).
-        let mut tmp = tempfile::NamedTempFile::new_in(parent).context("failed to create temporary file")?;
-        tmp.write_all(self.data).context("failed to write embedded data")?;
-        tmp.flush().context("failed to flush temporary file")?;
-
-        #[cfg(unix)]
-        set_file_permissions(tmp.path())?;
-
-        // Atomic rename into place.
-        tmp.persist(target)
-            .context("failed to atomically rename temporary file")?;
-
-        Ok(())
+        publish(target, self.data)
     }
 
     /// Read the file at `path`, check its SHA256, and open with deny-write.
@@ -173,10 +159,10 @@ fn platform_default_env() -> Result<String, std::env::VarError> {
 #[cfg(target_os = "linux")]
 pub(crate) fn resolve(xdg: Option<&str>, default_root: Option<&str>) -> Result<PathBuf> {
     if let Some(dir) = xdg {
-        return Ok(PathBuf::from(dir).join("galoshes"));
+        return Ok(PathBuf::from(dir).join(unpacked_ex_ray::FOLDER));
     }
     if let Some(home) = default_root {
-        return Ok(PathBuf::from(home).join(".cache").join("galoshes"));
+        return Ok(PathBuf::from(home).join(".cache").join(unpacked_ex_ray::FOLDER));
     }
     bail!(
         "cannot resolve galoshes runtime directory: neither XDG_RUNTIME_DIR nor HOME is set. \
@@ -187,10 +173,13 @@ pub(crate) fn resolve(xdg: Option<&str>, default_root: Option<&str>) -> Result<P
 #[cfg(target_os = "macos")]
 pub(crate) fn resolve(xdg: Option<&str>, default_root: Option<&str>) -> Result<PathBuf> {
     if let Some(dir) = xdg {
-        return Ok(PathBuf::from(dir).join("galoshes"));
+        return Ok(PathBuf::from(dir).join(unpacked_ex_ray::FOLDER));
     }
     if let Some(home) = default_root {
-        return Ok(PathBuf::from(home).join("Library").join("Caches").join("galoshes"));
+        return Ok(PathBuf::from(home)
+            .join("Library")
+            .join("Caches")
+            .join(unpacked_ex_ray::FOLDER));
     }
     bail!(
         "cannot resolve galoshes runtime directory: neither XDG_RUNTIME_DIR nor HOME is set. \
@@ -201,10 +190,10 @@ pub(crate) fn resolve(xdg: Option<&str>, default_root: Option<&str>) -> Result<P
 #[cfg(target_os = "windows")]
 pub(crate) fn resolve(xdg: Option<&str>, default_root: Option<&str>) -> Result<PathBuf> {
     if let Some(dir) = xdg {
-        return Ok(PathBuf::from(dir).join("galoshes"));
+        return Ok(PathBuf::from(dir).join(unpacked_ex_ray::FOLDER));
     }
     if let Some(local) = default_root {
-        return Ok(PathBuf::from(local).join("galoshes"));
+        return Ok(PathBuf::from(local).join(unpacked_ex_ray::FOLDER));
     }
     bail!(
         "cannot resolve galoshes runtime directory: neither XDG_RUNTIME_DIR nor LOCALAPPDATA is set. \
@@ -215,7 +204,7 @@ pub(crate) fn resolve(xdg: Option<&str>, default_root: Option<&str>) -> Result<P
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub(crate) fn resolve(xdg: Option<&str>, _default_root: Option<&str>) -> Result<PathBuf> {
     if let Some(dir) = xdg {
-        return Ok(PathBuf::from(dir).join("galoshes"));
+        return Ok(PathBuf::from(dir).join(unpacked_ex_ray::FOLDER));
     }
     bail!("cannot resolve galoshes runtime directory: XDG_RUNTIME_DIR is not set");
 }
@@ -234,6 +223,27 @@ fn set_file_permissions(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o500))
         .with_context(|| format!("failed to set permissions on {}", path.display()))
+}
+
+// Publish =============================================================================================================
+
+/// Puts an executable of `data` at `target` by a rename over what is there. On Windows a handle that shares delete, as
+/// the bridge's look at the file does, does not stop it. A process that runs from the file, or a [`VerifiedBinary`] of
+/// it, does.
+fn publish(target: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    let parent = target.parent().context("target path has no parent directory")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).context("failed to create temporary file")?;
+    tmp.write_all(data).context("failed to write embedded data")?;
+    tmp.flush().context("failed to flush temporary file")?;
+    #[cfg(unix)]
+    set_file_permissions(tmp.path())?;
+    // Not `persist`: on Windows that fails while anybody has the old file open.
+    let tmp = tmp.into_temp_path().keep().context("failed to keep temporary file")?;
+    fs::rename(&tmp, target)
+        .inspect_err(|_| drop(fs::remove_file(&tmp)))
+        .context("failed to atomically rename temporary file")
 }
 
 // Platform: check_dir_executable ======================================================================================

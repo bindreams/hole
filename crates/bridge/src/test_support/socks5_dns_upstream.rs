@@ -72,49 +72,40 @@ fn canned_dns_reply() -> Vec<u8> {
     ]
 }
 
-/// Serve one connection: SOCKS5 no-auth greeting, a CONNECT ack (to any
-/// target — this fixture never dials out, it just plays the far end of the
-/// tunnel), then one length-prefixed DNS query/reply exchange. Best-effort:
-/// any I/O error just ends the task, mirroring a real peer closing early.
-async fn serve_one(mut stream: TcpStream) {
+/// The server's side of a SOCKS5 no-auth CONNECT, answered with success whatever the target: nothing is dialled.
+pub(crate) async fn accept_connect(stream: &mut TcpStream) -> std::io::Result<()> {
     let mut greeting = [0u8; 2];
-    if stream.read_exact(&mut greeting).await.is_err() {
-        return;
-    }
-    let nmethods = greeting[1] as usize;
-    let mut methods = vec![0u8; nmethods];
-    if stream.read_exact(&mut methods).await.is_err() {
-        return;
-    }
-    if stream.write_all(&[SOCKS5_VER, 0x00]).await.is_err() {
-        return; // METHOD=NoAuth
-    }
+    stream.read_exact(&mut greeting).await?;
+    let mut methods = vec![0u8; greeting[1] as usize];
+    stream.read_exact(&mut methods).await?;
+    stream.write_all(&[SOCKS5_VER, 0x00]).await?; // METHOD=NoAuth
 
     // CONNECT request: VER | CMD | RSV | ATYP | DST.ADDR | DST.PORT
     let mut head = [0u8; 4];
-    if stream.read_exact(&mut head).await.is_err() {
-        return;
-    }
+    stream.read_exact(&mut head).await?;
     let addr_len = match head[3] {
         SOCKS5_ATYP_IPV4 => 4,
         SOCKS5_ATYP_IPV6 => 16,
         SOCKS5_ATYP_DOMAIN => {
             let mut len = [0u8; 1];
-            if stream.read_exact(&mut len).await.is_err() {
-                return;
-            }
+            stream.read_exact(&mut len).await?;
             len[0] as usize
         }
-        _ => return,
+        _ => return Err(std::io::ErrorKind::InvalidData.into()),
     };
     let mut addr_buf = vec![0u8; addr_len + 2]; // + DST.PORT
-    if stream.read_exact(&mut addr_buf).await.is_err() {
-        return;
-    }
+    stream.read_exact(&mut addr_buf).await?;
 
     // Reply: VER | REP=0 (succeeded) | RSV | ATYP=IPv4 | BND.ADDR=0.0.0.0 | BND.PORT=0
     let reply = [SOCKS5_VER, 0x00, 0x00, SOCKS5_ATYP_IPV4, 0, 0, 0, 0, 0, 0];
-    if stream.write_all(&reply).await.is_err() {
+    stream.write_all(&reply).await
+}
+
+/// Serve one connection: the CONNECT, then one length-prefixed DNS
+/// query/reply exchange. Best-effort: any I/O error just ends the task,
+/// mirroring a real peer closing early.
+async fn serve_one(mut stream: TcpStream) {
+    if accept_connect(&mut stream).await.is_err() {
         return;
     }
 

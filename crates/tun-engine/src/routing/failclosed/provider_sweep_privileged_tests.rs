@@ -26,11 +26,12 @@ use windows::core::GUID;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 
 use super::boottime_privileged_tests::DeleteProbesOnDrop;
+use super::platform::keys::AtEngage;
 use super::platform::{
     boottime_probe, Action, Condition, FilterLifetime, FilterSpec, Layer, BLOCK_WEIGHT, FWP_E_FILTER_NOT_FOUND_DWORD,
     PROVIDER_GUID,
 };
-use super::{disengage_lockdown, release_all, CoverLock};
+use super::{disengage_lockdown, release_all, CoverLock, CoverRecords};
 use crate::{GLOBAL_NET_STATE, TUN};
 
 /// One boot-time probe per layer a cover installs at: the layers are the axis a version-independent sweep must not
@@ -68,8 +69,8 @@ pub(crate) const PROBE_GUIDS: [GUID; 5] = [
 
 fn probe(guid: GUID, layer: Layer, lifetime: FilterLifetime) -> FilterSpec {
     let addr = match layer {
-        Layer::ConnectV4 | Layer::RecvAcceptV4 => "203.0.113.1",
-        Layer::ConnectV6 | Layer::RecvAcceptV6 => "2001:db8::1",
+        Layer::ConnectV4 | Layer::RecvAcceptV4 | Layer::PacketV4 => "203.0.113.1",
+        Layer::ConnectV6 | Layer::RecvAcceptV6 | Layer::PacketV6 => "2001:db8::1",
     };
     FilterSpec {
         guid,
@@ -79,6 +80,7 @@ fn probe(guid: GUID, layer: Layer, lifetime: FilterLifetime) -> FilterSpec {
         condition: Condition::RemoteIp(addr.parse().unwrap()),
         weight: BLOCK_WEIGHT,
         lifetime,
+        at_engage: AtEngage::Replace,
     }
 }
 
@@ -188,7 +190,7 @@ fn assert_sweep_removes_only_unrecognised_boot_time_filters(what: &str, sweep: i
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn boottime_global_net_state_release_all_removes_an_unrecognised_boot_time_filter_and_only_that() {
     assert_sweep_removes_only_unrecognised_boot_time_filters("release_all", |lock| {
-        let _ = release_all(lock).expect("release_all over a host holding only probes");
+        let _ = release_all(lock, CoverRecords::Used).expect("release_all over a host holding only probes");
     });
 }
 

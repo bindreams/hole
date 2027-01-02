@@ -37,10 +37,6 @@ It depends on what runs between the {term}`Shadowsocks` client and your server.
 | {term}`ex-ray` (`v2ray-plugin`) | No: it carries TCP only                                                                            |
 | {term}`galoshes`                | Yes: it carries UDP over its multiplexed connection                                                |
 
-With no plugin, UDP to the server is blocked by [the kill switch](kill-switch.md) on macOS, which permits only TCP to
-the server. With Lockdown on, UDP stops working there while the dashboard dot stays green. {term}`galoshes` and
-{term}`ex-ray` are unaffected, since their connection to the server is TCP.
-
 Hole does not guess from the plugin's name. Each plugin reports the transports it can carry when it starts, and Hole
 uses that report. The dashboard shows the result as the **UDP proxy** dot, red when UDP is unavailable on the current
 connection.

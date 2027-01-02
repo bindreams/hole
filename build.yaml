@@ -202,8 +202,16 @@ targets:
     # and the machine's routes and DNS are the tunnel's for a few seconds.
     #
     # The bridge-children case (test_bridge_children.py) turns on process-creation
-    # auditing and checks that the bridge starts no PowerShell, `pnputil` or `netsh wfp`
+    # auditing and checks that the bridge starts no PowerShell, `pnputil`, `netsh` or `route`
     # from a service start through a stop of a full tunnel and of a SOCKS-only proxy.
+    #
+    # The settings cases (test_settings.py) and those that update from the published
+    # 0.7.2 MSI, which they download (test_update_from_release.py), act as that same user;
+    # those that connect need what the full-tunnel case needs. The theme case also drives
+    # the dashboard, and adds a local account that it deletes again.
+    #
+    # The route-record case (test_route_record.py) starts the same full tunnel, then restarts
+    # its adapter or kills the bridge's process under it, and checks what the stop leaves.
     #
     # The start-on-login case (test_uninstall.py) turns the setting on from the
     # dashboard (gsudo), and adds a local account that it deletes again.
@@ -230,18 +238,17 @@ targets:
 
   hole-msi-cleanup:
     # Uninstalls what an interrupted `hole-msi-install-tests` left (a step timeout
-    # or Ctrl-C skips its teardown), puts back the audit settings it saved, and
-    # verifies nothing is installed. Idempotent;
+    # or Ctrl-C skips its teardown), puts back the audit settings it saved and
+    # the folders it moved away, and verifies nothing is installed. Idempotent;
     # only removes the Hole that run installed. Elevated shell; needs no MSI.
     platforms: [windows/amd64]
     run: uv run --directory msi-installer --group dev pytest -v -s -m cleanup tests/installed/test_cleanup.py
 
   hole-dmg-install-e2e:
-    # Installs the built Hole.app's bridge as root and connects through each
-    # bundled plugin and without one, SOCKS-only and as a full tunnel, on the layout a
-    # user's machine has. It mutates the host (root daemon, launchd job; routes and DNS
-    # during a tunnel), needs the internet and passwordless sudo, so it is its own
-    # target: `hole-dmg-tests` stays safe to run locally.
+    # Installs the built Hole.app's bridge as root from a copy in /Applications, once per test module, and drives it
+    # as a user's machine would. It mutates the host (root daemon, /Applications/Hole.app, local accounts; routes, DNS
+    # and pf during a tunnel), needs the internet and passwordless sudo, so it is its own target: `hole-dmg-tests` stays
+    # safe to run locally.
     #
     # Run-only, no `depends:`: it consumes the app, `galoshes` and `ex-ray` that
     # `hole-dmg` built in the same job, so a second cascade here would roll the

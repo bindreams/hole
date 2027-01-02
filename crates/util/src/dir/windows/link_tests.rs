@@ -33,12 +33,21 @@ fn system_administrators_and_trustedinstaller_are_the_system() {
     let trusted_installer = [956008885, 3418522649, 1831038044, 1853292631, 2271478464];
     let mut full = vec![80];
     full.extend(trusted_installer);
-    for (what, sid) in [
-        ("SYSTEM", sid(5, &[18])),
-        ("Administrators", sid(5, &[32, 544])),
-        ("TrustedInstaller", sid(5, &full)),
+    for (text, sid) in [
+        ("S-1-5-18", sid(5, &[18])),
+        ("S-1-5-32-544", sid(5, &[32, 544])),
+        (
+            "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+            sid(5, &full),
+        ),
     ] {
-        assert_eq!(classify(&sid), Owner::Privileged, "{what}");
+        assert_eq!(classify(&sid), Owner::Privileged, "{text}");
+        assert!(
+            SYSTEM_ACCOUNTS
+                .iter()
+                .any(|account| account.sid == text && account.bytes == sid),
+            "{text}"
+        );
     }
 }
 

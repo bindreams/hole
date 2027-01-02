@@ -127,6 +127,12 @@ impl<I: EngageOps> EngageOps for PublishOnCommit<'_, I> {
     fn transient_restore(&mut self, token: &str) {
         self.inner.transient_restore(token)
     }
+    fn rules_in_force(&mut self) -> Result<RulesInForce, RoutingError> {
+        self.inner.rules_in_force()
+    }
+    fn standing_restore(&mut self) {
+        self.inner.standing_restore()
+    }
 }
 
 /// The generation must BRACKET the load, not trail it.

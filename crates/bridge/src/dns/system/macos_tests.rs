@@ -207,7 +207,7 @@ async fn macos_apply_aborts_when_steering_fails() {
 
     match result {
         Err(DnsError::Io(_)) => {}
-        Err(DnsError::Cancelled) => panic!("expected Io, got Cancelled"),
+        Err(e) => panic!("expected Io, got {e:?}"),
         Ok(_) => panic!("expected Io, got Ok"),
     }
     assert_eq!(backend.flush_calls.load(SeqCst), 0, "a failed engage must not flush");
@@ -266,7 +266,7 @@ async fn macos_apply_cancelled_before_steering_engages_nothing() {
 
     match result {
         Err(DnsError::Cancelled) => {}
-        Err(DnsError::Io(e)) => panic!("expected Cancelled, got Io({e})"),
+        Err(e) => panic!("expected Cancelled, got {e:?}"),
         Ok(_) => panic!("expected Cancelled, got Ok"),
     }
     assert_eq!(
@@ -304,7 +304,7 @@ async fn macos_apply_cancelled_during_engage_withdraws_it() {
 
     match result {
         Err(DnsError::Cancelled) => {}
-        Err(DnsError::Io(e)) => panic!("expected Cancelled, got Io({e})"),
+        Err(e) => panic!("expected Cancelled, got {e:?}"),
         Ok(_) => panic!("expected Cancelled, got Ok"),
     }
     assert_eq!(
@@ -414,9 +414,9 @@ async fn macos_apply_refuses_when_no_routed_family_has_a_resolver() {
         .await;
 
     match result {
-        Err(DnsError::Io(_)) => {}
-        Err(DnsError::Cancelled) => panic!("expected Io, got Cancelled"),
-        Ok(_) => panic!("expected Io, got Ok"),
+        Err(DnsError::NoRoutedResolver) => {}
+        Err(e) => panic!("expected NoRoutedResolver, got {e:?}"),
+        Ok(_) => panic!("expected NoRoutedResolver, got Ok"),
     }
     assert_eq!(steerer.engage_call_count(), 0, "must refuse before ever engaging");
 }

@@ -1,14 +1,7 @@
-//! Wintun.dll resolution and pre-loading.
+//! Wintun.dll resolution and loading, and wintun's own calls.
 //!
-//! `shadowsocks-service` (a typical consumer of this crate's TUN support)
-//! does not expose a way to customize the wintun.dll path that the `tun`
-//! crate uses — its `TunConfiguration` is private and defaults to the bare
-//! relative name "wintun.dll". We work around this by resolving wintun.dll
-//! ourselves, loading it explicitly via `wintun_bindings::load_from_path`,
-//! and then relying on Windows' loaded-module table behavior: a subsequent
-//! `LoadLibraryExW("wintun.dll")` from inside shadowsocks-service finds the
-//! already-loaded module by base name and returns its handle without
-//! re-walking the DLL search order.
+//! Hole resolves wintun.dll itself and loads it from an explicit path, then opens
+//! and creates its adapters through that handle.
 //!
 //! This gives us:
 //!
@@ -22,10 +15,13 @@
 //!    that ever drifts the user gets a clear error instead of the cryptic
 //!    "LoadLibraryExW failed".
 
+use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
-use tracing::info;
+use tracing::{info, warn};
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND, ERROR_NO_SUCH_DEVICE, WIN32_ERROR};
+use wintun_bindings::{Adapter, Session, Wintun, MAX_RING_CAPACITY};
 
 use crate::error::DeviceError;
 
@@ -39,7 +35,7 @@ use crate::error::DeviceError;
 /// the same process. Caching only success means a successful pre-load is
 /// paid once; failure paths are retried on every call (cheap — just a few
 /// path probes).
-static WINTUN: OnceLock<wintun_bindings::Wintun> = OnceLock::new();
+static WINTUN: OnceLock<Wintun> = OnceLock::new();
 
 /// Pre-load wintun.dll. Idempotent (safe to call from multiple starts).
 /// Returns immediately on cached success; retries from scratch on failure.
@@ -54,20 +50,77 @@ pub fn ensure_loaded() -> Result<(), DeviceError> {
     // DLL's `DllMain` (arbitrary code from the DLL). wintun.dll is the
     // WireGuard LLC userspace TUN driver, downloaded by `cargo xtask deps`
     // from www.wintun.net with SHA-256 verification against a hash pinned at
-    // compile time. The same DLL is unconditionally loaded by
-    // `shadowsocks-service` later in the proxy startup path; we are simply
-    // moving that load earlier and giving it an explicit absolute path so we
-    // can produce a descriptive error.
+    // compile time.
     let dll = unsafe { wintun_bindings::load_from_path(&path) }.map_err(|e| DeviceError::WintunLoad {
         path: path.clone(),
         message: e.to_string(),
     })?;
-    // OnceLock::set returns Err if already set by a concurrent caller —
-    // either way, the DLL is now loaded into the process and visible to the
-    // later bare-name `LoadLibraryExW("wintun.dll")` call inside
-    // shadowsocks-service.
+    // `Err` when a concurrent caller has set it: either handle will do.
     let _ = WINTUN.set(dll);
     Ok(())
+}
+
+// Each of wintun's functions leaves its code in the thread's last error. `wintun_bindings` drops it, and makes no call of
+// its own between the failure and its return.
+
+/// The adapter that wintun opens for `name`; `None` when it opens none. wintun looks for the name an adapter was created
+/// with, which a rename does not change. One that it finds and cannot open is disabled or going away. Needs elevation.
+pub(super) fn open(name: &str) -> Result<Option<Arc<Adapter>>, DeviceError> {
+    if let Ok(adapter) = Adapter::open(loaded()?, name) {
+        return Ok(Some(adapter));
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(ERROR_NOT_FOUND.0 as i32) {
+        warn!(
+            error = &error as &dyn std::error::Error,
+            name, "wintun cannot open the adapter that was created with this name"
+        );
+    }
+    Ok(None)
+}
+
+/// Creates an adapter, with a GUID of Windows' choice when none is given. The close of the returned handle removes it.
+/// Needs elevation.
+pub(super) fn create(name: &str, guid: Option<u128>) -> Result<Arc<Adapter>, DeviceError> {
+    Adapter::create(loaded()?, name, name, guid).map_err(|_| {
+        let error = io::Error::last_os_error();
+        // Which code a removal during the creation leaves is not known.
+        warn!(
+            error = &error as &dyn std::error::Error,
+            code = error.raw_os_error(),
+            name,
+            "wintun cannot create the adapter"
+        );
+        DeviceError::TunOpen(error)
+    })
+}
+
+/// Starts the packet session of `adapter`.
+pub(super) fn start_session(adapter: &Arc<Adapter>) -> Result<Arc<Session>, DeviceError> {
+    adapter
+        .start_session(MAX_RING_CAPACITY)
+        .map_err(|_| session_error(io::Error::last_os_error()))
+}
+
+/// The failure of a session's start. Windows has two codes for an adapter that is no longer there: it finds no device by
+/// its name, or the device has gone since it was found.
+fn session_error(e: io::Error) -> DeviceError {
+    let code = e.raw_os_error().map(|code| WIN32_ERROR(code as u32));
+    let e = DeviceError::TunOpen(e);
+    match code {
+        Some(ERROR_FILE_NOT_FOUND | ERROR_NO_SUCH_DEVICE) => DeviceError::Lost(Box::new(e)),
+        _ => e,
+    }
+}
+
+pub(super) fn luid(adapter: &Adapter) -> u64 {
+    // SAFETY: every bit pattern of the union is a `u64`.
+    unsafe { adapter.get_luid().Value }
+}
+
+fn loaded() -> Result<&'static Wintun, DeviceError> {
+    ensure_loaded()?;
+    Ok(WINTUN.get().expect("ensure_loaded caches the handle"))
 }
 
 /// Resolve a path to wintun.dll by checking, in order:

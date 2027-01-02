@@ -4,8 +4,15 @@ use super::*;
 fn each_state_names_itself() {
     use BridgeInstallStatus::*;
     let table: Vec<(BridgeState, bool, Option<&str>)> = vec![
-        (BridgeState::Answered { running: true }, true, None),
-        (BridgeState::Answered { running: false }, false, None),
+        (BridgeState::Answered(ConnectionState::Connected), true, None),
+        (BridgeState::Answered(ConnectionState::Stopped), false, None),
+        (BridgeState::Answered(ConnectionState::Connecting), false, None),
+        (BridgeState::Answered(ConnectionState::Disconnecting), false, None),
+        (
+            BridgeState::Unanswered(NoAnswer::NotYet(ConnectionState::Stopped)),
+            false,
+            Some("Checking status..."),
+        ),
         (
             BridgeState::Unanswered(NoAnswer::NoAccess),
             false,
@@ -55,6 +62,11 @@ fn each_state_names_itself() {
             false,
             Some("Bridge not responding"),
         ),
+        (
+            BridgeState::Unanswered(NoAnswer::Silent(ConnectionState::Connected)),
+            false,
+            Some("Bridge not responding"),
+        ),
     ];
     for (state, running, notice) in table {
         assert_eq!(state.running(), running, "{state:?}");
@@ -64,8 +76,15 @@ fn each_state_names_itself() {
             assert_eq!(state.status_text(), notice, "{state:?}");
         }
     }
-    assert_eq!(BridgeState::Answered { running: true }.status_text(), "Connected");
-    assert_eq!(BridgeState::Answered { running: false }.status_text(), "Disconnected");
+    for (connection, text) in [
+        (ConnectionState::Stopped, "Disconnected"),
+        (ConnectionState::Connecting, "Connecting..."),
+        (ConnectionState::Reconnecting, "Reconnecting..."),
+        (ConnectionState::Connected, "Connected"),
+        (ConnectionState::Disconnecting, "Disconnecting..."),
+    ] {
+        assert_eq!(BridgeState::Answered(connection).status_text(), text);
+    }
 }
 
 /// A service manager that could not be read names nothing about the service: the bridge is only not responding.

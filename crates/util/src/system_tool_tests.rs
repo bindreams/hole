@@ -14,6 +14,7 @@ fn expected_path(tool: SystemTool) -> &'static str {
         SystemTool::Killall => "/usr/bin/killall",
         SystemTool::Launchctl => "/bin/launchctl",
         SystemTool::Dseditgroup => "/usr/sbin/dseditgroup",
+        SystemTool::Dscl => "/usr/bin/dscl",
         SystemTool::Stat => "/usr/bin/stat",
         SystemTool::Logname => "/usr/bin/logname",
     };
