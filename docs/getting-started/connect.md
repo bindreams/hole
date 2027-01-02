@@ -124,8 +124,8 @@ started, or did not say whether it turned Lockdown on or off, the menu shows **L
 and a message then names the steps that lift the block, ending with commands to run as an administrator. After you have run them, the item stays until
 the bridge answers again. If the bridge has not answered since the app started and the status is **No access to the
 bridge** or **Bridge not installed**, the item is not there: choose **Connect**, or use the commands. An account that may not
-use the bridge has the item whenever the bridge says that it blocks the network, or cannot rule that out, and while a
-connect or disconnect is under way. The commands are in
+use the bridge has the item whenever the bridge says that it blocks the network, or cannot rule that out, while a
+connect or disconnect is under way, and while all that Hole can read about a block is out of date. The commands are in
 [Restoring internet access](troubleshooting.md#restoring-internet-access).
 
 ### An account without access to the bridge
@@ -136,7 +136,7 @@ connected. A connection that Hole [keeps trying](troubleshooting.md#a-connection
 **Connecting...** there.
 
 Such an account can connect, disconnect, and choose **Unblock Network** while Hole blocks the network or is connecting or
-disconnecting. Windows or macOS asks
+disconnecting, and while all that it can read about a block is out of date. Windows or macOS asks
 for an administrator each time, until the account has permanent access. Hole offers that access before the first of these
 prompts. If nobody confirms the prompt, nothing changes. The 10 seconds after which **Unblock Network** shows a message
 start once the prompt is confirmed.
