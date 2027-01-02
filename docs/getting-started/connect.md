@@ -139,7 +139,8 @@ for an administrator each time, until the account has permanent access. Hole off
 prompts. If nobody confirms the prompt, nothing changes. The 10 seconds after which **Unblock Network** shows a message
 start once the prompt is confirmed.
 
-The settings page stays empty, and the menu shows **Lockdown: Unknown**. When a connection ends by itself, Hole does not say
+The settings page stays empty, and the menu shows **Lockdown: Unknown**. The dashboard shows `--` for the traffic figures
+and the uptime, a flat graph, and gray dots for what only the bridge knows. When a connection ends by itself, Hole does not say
 why, and the status can stay at **Connected** until Hole is open in an account that has access.
 
 ### The Lockdown item
