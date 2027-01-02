@@ -4603,5 +4603,5 @@ fn the_event_names_match_the_frontend() {
 #[path = "state_tests/report_order_tests.rs"]
 mod report_order_tests;
 #[allow(dead_code)] // The library has no tray, whose tests use it.
-#[path = "state_tests/report_orders.rs"]
+#[path = "state_tests/every_order_tests.rs"]
 pub(crate) mod report_orders;

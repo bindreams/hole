@@ -1300,11 +1300,10 @@ impl CoverReport {
 
     /// What holds of the report once a block may have come: that something blocks, and no more that Lockdown is not engaged.
     fn once_a_block_may_have_come(self) -> Option<Self> {
-        let standing = match self.standing.is_present() {
-            true => self.standing,
-            false => CoverPresence::Indeterminate,
-        };
-        self.may_block().then_some(Self { standing, ..self })
+        self.may_block().then_some(Self {
+            standing: self.standing.once_one_may_have_come(),
+            ..self
+        })
     }
 
     /// The report a confirmed Disconnect leaves until the next Status. No release is left unconfirmed: a success rules
