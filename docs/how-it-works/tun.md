@@ -72,7 +72,7 @@ The tunnel's own addresses are fixed, one IPv4 and one IPv6 network, named `TUN_
 {src}`crates/tun-engine/src/device/addresses.rs`.
 
 On Windows, Hole does not carry file sharing over NetBIOS (port 139). A shared folder that you reach through the tunnel
-must answer on port 445, as Windows has done by default since Windows 2000.
+must answer on port 445, as Windows does by default.
 
 ## IPv6
 
