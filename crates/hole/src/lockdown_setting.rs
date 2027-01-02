@@ -13,9 +13,9 @@ pub enum LockdownSetting {
         /// turning it on.
         after: Option<bool>,
     },
-    /// The bridge has told nothing that bears on it.
+    /// The app knows of nothing that bears on it.
     Untold,
-    /// The bridge has told something, and what it is now is open.
+    /// What it is now is open: the bridge has told something, or a block was published or had to be assumed.
     Open,
 }
 
@@ -94,7 +94,7 @@ impl LockdownSetting {
         }
     }
 
-    /// Once the bridge has told something that leaves open what it is now.
+    /// Once something bears on it that leaves open what it is now: the bridge has told of it, or there may be a block.
     pub fn once_told_before(self) -> Self {
         match self {
             Self::Told(_) => self,

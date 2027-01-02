@@ -154,18 +154,18 @@ async fn an_account_with_access_never_reads_the_public_status() {
 }
 
 #[skuld::test]
-fn a_published_block_goes_before_a_remembered_one() {
+fn a_published_block_goes_before_a_remembered_one_and_is_remembered() {
     // (what the bridge told this account before it refused it: a standing block, that of a failed connect)
     let remembered = [
-        (None, None),
-        (Some((CoverPresence::Absent, false)), Some(HostBlock::Open)),
-        (Some((CoverPresence::Live, false)), Some(HostBlock::KillSwitch)),
-        (Some((CoverPresence::Absent, true)), Some(HostBlock::ConnectFailed)),
+        None,
+        Some((CoverPresence::Absent, false)),
+        Some((CoverPresence::Live, false)),
+        Some((CoverPresence::Absent, true)),
     ];
-    for (told, before) in remembered {
+    for told in remembered {
         let cell = ProxyStateCell::new();
         if let Some((cover, connect_failed)) = told {
-            cell.commit_status(ConnectionState::Stopped, None, false, standing(cover), connect_failed);
+            cell.commit_status(ConnectionState::Stopped, None, true, standing(cover), connect_failed);
         }
         for (block, expected) in [
             (PublicBlock::On, HostBlock::KillSwitch),
@@ -174,9 +174,10 @@ fn a_published_block_goes_before_a_remembered_one() {
         ] {
             cell.commit_refused(PublicReading::Current(status(PublicConnection::Disconnected, block)));
             assert_eq!(cell.snapshot().block(), expected, "{told:?}, {block:?}");
+            cell.commit_refused(PublicReading::NothingCurrent);
+            let is_remembered = cell.snapshot().block().escapes().unblock;
+            assert_eq!(is_remembered, block != PublicBlock::Off, "{told:?}, {block:?}");
         }
-        cell.commit_refused(PublicReading::NothingCurrent);
-        assert_eq!(cell.snapshot().block(), before.unwrap_or(HostBlock::Open), "{told:?}");
     }
 }
 
@@ -266,6 +267,48 @@ async fn an_own_action_is_not_covered_by_what_came_before_it() {
             app.place.publish("next", action.before);
             app.poll().await;
             assert_eq!(shown(&app.link).0, before, "{:?}", action.click);
+        }
+    };
+    LocalSet::new().run_until(run).await;
+}
+
+/// The person lifts the block while the bridge is not known to answer. What was published before that is no reason to offer
+/// it again, and neither is nothing.
+#[skuld::test]
+async fn a_block_that_the_person_has_lifted_is_not_offered_again_because_of_an_old_line() {
+    let run = async {
+        let [.., unblock] = ACTIONS;
+        for is_silent in [false, true] {
+            let (app, mut prompts, _bridge) = App::refused().await;
+            app.place.publish("old", unblock.before);
+            app.poll().await;
+            app.place.clear();
+            app.poll().await;
+            if is_silent {
+                app.link.cell().commit_silent();
+            }
+            assert!(offers_unblock(&app.link), "silent: {is_silent}");
+
+            *app.superseded.borrow_mut() = vec!["old".parse().unwrap()];
+            let mut clicked = click(&app, Click::Unblock);
+            drop(prompt_of(&mut clicked, &mut prompts).await.allow().await);
+            clicked.await.unwrap();
+            for line in ["old", "none", "old"] {
+                app.place.clear();
+                if line == "old" {
+                    app.place.publish("old", unblock.before);
+                }
+                app.poll().await;
+                let expected = ("No access to the bridge", vec![CONNECT]);
+                assert_eq!(shown(&app.link), expected, "{line}, silent: {is_silent}");
+            }
+
+            app.place.publish("next", unblock.before);
+            app.poll().await;
+            assert!(
+                offers_unblock(&app.link),
+                "silent: {is_silent}: another account has turned it on"
+            );
         }
     };
     LocalSet::new().run_until(run).await;

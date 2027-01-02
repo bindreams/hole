@@ -6,7 +6,7 @@
 //! is shown after it, and a whole reading after everything else shows the newest.
 //!
 //! Once the app knew of a block or had to assume one, Unblock Network is offered until something newer says that there is
-//! none. For an account that the bridge itself has told nothing, that nothing current is published counts as that.
+//! none. After that it is not offered because of an old line, or of none.
 
 use super::report_orders::{interleaved, Tray};
 use super::*;
@@ -52,13 +52,52 @@ fn shown_of(line: Line) -> Shown {
     (text, block != PublicBlock::Off)
 }
 
-/// Whether the last thing known may be a block once `read` is read, if it `may_block` before. What is `named` is old. That
-/// nothing is current is a lasting state too, so it ends what an account was not told by the bridge itself (`is_told`).
-fn may_block_after(may_block: bool, read: Option<&Publication>, named: &[Publication], is_told: bool) -> bool {
-    match read {
-        Some(read) if named.contains(read) => may_block,
-        Some(read) => read.status.block != PublicBlock::Off,
-        None => may_block && is_told,
+/// The last thing that the app knew of a block or had to assume.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LastKnown {
+    /// Nothing that bears on one, or an answer since that may have brought one.
+    Nothing,
+    MayBlock,
+    NoBlock,
+}
+
+impl LastKnown {
+    /// Once `read` is read. What is `named` is old, and that nothing is current tells of no block either way.
+    fn once_read(self, read: Option<&Publication>, named: &[Publication]) -> Self {
+        match read {
+            Some(read) if named.contains(read) => self,
+            Some(read) if read.status.block == PublicBlock::Off => Self::NoBlock,
+            Some(_) => Self::MayBlock,
+            None => self,
+        }
+    }
+
+    /// Once the bridge refuses the account. One that it told of no block before (`is_told`) would not be told of one now.
+    fn once_refused(self, is_told: bool) -> Self {
+        match self {
+            Self::Nothing if is_told => Self::MayBlock,
+            Self::Nothing => Self::Nothing,
+            Self::MayBlock => Self::MayBlock,
+            Self::NoBlock => Self::NoBlock,
+        }
+    }
+
+    fn once_answered(self, elevated: Elevated) -> Self {
+        match self {
+            _ if elevated.releases_the_block() => Self::NoBlock,
+            Self::Nothing => Self::Nothing,
+            Self::MayBlock => Self::MayBlock,
+            Self::NoBlock => Self::Nothing,
+        }
+    }
+
+    /// Whether the menu may show this, if no connect or disconnect is under way.
+    fn allows(self, (text, offers_unblock): Shown) -> bool {
+        match self {
+            Self::Nothing => true,
+            Self::MayBlock => offers_unblock,
+            Self::NoBlock => text != NO_ACCESS || !offers_unblock,
+        }
     }
 }
 
@@ -204,7 +243,7 @@ impl Case<'_> {
             Elevated::UnblockFailed => false,
             _ => is_told_off,
         };
-        is_off && !steps.contains(&&Step::Refused)
+        is_off && !steps.contains(&&Step::Refused) && !steps.contains(&&Step::Sent)
     }
 
     /// The first step after which a rule is broken, and how.
@@ -243,13 +282,17 @@ impl Case<'_> {
         let mut named: Vec<Publication> = Vec::new();
         // What is shown for as long as only that is published.
         let mut kept = None;
-        // Whether the last thing that the app knew or had to assume is a block.
-        let mut may_block = false;
+        let mut last_known = LastKnown::Nothing;
         let mut is_reading_dropped = false;
-        // Whether the bridge has told this account, or a helper of it, of its connection.
-        let mut is_told = self.told.is_some();
+        let mut is_refused = false;
         let steps = self.steps.iter().chain(&POLL);
         for (at, step) in steps.enumerate() {
+            // The app starts a helper only after the bridge has refused the person's own request.
+            if *step == Step::Sent && !is_refused {
+                let _overtaken = link.record(ReqKind::Status, begin(ReqKind::Status), &refused(), None);
+                last_known = last_known.once_refused(self.told.is_some());
+                is_refused = true;
+            }
             match *step {
                 Step::Made => being_made = line(1),
                 Step::Published(i) => {
@@ -265,8 +308,8 @@ impl Case<'_> {
                 Step::Refused => {
                     unreached = link.record(ReqKind::Status, begin(ReqKind::Status), &refused(), None);
                     is_reading_dropped = false;
-                    // From here on this account would not be told of one.
-                    may_block |= self.told.is_some() && link.cell().snapshot().bridge.published_block().is_none();
+                    last_known = last_known.once_refused(self.told.is_some() && !is_refused);
+                    is_refused = true;
                 }
                 Step::Read => read = Some(place.clone()),
                 Step::Noted => {
@@ -274,7 +317,7 @@ impl Case<'_> {
                     let read = read.take().unwrap();
                     let is_empty = read.is_none();
                     if !is_reading_dropped {
-                        may_block = may_block_after(may_block, read.as_ref(), &named, is_told);
+                        last_known = last_known.once_read(read.as_ref(), &named);
                     }
                     link.finish_refused(exchange, read);
                     let is_nothing_kept = kept.is_some_and(|(text, _)| text == CHECKING);
@@ -324,8 +367,7 @@ impl Case<'_> {
                     allowed = Some(now);
                     kept = Some(shown());
                     is_reading_dropped = true;
-                    is_told |= self.elevated.connection().is_some();
-                    may_block &= !self.elevated.releases_the_block();
+                    last_known = last_known.once_answered(self.elevated);
                 }
             }
             // Another account may have turned Lockdown on since an Unblock, and nothing published says no.
@@ -335,8 +377,10 @@ impl Case<'_> {
                 unblocks.push(true);
             }
             let now = shown();
-            if may_block && !now.1 {
-                return Some(format!("after step {at} {now:?} is shown over what may be a block"));
+            if !last_known.allows(now) {
+                return Some(format!(
+                    "after step {at} {now:?} is shown, and last known is {last_known:?}"
+                ));
             }
             let is_under_way = matches!(now.0, "Connecting..." | "Reconnecting..." | "Disconnecting...");
             if is_under_way && now.1 == self.is_lockdown_known_off(at) {
@@ -378,7 +422,7 @@ impl Case<'_> {
             return Some(format!("once it is gone, {menu:?}"));
         }
 
-        may_block = may_block_after(true, place.as_ref(), &named, is_told);
+        last_known = LastKnown::MayBlock.once_read(place.as_ref(), &named);
 
         // The bridge is back. That ends what was shown of it, and the answer before that is no longer there to be kept.
         let back = match is_named {
@@ -394,9 +438,9 @@ impl Case<'_> {
                     shown()
                 ));
             }
-            if may_block && !shown().1 {
+            if !last_known.allows(shown()) {
                 return Some(format!(
-                    "{:?} is shown at the {poll} refusal after that, over what may be a block",
+                    "{:?} is shown at the {poll} refusal after that, and last known is {last_known:?}",
                     shown()
                 ));
             }
