@@ -21,7 +21,9 @@ has already killed every plugin process the state directory records). The bridge
 
 The cover decision reads two things. The **intent** comes from `bridge-lockdown.json`. The **presence** is measured:
 
-- **Windows** asks `FwpmFilterGetByKey0` about every lockdown filter GUID. `Live` means *at least one* is found, because a
+- **Windows** asks `FwpmFilterGetByKey0` about the boot-time twins and every lockdown filter key that each release since 0.3.0
+  deletes. A permit under [a newer key](kill-switch-windows.md#filters-that-an-older-release-does-not-know) proves
+  nothing: an older release leaves it behind when it lifts the cover. `Live` means *at least one* is found, because a
   sweep that was interrupted midway leaves a partial cover, and probing a single filter would call it `Absent` for ever.
 - **macOS** reads the rule label `hole-lockdown` back out of `pfctl -s labels`. A listing that has the label shows the
   cover, even if it then failed or broke off. Any other listing that failed or broke off is no answer: "could not be
@@ -47,9 +49,10 @@ Windows can produce `Live`, `Absent`, `Indeterminate` and `Unreachable`; macOS p
 `decide_cover_recovery(intent, presence)` in {src}`crates/tun-engine/src/routing.rs` is a pure function over the two
 axes. Four rules produce it:
 
-1. `Absent`, `Unreachable` and `NotPermitted` always give `Noop`.
+1. `Absent`, `Unreachable` and `NotPermitted` always give `Noop`. If there is no cover on Windows, the start then deletes
+   [the permits that an older release left](kill-switch-windows.md#filters-that-an-older-release-does-not-know).
 1. `Sweep` needs intent `Off` and a presence of `Live`, `Recorded` or `Indeterminate`. It is the only recovery action
-   that removes the cover, and the only one that touches the operating system.
+   that removes the cover.
 1. `Adopt` needs one of those presences and an intent of `On`, `Unreadable` or `Unset`; `Unset` additionally needs
    positive evidence (`Live` or `Recorded`), because no record plus an unusable answer is no evidence in either direction.
 1. The intent file is repaired to `enabled: true` only for `Unset` over `Live`, and never over `Unreadable`: that record
@@ -86,11 +89,11 @@ on either platform. It records the claim *Lockdown is on, because its cover was 
   ([macOS](kill-switch-macos.md#what-a-macos-restart-under-the-cover-has-to-do)).
 - **The TUN permit is deleted, Windows only.** `delete_tun_permit` removes it, and the next connect adds it again. It
   names the adapter by its `NET_LUID`, a type and an index, and NDIS can hand a freed index to an unrelated wintun
-  adapter, which would then inherit unconditional egress from a stale permit. Recovery does not ask whether a bridge
+  adapter, whose traffic the stale permit would then let through. Recovery does not ask whether a bridge
   holds the adapter, so it can delete the permit of a second bridge that is running
   ([Disclosed residuals](#disclosed-residuals)). macOS deletes nothing. Its permit names the interface, and the kernel
   reuses `utunN` names, so a stale permit can be inherited by another interface of the same name
-  ([#1315](https://github.com/bindreams/hole/issues/1315)).
+  ([Disclosed residuals](#disclosed-residuals)).
 - **The claim is about Lockdown, not about a cover.** Whether a cover is up is only ever measured. The claim stands in
   for `bridge-lockdown.json` while that file has no record or cannot be read, and `promote_adopted_claim` writes the
   file (over `Unset` only) the moment a start honours the claim with a real `install_lockdown`. The claim ends with the
@@ -169,7 +172,12 @@ the unconditional cover release (`release_all_covers` and the free `release_all`
 - **Windows: the TUN permit outlives its adapter.** The traffic of another program's adapter that is given the same
   LUID passes the block: after a crash until the next start of the bridge, at boot between the firewall's start and the
   bridge's, and while the bridge is stopped or reconnecting with the block kept. It also outlives a start that could not
-  ask the firewall or whose delete failed.
+  ask the firewall or whose delete failed. The traffic reaches the program that owns the adapter, on this computer. That
+  program's own connection out is blocked, so nothing reaches the internet.
+- **macOS: the TUN permit outlives its interface.** The traffic of another program's `utun` interface that is given the
+  same name passes the block until the next connect loads the rules again or the block is lifted
+  ([#1315](https://github.com/bindreams/hole/issues/1315)). It reaches that program, on this computer. The program's own
+  connection out is blocked, so nothing reaches the internet.
 - **`Unset` over `Unreachable` adopts nothing.** The routes in are the Base Filtering Engine not running or an RPC
   failure. Unblock is still offered, because `Unreachable` counts as present. What is left unset is the claim: the
   Lockdown checkbox reads unchecked and `standing_cover_expected` answers no, so a connect before the next start installs

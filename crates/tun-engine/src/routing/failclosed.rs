@@ -229,26 +229,25 @@ pub fn admit_own_traffic(lock: &CoverLock, own: Option<&OwnPrograms>) -> Result<
     platform::admit_own_traffic(lock, own)
 }
 
-/// Whether startup recovery disengages the standing cover for a given
-/// decision. There are only two answers, and only one of them opens the host.
+/// What startup recovery does about the standing cover for a given decision. Only one of the answers opens the host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RecoveryDispatch {
-    /// The standing cover's own live/dead disposition is untouched. `Adopt`
-    /// additionally runs [`delete_tun_permit`] (see `recover_lockdown`), which
-    /// only removes a permit and so cannot open the host.
-    Inert,
+    /// The cover stays. [`delete_tun_permit`] only removes a permit and so cannot open the host.
+    DeleteTunPermit,
+    /// There is no cover to act on, only what [`delete_leftover_permits`] may find.
+    DeleteLeftoverPermits,
     /// Disengage the standing cover.
     Disengage,
 }
 
-/// Classify a [`CoverRecovery`](crate::routing::CoverRecovery) into whether it disengages the standing cover.
-/// Pure and platform-free. Only a recorded-off `Sweep` disengages; `Adopt` never does, because a recovery-time
-/// delete would drop a running bridge's server permit when a second bridge adopts the cover (the permit refresh
-/// lives in `engage_lockdown`).
+/// Classify a [`CoverRecovery`](crate::routing::CoverRecovery). Pure and platform-free. Only a recorded-off `Sweep`
+/// disengages; `Adopt` never does, because a recovery-time delete would drop a running bridge's server permit when a
+/// second bridge adopts the cover (the permit refresh lives in `engage_lockdown`).
 pub(crate) fn recovery_dispatch(decision: crate::routing::CoverRecovery) -> RecoveryDispatch {
     use crate::routing::CoverRecovery::*;
     match decision {
-        Noop | Adopt => RecoveryDispatch::Inert,
+        Noop => RecoveryDispatch::DeleteLeftoverPermits,
+        Adopt => RecoveryDispatch::DeleteTunPermit,
         Sweep => RecoveryDispatch::Disengage,
     }
 }
@@ -257,21 +256,19 @@ pub(crate) fn recovery_dispatch(decision: crate::routing::CoverRecovery) -> Reco
 /// startup. cfg-free for `routing::recover_routes`. Best-effort: a `Sweep` that
 /// cannot disengage is logged, not propagated — startup recovery has no caller
 /// to act on it.
-/// `Adopt` also runs [`delete_tun_permit`].
 pub fn recover_lockdown(lock: &CoverLock, decision: crate::routing::CoverRecovery) {
     match recovery_dispatch(decision) {
-        RecoveryDispatch::Inert => {
+        RecoveryDispatch::DeleteTunPermit => {
             // The standing cover must survive the restart, and may not be ours. On macOS a dead utun name in the
             // `pass out quick on <tun>` line matches no live interface; pf does not survive a reboot, so the next
             // connect's `engage_lockdown` re-enables pf and reloads the ruleset (the boot-to-first-connect interval is
             // unprotected).
-            if decision == crate::routing::CoverRecovery::Adopt {
-                delete_tun_permit(lock);
-            }
-            tracing::info!(
-                ?decision,
-                "lockdown recovery: no OS action beyond the TUN-permit delete"
-            );
+            delete_tun_permit(lock);
+            tracing::info!("lockdown recovery: the standing cover stays");
+        }
+        RecoveryDispatch::DeleteLeftoverPermits => {
+            delete_leftover_permits(lock);
+            tracing::info!("lockdown recovery: no standing cover to act on");
         }
         RecoveryDispatch::Disengage => {
             tracing::info!("lockdown recovery: sweeping leftover cover (intent off)");
@@ -304,6 +301,19 @@ pub fn recover_lockdown(lock: &CoverLock, decision: crate::routing::CoverRecover
 pub fn delete_tun_permit(lock: &CoverLock) {
     #[cfg(target_os = "windows")]
     platform::delete_tun_permit(lock);
+    #[cfg(not(target_os = "windows"))]
+    let _ = lock;
+}
+
+/// Windows only: where no standing cover is, delete the permits of one that a release without their keys left behind when
+/// it lifted it (docs/contributing/maintainers/ship-blockers.md). They block nothing and prove no cover
+/// ([`lockdown_cover_presence`]). Called from [`recover_lockdown`] on `Noop`, before the sweep of the transient cover, which
+/// can then delete the containers too. Nothing is deleted where a cover stands or the firewall gives no usable answer.
+///
+/// A no-op on macOS, whose cover is one ruleset.
+pub fn delete_leftover_permits(lock: &CoverLock) {
+    #[cfg(target_os = "windows")]
+    platform::delete_leftover_permits(lock);
     #[cfg(not(target_os = "windows"))]
     let _ = lock;
 }

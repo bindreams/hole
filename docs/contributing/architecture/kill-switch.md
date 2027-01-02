@@ -51,14 +51,14 @@ hold it up.
 
 The presence values:
 
-| Value           | Meaning                                                                                                                                           | Produced on |
-| --------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
-| `Live`          | The operating system shows the cover, or a residue of it. On Windows, at least one lockdown filter exists.                                        | Both        |
-| `Recorded`      | The operating system shows no cover, but the bridge's own record of one remains and was never confirmed released. The state after a reboot.       | macOS       |
-| `Absent`        | The operating system was asked, said no, and no record contradicts it.                                                                            | Both        |
-| `Indeterminate` | The operating system answered, but not in a usable way (a filter query denied by its access list).                                                | Windows     |
-| `Unreachable`   | The operating system could not be asked (the Base Filtering Engine cannot be reached; `pfctl` did not answer a root bridge and no record exists). | Both        |
-| `NotPermitted`  | pf refuses a bridge that is not root, and no record exists. The app is told `Unreachable`.                                                        | macOS       |
+| Value           | Meaning                                                                                                                                                                                                                                 | Produced on |
+| --------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------- |
+| `Live`          | The operating system shows the cover, or a residue of it. On Windows, at least one lockdown filter exists, other than [the permits an older release leaves behind](kill-switch-windows.md#filters-that-an-older-release-does-not-know). | Both        |
+| `Recorded`      | The operating system shows no cover, but the bridge's own record of one remains and was never confirmed released. The state after a reboot.                                                                                             | macOS       |
+| `Absent`        | The operating system was asked, said no, and no record contradicts it.                                                                                                                                                                  | Both        |
+| `Indeterminate` | The operating system answered, but not in a usable way (a filter query denied by its access list).                                                                                                                                      | Windows     |
+| `Unreachable`   | The operating system could not be asked (the Base Filtering Engine cannot be reached; `pfctl` did not answer a root bridge and no record exists).                                                                                       | Both        |
+| `NotPermitted`  | pf refuses a bridge that is not root, and no record exists. The app is told `Unreachable`.                                                                                                                                              | macOS       |
 
 Only `Absent` means nothing is blocking. `Indeterminate`, `Unreachable` and `NotPermitted` mean the probe could not
 answer, and every site that offers an escape resolves them toward "still blocked", except Disconnect on `NotPermitted`
@@ -90,7 +90,8 @@ session is not dynamic, because a dynamic session deletes its filters when the p
 
 Outgoing connections (`ALE_AUTH_CONNECT`, IPv4 and IPv6) are permitted when they are:
 
-- to loopback, matched by the loopback flag and by the address range;
+- to loopback, matched by the loopback flag, by the address range and, for multicast and broadcast, by the interface
+  type;
 - on the TUN interface, matched by its LUID, which each engage takes from the session's open device and never from a
   record;
 - from the plugin binary or from the bridge's own executable, matched by file path (App-ID);

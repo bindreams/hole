@@ -2300,12 +2300,12 @@ fn adopt_deletes_nothing() {
     use failclosed::RecoveryDispatch;
     assert_eq!(
         failclosed::recovery_dispatch(Adopt),
-        RecoveryDispatch::Inert,
+        RecoveryDispatch::DeleteTunPermit,
         "Adopt must not disengage the standing cover"
     );
     assert_eq!(
         failclosed::recovery_dispatch(Noop),
-        RecoveryDispatch::Inert,
+        RecoveryDispatch::DeleteLeftoverPermits,
         "Noop must not disengage the standing cover"
     );
     assert_eq!(
