@@ -12,6 +12,7 @@ use hole_common::settings::{Revision, SystemSettings};
 
 use crate::asked::asked_tests::{is_asking, Task};
 use crate::asked::{Ask, Asks, Change};
+use crate::elevation::elevation_tests::with_reply;
 use crate::elevation::report::Report;
 use crate::setup::BridgeInstallStatus;
 use crate::state::state_tests::{admit, noop_hook, serve_router, test_link, test_socket_path, Outcome, EVERY_OUTCOME};
@@ -114,8 +115,8 @@ async fn an_elevated_change_fails_as_one_sent_by_the_app_does() {
             outcome => failure_after(outcome).map(|(failure, _)| failure),
         };
         let Some(expected) = expected else { continue };
-        let run = match Report::<ChangeReply>::of(&Err(error)) {
-            Report::Answered(reply) => ElevationResult::Answered(reply),
+        let run = match Report::<ChangeReply>::of(&Err(error), Vec::new()) {
+            Report::Answered { reply, .. } => with_reply(reply),
             Report::Failed(failure) => ElevationResult::Failed(failure),
             Report::Withdrawn => panic!("{outcome:?}"),
         };
@@ -132,15 +133,9 @@ fn elevated_run_table() {
     use ChangeFailure::*;
     let message = || "m".to_owned();
     let rows = [
-        (ElevationResult::Answered(ChangeReply::Kept), Ok(())),
-        (
-            ElevationResult::Answered(ChangeReply::Rejected(message())),
-            Err(Rejected(message())),
-        ),
-        (
-            ElevationResult::Answered(ChangeReply::NotStored(message())),
-            Err(NotStored(message())),
-        ),
+        (with_reply(ChangeReply::Kept), Ok(())),
+        (with_reply(ChangeReply::Rejected(message())), Err(Rejected(message()))),
+        (with_reply(ChangeReply::NotStored(message())), Err(NotStored(message()))),
         (ElevationResult::Silent, Err(Unconfirmed)),
         (ElevationResult::Cancelled, Err(NotAdmitted)),
         (ElevationResult::Withdrawn, Err(TakenBack)),
@@ -290,7 +285,7 @@ async fn a_refused_account_changes_the_settings_with_administrator_permission() 
             if admitted_after {
                 admit(&path, true);
             }
-            std::future::ready(ElevationResult::Answered(ChangeReply::Kept))
+            std::future::ready(with_reply(ChangeReply::Kept))
         };
 
         let changed = change_through(
@@ -344,7 +339,7 @@ async fn a_change_waits_for_the_question_about_the_one_before_it() {
             asked_tx.send(()).unwrap();
             answered.await.unwrap();
             events.lock().unwrap().push("first is answered");
-            ElevationResult::Answered(ChangeReply::Kept)
+            with_reply(ChangeReply::Kept)
         },
     );
     let asked_second = Arc::new(a_change_of(&asks));
@@ -356,7 +351,7 @@ async fn a_change_waits_for_the_question_about_the_one_before_it() {
         a_change(),
         gate("second begins"),
         no_install,
-        |_| std::future::ready(ElevationResult::Answered(ChangeReply::Kept)),
+        |_| std::future::ready(with_reply(ChangeReply::Kept)),
     );
     let (mut first, mut second) = (Box::pin(first), Box::pin(second));
     tokio::select! {
@@ -517,7 +512,7 @@ async fn a_helper_that_runs_at_once_has_a_change_that_an_exit_can_take_back() {
                 goes_on.recv().unwrap();
                 let taken = take(request.path()).unwrap();
                 let ended = match &taken {
-                    TakeOutcome::Request(_) => ElevationResult::Answered(ChangeReply::Kept),
+                    TakeOutcome::Request(_) => with_reply(ChangeReply::Kept),
                     TakeOutcome::Claimed | TakeOutcome::NotThere => ElevationResult::Withdrawn,
                 };
                 taken_tx.send(taken).unwrap();
@@ -674,7 +669,7 @@ async fn a_question_that_outlives_its_change_keeps_the_next_one_from_opening() {
                 let prompt = open();
                 let start = move |_| {
                     prompt();
-                    std::future::ready(ElevationResult::Answered(ChangeReply::Kept))
+                    std::future::ready(with_reply(ChangeReply::Kept))
                 };
                 crate::elevation::elevate(&questions, request, || false, start)
             },

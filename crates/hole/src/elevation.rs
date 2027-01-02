@@ -21,23 +21,25 @@
 
 pub mod report;
 
-use crate::asked::{Asked, AskedChange, OpenDisconnect, SendEnd, Ticket, Withdrawn};
+use crate::asked::{Asked, AskedChange, AskedUnblock, OpenDisconnect, SendEnd, Ticket, Withdrawn};
 use crate::bridge_client::SendFailureKind;
 use crate::bridge_state::PERMISSION_REQUIRED;
 use crate::handover::Handover;
 use crate::questions::{Panicked, QuestionTurn, Questions};
 use crate::setup;
 use crate::state::AppState;
+use hole_common::edition::Edition;
 use hole_common::protocol::{BridgeRequest, PlainRequest};
 use hole_common::settings::SettingsChange;
-use report::{ChangeReply, Reply, Report, SendFailure, StartReply, StopReply};
+use report::{ChangeReply, Reply, Report, SendFailure, StartReply, StopReply, UnblockReply};
 use std::future::Future;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+use tokio::sync::Notify;
 use tracing::{error, info};
 
-/// Called when a connect, a disconnect or a settings change fails with PermissionDenied. Returns an
+/// Called when a connect, a disconnect, an unblock or a settings change fails with PermissionDenied. Returns an
 /// [`ElevationResult`].
 ///
 /// If this is the first time PermissionDenied is encountered, shows a single
@@ -124,6 +126,32 @@ impl ElevationRequest for ElevatedChange {
 
     // As for a Connect.
     fn waits_for_the_person(&self, _waits: bool) {}
+}
+
+/// The Unblock asked for. It is the way out, so nothing takes it back.
+#[derive(Debug)]
+pub struct ElevatedUnblock<'a> {
+    pub asked: &'a AskedUnblock,
+    /// Notified once the request no longer waits for the person.
+    pub helper_runs: &'a Notify,
+}
+
+impl ElevationRequest for ElevatedUnblock<'_> {
+    type Reply = UnblockReply;
+
+    fn request(&self) -> BridgeRequest {
+        self.asked.request().expect("the bridge has refused it, so it was sent")
+    }
+
+    fn ticket(&self) -> Option<&Ticket> {
+        None
+    }
+
+    fn waits_for_the_person(&self, waits: bool) {
+        if !waits {
+            self.helper_runs.notify_one();
+        }
+    }
 }
 
 /// What the elevated helper is started for. Each is one UAC prompt.
@@ -257,7 +285,8 @@ pub fn encode_request(request: &BridgeRequest) -> String {
 /// How an elevated run ended, `R` being what the bridge can answer to its request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ElevationResult<R> {
-    Answered(R),
+    /// See [`Report::Answered`].
+    Answered { reply: R, superseded: Vec<Edition> },
     /// The request has no usable answer.
     Failed(SendFailure),
     /// The helper was started and did not report what it did, so it may have sent the request.
@@ -291,7 +320,7 @@ impl<R> ElevationResult<R> {
             Self::GrantFailed => Some(GRANT_FAILED_MESSAGE),
             Self::LaunchFailure => Some(LAUNCH_FAILURE_MESSAGE),
             Self::Silent => Some(SILENT_MESSAGE),
-            Self::Answered(_) => None,
+            Self::Answered { .. } => None,
             Self::Failed(_) => None,
             Self::Cancelled => None,
             Self::Withdrawn => None,
@@ -301,7 +330,7 @@ impl<R> ElevationResult<R> {
     /// How far the request of the run that ended so came.
     fn send_end(&self) -> SendEnd {
         match self {
-            Self::Answered(_) => SendEnd::Answered,
+            Self::Answered { .. } => SendEnd::Answered,
             Self::Failed(failure) => SendEnd::of_failure(failure.kind),
             Self::Silent => SendEnd::MayStillArrive,
             Self::Cancelled => SendEnd::NotReached,
@@ -334,7 +363,7 @@ fn send_result_from<R>(end: HelperEnd, report: impl FnOnce() -> std::io::Result<
         HelperEnd::Succeeded | HelperEnd::Failed | HelperEnd::Unknown => {}
     }
     match report() {
-        Ok(Report::Answered(reply)) => ElevationResult::Answered(reply),
+        Ok(Report::Answered { reply, superseded }) => ElevationResult::Answered { reply, superseded },
         Ok(Report::Failed(failure)) => ElevationResult::Failed(failure),
         // A send that did not take place cannot fail, so the grant before it did.
         Ok(Report::Withdrawn) if end == HelperEnd::Failed => ElevationResult::GrantFailed,
@@ -453,4 +482,4 @@ async fn helper_ended<C: Send + 'static>(
 
 #[cfg(test)]
 #[path = "elevation_tests.rs"]
-mod elevation_tests;
+pub(crate) mod elevation_tests;

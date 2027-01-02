@@ -101,6 +101,24 @@ describe("what is shown", () => {
     expect(el("disconnect-btn").textContent).toBe("Disconnect (lifts the block)");
   });
 
+  // What the service publishes is shown as an answer is. Without it, the notice says that there is no access.
+  it.each([
+    ["connected", null, "Connected", "stop_proxy", false],
+    ["connecting", null, "Connecting...", "stop_proxy", false],
+    ["disconnecting", null, "Disconnecting...", "stop_proxy", false],
+    ["stopped", null, "Disconnected", "start_proxy", true],
+    ["stopped", "No access to the bridge", "No access to the bridge", "start_proxy", false],
+  ] as const)("to an account without access: %s, %s", async (state, bridge_notice, text, command, offersDisconnect) => {
+    const says = await dashboard(snapshot(1, state, { bridge_notice }));
+    expect([word(), el("disconnect-btn").hidden]).toEqual([text, true]);
+    // The app tells of no block while nothing is published.
+    says(snapshot(2, state, { bridge_notice, disconnect_lifts_block: bridge_notice === null }));
+    expect([word(), el("disconnect-btn").hidden]).toEqual([text, !offersDisconnect]);
+    power();
+    await idle();
+    expect(commands()).toEqual([command]);
+  });
+
   it("names a bridge that did not answer in place of Disconnected, until it answers", async () => {
     const says = await dashboard(snapshot(1, "stopped", { bridge_notice: "Bridge stopped" }));
     expect(word()).toBe("Bridge stopped");

@@ -947,8 +947,6 @@ If the first one answers that it could not find the service, it is already stopp
 If the last one answers that a bridge is running, wait a moment and run it again.";
 
 const NO_ANSWER_YET: &str = "Hole has not answered, so the network may still be blocked.";
-const REFUSED: &str =
-    "Your account is not allowed to use Hole's background service, so the network may still be blocked.";
 const UNREACHABLE: &str = "Hole's background service could not be reached, so the network may still be blocked.";
 
 fn unblock_text(what: &str) -> String {
@@ -961,6 +959,16 @@ fn unblock_text(what: &str) -> String {
          3. If you still have no internet after that, or you cannot restart, run these as \
          an administrator. {UNLOCK_BY_HAND}"
     )
+}
+
+/// An Unblock that the bridge does not refuse, so nobody asks for an administrator.
+async fn unblock_unelevated<F: std::future::Future<Output = ()>>(
+    link: &BridgeLink,
+    bound: impl Fn() -> F,
+    tell: impl Fn(String, Message),
+) {
+    let elevate = async |unblock: ElevatedUnblock<'_>| panic!("{unblock:?}");
+    unblock_telling(link, link.asks().ask_unblock(), false, bound, elevate, tell).await
 }
 
 /// An Unblock clicked in the tray against `bridge`, whose person is told of the silence at once: the bound is over
@@ -978,10 +986,9 @@ async fn told_of_a_late_answer(name: &str, bridge: axum::Router, answer: impl Fn
         false,
     );
     let told = Mutex::new(Vec::new());
-    let mut click = Box::pin(unblock_telling(
+    let mut click = Box::pin(unblock_unelevated(
         &link,
-        link.asks().ask_unblock(),
-        std::future::ready(()),
+        || std::future::ready(()),
         |text, _told| told.lock().unwrap().push(text),
     ));
     assert!(poll_once(click.as_mut()).is_pending());
@@ -1051,12 +1058,9 @@ async fn an_unblock_answered_in_time_tells_only_of_a_failure() {
     for (path, expected) in cases {
         let link = test_link(path.clone(), noop_hook());
         let told = Mutex::new(Vec::new());
-        unblock_telling(
-            &link,
-            link.asks().ask_unblock(),
-            std::future::pending(),
-            |text, _told| told.lock().unwrap().push(text),
-        )
+        unblock_unelevated(&link, std::future::pending::<()>, |text, _told| {
+            told.lock().unwrap().push(text)
+        })
         .await;
         assert_eq!(told.into_inner().unwrap(), expected, "{path:?}");
     }
@@ -1093,8 +1097,8 @@ async fn exit_during(request: &str, reply: fn() -> axum::response::Response) -> 
     let tell = |text, message| told.lock().unwrap().push((text, message));
     let click = async {
         match request {
-            "unblock" => unblock_telling(&link, link.asks().ask_unblock(), std::future::pending(), tell).await,
-            "late unblock" => unblock_telling(&link, link.asks().ask_unblock(), std::future::ready(()), tell).await,
+            "unblock" => unblock_unelevated(&link, std::future::pending::<()>, tell).await,
+            "late unblock" => unblock_unelevated(&link, || std::future::ready(()), tell).await,
             _ => change_lockdown(&link, link.asks().ask(Ask::LockdownOff), || {}, tell).await,
         }
     };
@@ -1424,8 +1428,6 @@ fn unblock_outcome_tells_the_bridges_own_failure_from_no_usable_answer() {
         Err(UnblockProblem::Failed("boom".into()))
     );
     assert_eq!(unblock_outcome(&Err(transport_err())), Err(UnblockProblem::Unreachable));
-    let refused = unblock_outcome(&Err(ClientError::PermissionDenied)).unwrap_err();
-    assert_eq!(refused.message(), unblock_text(REFUSED));
     // A same-build contract breach.
     assert_eq!(
         unblock_outcome(&Ok(status_resp(ConnectionState::Stopped))),
@@ -1645,7 +1647,7 @@ fn tray_names_a_bridge_that_did_not_answer() {
     use crate::bridge_state::{NoAnswer, ServiceState};
     use crate::setup::BridgeInstallStatus;
     let table = [
-        (NoAnswer::NoAccess, "No access to the bridge"),
+        (NoAnswer::NoAccess(None), "No access to the bridge"),
         (
             NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::NotInstalled)),
             "Bridge not installed",
@@ -1689,7 +1691,7 @@ fn every_no_answer() -> Vec<crate::bridge_state::NoAnswer> {
     use hole_bridge::disable_record::DisabledBy;
     let mut all = vec![
         NoAnswer::NotYet(ConnectionState::Stopped),
-        NoAnswer::NoAccess,
+        NoAnswer::NoAccess(None),
         NoAnswer::Silent(ConnectionState::Stopped),
         NoAnswer::Unreachable(ServiceState::Unmanaged),
         NoAnswer::Unreachable(ServiceState::Unreadable),
@@ -1716,7 +1718,7 @@ fn a_failed_connect_hides_no_reason_why_the_bridge_does_not_answer() {
         let a = tray_actions(BridgeState::Unanswered(why), None, HostBlock::ConnectFailed, false);
         let status = match why {
             NoAnswer::NotYet(_) => "Blocked — connect failed",
-            NoAnswer::NoAccess | NoAnswer::Silent(_) | NoAnswer::Unreachable(_) => why.status_text(),
+            NoAnswer::NoAccess(_) | NoAnswer::Silent(_) | NoAnswer::Unreachable(_) => why.status_text(),
         };
         assert_eq!(a.status, status, "{why:?}");
         assert_eq!(a.action_id, ID_BLOCKED_RETRY, "{why:?}");
@@ -1747,6 +1749,8 @@ fn a_transition_is_named_over_a_bridge_that_did_not_answer() {
 mod click_tests;
 #[path = "tray_tests/not_admitted_tests.rs"]
 mod not_admitted_tests;
+#[path = "tray_tests/public_status_tests.rs"]
+mod public_status_tests;
 #[path = "tray_tests/report_order_tests.rs"]
 mod report_order_tests;
 #[path = "tray_tests/silent_bridge_tests.rs"]

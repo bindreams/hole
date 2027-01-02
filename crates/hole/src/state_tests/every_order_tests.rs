@@ -373,7 +373,7 @@ enum Step {
 }
 
 /// Every order of the steps of both that keeps the order of each.
-fn interleaved(a: &[Step], b: &[Step]) -> Vec<Vec<Step>> {
+pub(super) fn interleaved<Step: Copy>(a: &[Step], b: &[Step]) -> Vec<Vec<Step>> {
     let (Some((first_a, rest_a)), Some((first_b, rest_b))) = (a.split_first(), b.split_first()) else {
         return vec![[a, b].concat()];
     };
@@ -407,7 +407,7 @@ fn orders_of_two(first: Request, second: Request) -> Vec<Vec<Step>> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Mode {
     NamedAtOnce,
-    /// After the last step.
+    /// After the last step. So is the public status read.
     NamedLate,
     Update,
 }
@@ -437,7 +437,7 @@ impl Menu {
         self.items.iter().any(|text| is_disconnect(text))
     }
 
-    fn offers_unblock(&self) -> bool {
+    pub(super) fn offers_unblock(&self) -> bool {
         self.items.iter().any(|text| text.starts_with("Unblock Network"))
     }
 }
@@ -547,7 +547,7 @@ impl<'a> Findings<'a> {
     async fn check(&mut self, requests: &[Request<'_>], steps: &[Step], tolds: &[Option<Report>]) {
         let is_unnamed = |request: &Request| {
             let end = request.answer.map(|answer| answer.end);
-            is_about_the_connection(request.kind) && matches!(end, Some(End::NotReached | End::Broken))
+            is_about_the_connection(request.kind) && matches!(end, Some(End::NotReached | End::Broken | End::Refused))
         };
         let modes = [
             Some(Mode::NamedAtOnce),
@@ -665,7 +665,13 @@ fn is_about_the_connection(kind: ReqKind) -> bool {
 impl Case<'_> {
     async fn carry_out(&self, tray: &Tray) -> ProxySnapshot {
         let nowhere = PathBuf::new;
-        let link = BridgeLink::with_service_log_dir(nowhere(), nowhere(), noop_hook(), stopped_service());
+        let link = BridgeLink::with_service_log_dir(
+            nowhere(),
+            nowhere(),
+            noop_hook(),
+            stopped_service(),
+            nothing_published(),
+        );
         let begin = |kind| {
             let decision = match self.mode {
                 Mode::Update => CutoverDecision::Mask,
@@ -792,10 +798,10 @@ impl Case<'_> {
             .enumerate()
             .filter_map(|(at, step)| Some((at, word(step)?)));
         let words: Vec<_> = words.collect();
-        // The service manager is asked last, and no silence answers for it.
+        // The service manager is asked last, and the public status is read last. No silence answers for either.
         let last_exchange = words.iter().rev().find(|(at, _)| self.steps[*at] != Step::Silence);
-        if self.mode == Mode::NamedLate && last_exchange.is_some_and(|(_, word)| *word == Some(UNREACHED)) {
-            return UNREACHED;
+        if let (Mode::NamedLate, Some((_, Some(text)))) = (self.mode, last_exchange) {
+            return text;
         }
         let heard = match words.last() {
             Some((_, Some(text))) => return text,

@@ -1,6 +1,7 @@
 //! [`report_orders`](crate::state::state_tests::report_orders), as the tray and the dashboards show and offer them.
 
 use super::*;
+use crate::state::state_tests::public_orders;
 use crate::state::state_tests::report_orders::{self, Menu, Tray};
 use crate::state::ReqKind;
 
@@ -48,6 +49,11 @@ tests_of_the_orders! { a_status_and_this_command:
     no_order_of_any_two_reports_and_an_unblock_shows_an_old_one_as_current(Unblock),
     no_order_of_any_two_reports_and_lockdown_on_shows_an_old_one_as_current(LockdownOn),
     no_order_of_any_two_reports_and_lockdown_off_shows_an_old_one_as_current(LockdownOff),
+}
+
+#[skuld::test]
+fn no_order_of_a_refusal_a_publication_and_an_elevated_answer_shows_what_was_before_the_answer() {
+    public_orders::a_refused_account(&TRAY);
 }
 
 #[skuld::test]

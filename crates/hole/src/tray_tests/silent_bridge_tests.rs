@@ -4,8 +4,8 @@ use super::*;
 use crate::bridge_state::{NoAnswer, ServiceState};
 use crate::setup::BridgeInstallStatus;
 use crate::state::state_tests::{
-    marker_in, noop_hook, poll_once, record_all, record_status, serve_router, standing, status_of, status_response,
-    test_link, test_socket_path, transport_err, Outcome,
+    marker_in, noop_hook, nothing_published, poll_once, record_all, record_status, serve_router, standing, status_of,
+    status_response, test_link, test_socket_path, transport_err, Outcome,
 };
 use crate::state::{poll_status, ReqKind, SettingsCell};
 use axum::routing::{get, post};
@@ -62,6 +62,7 @@ async fn bridge(name: &str) -> Bridge {
             noop_hook(),
             Arc::new(|_| cosca::identity::Liveness::Alive),
             Arc::new(|| panic!("a bridge that takes the connection was reached")),
+            nothing_published(),
         ),
         settings: SettingsCell::new(Box::new(|| {})),
         requests: Requests { answers, arrived },
@@ -353,7 +354,7 @@ async fn what_is_shown_of_a_bridge_that_does_not_answer_follows_from_what_it_tol
                 Some(STOPPED)
             }
             Refused => {
-                commit_no_answer(link, NoAnswer::NoAccess);
+                commit_no_answer(link, NoAnswer::NoAccess(None));
                 Some(NO_ACCESS)
             }
             Silent => {
@@ -676,6 +677,7 @@ async fn the_wait_for_the_service_manager_is_no_silence_of_the_bridge() {
             asked.send(()).unwrap();
             answered.lock().unwrap().recv().unwrap()
         }),
+        nothing_published(),
     );
     let settings = SettingsCell::new(Box::new(|| {}));
     let bound = Bound::new();
@@ -749,7 +751,7 @@ fn a_block_that_nobody_told_of_is_possible_unless_there_is_no_service_or_it_refu
         let may_block = match why {
             // The bridge has told of something by then.
             NoAnswer::NotYet(_) => continue,
-            NoAnswer::NoAccess => false,
+            NoAnswer::NoAccess(_) => false,
             NoAnswer::Silent(_) => true,
             NoAnswer::Unreachable(Managed(NotInstalled)) => false,
             NoAnswer::Unreachable(Managed(Running)) => true,
@@ -973,7 +975,7 @@ async fn until_something_is_known_of_the_bridge_the_app_says_that_it_checks() {
                 let stopped = ServiceState::Managed(BridgeInstallStatus::Installed);
                 link.cell().commit_unanswered(stopped);
             }
-            Then::Refused => link.cell().commit_refused(),
+            Then::Refused => link.cell().commit_refused(None),
             Then::AnsweredLate => {
                 let answer = status_response(ConnectionState::Stopped);
                 bridge.requests.answer(poll.as_mut(), answer).await;
@@ -988,7 +990,10 @@ async fn until_something_is_known_of_the_bridge_the_app_says_that_it_checks() {
 fn commit_no_answer(link: &BridgeLink, why: NoAnswer) {
     match why {
         NoAnswer::NotYet(_) => unreachable!("no exchange shows it"),
-        NoAnswer::NoAccess => record_status(link, Err(ClientError::PermissionDenied)),
+        NoAnswer::NoAccess(published) => {
+            record_status(link, Err(ClientError::PermissionDenied));
+            link.cell().commit_refused(published);
+        }
         NoAnswer::Unreachable(service) => {
             record_status(link, Err(transport_err()));
             link.cell().commit_unanswered(service);

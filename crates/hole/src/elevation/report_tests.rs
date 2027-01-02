@@ -8,9 +8,9 @@ use hole_common::settings::{Revision, SettingsChange, SettingsView, SystemSettin
 use crate::state::state_tests::{test_start, Outcome, EVERY_OUTCOME};
 
 /// What the app reads after the helper had `answer` to `request`.
-fn told<R: Reply>(request: &BridgeRequest, answer: Answer) -> Report<R> {
+fn told<R: Reply>(request: &BridgeRequest, answer: Answer, superseded: Vec<Edition>) -> Report<R> {
     let file = tempfile::NamedTempFile::new().unwrap().into_temp_path();
-    writer_for(request).expect("the app has it sent")(&file, &answer).unwrap();
+    writer_for(request).expect("the app has it sent")(&file, &answer, superseded).unwrap();
     read_report(&file).unwrap()
 }
 
@@ -23,12 +23,17 @@ fn stored() -> Answer {
     Ok(BridgeResponse::Settings(view))
 }
 
-/// Each answer of the bridge reaches the app as data.
+/// Each answer of the bridge reaches the app as data, with the editions of the public status that it names.
 #[skuld::test]
-fn an_answer_crosses_the_result_file() {
+fn a_report_carries_the_answer_and_the_editions() {
     fn check<R: Reply + Debug + PartialEq>(request: &BridgeRequest, answer: Answer, expected: R) {
         let name = format!("{answer:?}");
-        assert_eq!(told(request, answer), Report::Answered(expected), "{name}");
+        let expected = Report::Answered {
+            reply: expected,
+            superseded: vec!["a".parse().unwrap(), "b".parse().unwrap()],
+        };
+        let editions = vec!["a".parse().unwrap(), "b".parse().unwrap()];
+        assert_eq!(told(request, answer, editions), expected, "{name}");
     }
     let text = || "m".to_owned();
     let start = test_start();
@@ -61,6 +66,11 @@ fn an_answer_crosses_the_result_file() {
         Ok(BridgeResponse::StopFailed(left.clone())),
         StopReply::Error(left),
     );
+
+    let unblock = BridgeRequest::Unblock { supersedes: Vec::new() };
+    check(&unblock, Ok(BridgeResponse::Ack), UnblockReply::Unblocked);
+    let failed = Ok(BridgeResponse::Error { message: text() });
+    check(&unblock, failed, UnblockReply::Failed(text()));
 
     let change = a_change();
     check(&change, stored(), ChangeReply::Kept);
@@ -95,7 +105,7 @@ async fn a_failure_crosses_the_result_file() {
             kind: expected,
             detail: error.to_string(),
         };
-        let told: Report<StopReply> = told(&BridgeRequest::Stop { supersedes: Vec::new() }, Err(error));
+        let told: Report<StopReply> = told(&BridgeRequest::Stop { supersedes: Vec::new() }, Err(error), Vec::new());
         if told != Report::Failed(failure) {
             wrong.push(format!("{outcome:?}: {told:?}"));
         }

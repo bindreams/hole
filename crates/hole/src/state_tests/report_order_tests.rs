@@ -50,6 +50,7 @@ async fn a_connection_lost_in_an_update_that_broke_off_is_told_after_any_answer(
             false => cosca::identity::Liveness::Alive,
         }),
         stopped_service(),
+        nothing_published(),
     );
     link.cell().commit(ConnectionState::Connected);
     for (kind, outcome) in [
@@ -76,7 +77,8 @@ async fn the_answer_to_a_connect_is_newer_than_a_refusal_during_it() {
         let link = test_link(test_socket_path("refused-meanwhile"), noop_hook());
         let asked = link.asks().ask(Ask::Connect);
         let start = link.begin_elevated_run();
-        record_status(&link, Err(ClientError::PermissionDenied));
+        let refused = vec![(ReqKind::Status, Err(ClientError::PermissionDenied))];
+        record_all(&link, None, refused).await;
         // The account is admitted, and the bridge reads its state before it connects.
         record_status(
             &link,

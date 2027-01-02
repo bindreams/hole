@@ -1,11 +1,12 @@
 // IPC client to hole-bridge — HTTP/1.1 over local Unix domain socket.
 
 use bytes::Bytes;
+use hole_common::edition::Edition;
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, DiagnosticsResponse, ErrorResponse, LockdownRequest, MetricsResponse, StartError,
     StatusResponse, StopError, StopRequest, TestServerResponse, UnblockRequest, UpdateApplyRequest, ROUTE_DIAGNOSTICS,
     ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS, ROUTE_STOP,
-    ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
+    ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, SUPERSEDED_HEADER,
 };
 use hole_common::settings::SettingsView;
 use hole_common::update_asset::UpdateRefusal;
@@ -165,6 +166,7 @@ pub struct BridgeClient {
     /// Our own build version, compared against the bridge's
     /// `X-Hole-Bridge-Version` on every response.
     own_version: String,
+    superseded: Vec<Edition>,
 }
 
 impl Drop for BridgeClient {
@@ -207,7 +209,14 @@ impl BridgeClient {
             sender,
             conn_task,
             own_version,
+            superseded: Vec::new(),
         })
+    }
+
+    /// The editions of the public status that the last answer names ([`SUPERSEDED_HEADER`]). One of them may still be
+    /// read after that answer, and is from before it.
+    pub fn superseded(&self) -> &[Edition] {
+        &self.superseded
     }
 
     /// Send a request and wait for the response.
@@ -458,14 +467,15 @@ impl BridgeClient {
         &mut self,
         req: http::Request<Full<Bytes>>,
     ) -> Result<http::Response<hyper::body::Incoming>, ClientError> {
+        self.superseded.clear();
         self.sender.ready().await.map_err(ClientError::Closed)?;
-        self.sender
-            .try_send_request(req)
-            .await
-            .map_err(|mut e| match e.take_message() {
-                Some(_unsent) => ClientError::Closed(e.into_error()),
-                None => ClientError::Transport(e.into_error()),
-            })
+        let sent = self.sender.try_send_request(req).await;
+        let resp = sent.map_err(|mut e| match e.take_message() {
+            Some(_unsent) => ClientError::Closed(e.into_error()),
+            None => ClientError::Transport(e.into_error()),
+        })?;
+        self.superseded = superseded_by(resp.headers());
+        Ok(resp)
     }
 
     /// Compare the bridge's stamped version against ours. An absent header
@@ -606,6 +616,21 @@ async fn error_message(resp: http::Response<hyper::body::Incoming>) -> String {
             .unwrap_or_else(|_| "unknown error".to_string()),
         Err(_) => "failed to read error response".to_string(),
     }
+}
+
+/// The editions that [`SUPERSEDED_HEADER`] names. None if it cannot be read, which is logged.
+fn superseded_by(headers: &http::HeaderMap) -> Vec<Edition> {
+    let Some(named) = headers.get(SUPERSEDED_HEADER) else {
+        return Vec::new();
+    };
+    let editions = named
+        .to_str()
+        .ok()
+        .and_then(|named| named.split(',').map(str::parse).collect::<Result<_, _>>().ok());
+    editions.unwrap_or_else(|| {
+        tracing::warn!(header = ?named, "the editions that an answer of the bridge supersedes cannot be read");
+        Vec::new()
+    })
 }
 
 #[cfg(test)]

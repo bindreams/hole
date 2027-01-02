@@ -1765,7 +1765,7 @@ impl MockBridge {
             ROUTE_STOP,
             axum::routing::post(move || {
                 counted.fetch_add(1, Ordering::SeqCst);
-                async move { answer(send) }
+                async move { ([(hole_common::protocol::SUPERSEDED_HEADER, "a,b")], answer(send)) }
             }),
         );
         if let Some(status) = refresh {
@@ -2043,7 +2043,11 @@ fn grant_access_exits_the_sends_code_when_the_refresh_succeeded() {
 
     assert_eq!(code, 0);
     assert_eq!(bridge.sends(), 1);
-    assert!(matches!(result, Ok(Report::Answered(StopReply::Stopped))), "{result:?}");
+    let expected = Report::Answered {
+        reply: StopReply::Stopped,
+        superseded: vec!["a".parse().unwrap(), "b".parse().unwrap()],
+    };
+    assert_eq!(result.unwrap(), expected);
 }
 
 #[skuld::test]
@@ -2056,7 +2060,16 @@ fn grant_access_still_sends_and_exits_1_when_the_refresh_failed_and_the_send_suc
 
     assert_eq!(code, 1);
     assert_eq!(bridge.sends(), 1, "the send runs even when the refresh failed");
-    assert!(matches!(result, Ok(Report::Answered(StopReply::Stopped))), "{result:?}");
+    assert!(
+        matches!(
+            result,
+            Ok(Report::Answered {
+                reply: StopReply::Stopped,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
 }
 
 #[skuld::test]
@@ -2074,7 +2087,13 @@ fn grant_access_exits_1_when_the_refresh_failed_and_the_send_failed() {
     assert_eq!(code, 1);
     assert_eq!(bridge.sends(), 1);
     assert!(
-        matches!(result, Ok(Report::Answered(StopReply::Error(_)))),
+        matches!(
+            result,
+            Ok(Report::Answered {
+                reply: StopReply::Error(_),
+                ..
+            })
+        ),
         "{result:?}"
     );
 }

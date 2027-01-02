@@ -7,6 +7,7 @@
 use std::io;
 use std::path::Path;
 
+use hole_common::edition::Edition;
 use hole_common::protocol::{BridgeRequest, BridgeResponse, FailedStart, StopError};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -19,8 +20,12 @@ pub type Answer = Result<BridgeResponse, ClientError>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Report<R> {
-    /// The bridge's answer to the request.
-    Answered(R),
+    Answered {
+        /// The bridge's answer to the request.
+        reply: R,
+        /// See [`BridgeClient::superseded`](crate::bridge_client::BridgeClient::superseded).
+        superseded: Vec<Edition>,
+    },
     /// There is no answer that can be used.
     Failed(SendFailure),
     /// Nothing was sent: the app had taken the request back.
@@ -66,6 +71,14 @@ pub enum ChangeReply {
     Rejected(String),
     /// The bridge could not store it. Holds what the bridge tells the person.
     NotStored(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnblockReply {
+    Unblocked,
+    /// Holds what the bridge tells the person.
+    Failed(String),
 }
 
 /// The reply of a request that was never sent.
@@ -115,10 +128,31 @@ impl Reply for ChangeReply {
     }
 }
 
+impl Reply for UnblockReply {
+    fn of(answer: &Answer) -> Option<Self> {
+        match answer {
+            Ok(BridgeResponse::Ack) => Some(Self::Unblocked),
+            Ok(BridgeResponse::Error { message }) => Some(Self::Failed(message.clone())),
+            _ => None,
+        }
+    }
+}
+
+impl UnblockReply {
+    /// The response that this is the reply [of](Reply::of).
+    pub fn into_response(self) -> BridgeResponse {
+        match self {
+            Self::Unblocked => BridgeResponse::Ack,
+            Self::Failed(message) => BridgeResponse::Error { message },
+        }
+    }
+}
+
 impl<R: Reply> Report<R> {
-    pub fn of(answer: &Answer) -> Self {
+    /// `superseded`: see [`Self::Answered`].
+    pub fn of(answer: &Answer, superseded: Vec<Edition>) -> Self {
         if let Some(reply) = R::of(answer) {
-            return Self::Answered(reply);
+            return Self::Answered { reply, superseded };
         }
         let failure = answer.as_ref().err().and_then(|e| {
             Some(SendFailure {
@@ -138,7 +172,7 @@ impl<R: Reply> Report<R> {
 }
 
 /// The helper's side: writes the report of an answer to the file at the path.
-pub type WriteAnswer = fn(&Path, &Answer) -> io::Result<()>;
+pub type WriteAnswer = fn(&Path, &Answer, Vec<Edition>) -> io::Result<()>;
 
 /// How the answer to `request` is reported. `None` for a request that the app never has sent elevated.
 pub fn writer_for(request: &BridgeRequest) -> Option<WriteAnswer> {
@@ -146,6 +180,7 @@ pub fn writer_for(request: &BridgeRequest) -> Option<WriteAnswer> {
         BridgeRequest::Start { .. } => Some(write_answer::<StartReply>),
         BridgeRequest::Stop { .. } => Some(write_answer::<StopReply>),
         BridgeRequest::ChangeSettings(_) => Some(write_answer::<ChangeReply>),
+        BridgeRequest::Unblock { .. } => Some(write_answer::<UnblockReply>),
         BridgeRequest::Status
         | BridgeRequest::Metrics
         | BridgeRequest::Diagnostics
@@ -153,14 +188,13 @@ pub fn writer_for(request: &BridgeRequest) -> Option<WriteAnswer> {
         | BridgeRequest::LockdownOn { .. }
         | BridgeRequest::LockdownOff
         | BridgeRequest::GetSettings
-        | BridgeRequest::Unblock { .. }
         | BridgeRequest::RefreshAccess
         | BridgeRequest::ApplyUpdate { .. } => None,
     }
 }
 
-fn write_answer<R: Reply>(path: &Path, answer: &Answer) -> io::Result<()> {
-    write_report(path, &Report::<R>::of(answer))
+fn write_answer<R: Reply>(path: &Path, answer: &Answer, superseded: Vec<Edition>) -> io::Result<()> {
+    write_report(path, &Report::<R>::of(answer, superseded))
 }
 
 /// The helper's side: writes `report` over the empty file the app made.

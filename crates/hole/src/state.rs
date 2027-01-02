@@ -6,7 +6,9 @@ use crate::bridge_state::{BridgeState, NoAnswer, ServiceState};
 use crate::lockdown_setting::{ChangeEnd, LockdownSetting};
 use crate::questions::Questions;
 use hole::user_store::UserStore;
+use hole_bridge::public_status::{PublicBlock, PublicStatus, Publication};
 use hole_common::attempt_id::AttemptId;
+use hole_common::edition::Edition;
 use hole_common::logging::redact_arm::arm_settings_view;
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, ConnectionKind, ConnectionState, CoverPresence, FailedStart, PlainRequest,
@@ -48,7 +50,12 @@ impl AppState {
             resolve_bridge_socket(std::env::var_os("HOLE_BRIDGE_SOCKET").map(PathBuf::from));
         Self {
             user_store,
-            link: BridgeLink::new(socket_path, self_heal, service_status_probe(externally_supervised)),
+            link: BridgeLink::new(
+                socket_path,
+                self_heal,
+                service_status_probe(externally_supervised),
+                public_status_reader(externally_supervised),
+            ),
             settings: SettingsCell::new(on_settings_changed),
             questions: Questions::default(),
             bridge_externally_supervised: externally_supervised,
@@ -110,11 +117,24 @@ fn service_status_probe(externally_supervised: bool) -> ServiceStatusProbe {
     std::sync::Arc::new(|| ServiceState::of(crate::setup::bridge_install_status()))
 }
 
+/// The reader of the public status. Only the installed service publishes one, so there is none of a bridge that is
+/// externally supervised.
+fn public_status_reader(externally_supervised: bool) -> PublicStatusReader {
+    if externally_supervised {
+        return std::sync::Arc::new(|| None);
+    }
+    std::sync::Arc::new(hole_bridge::public_status::read)
+}
+
 // BridgeLink ==========================================================================================================
 
 /// Asks the service manager for the bridge service's state when the bridge did not answer. Injected so tests state
 /// the answer instead of reading this machine's service.
 pub type ServiceStatusProbe = std::sync::Arc<dyn Fn() -> ServiceState + Send + Sync>;
+
+/// Reads what the bridge has published for every account, `None` if that is not current. Asked when the bridge refused
+/// this account.
+pub type PublicStatusReader = std::sync::Arc<dyn Fn() -> Option<Publication> + Send + Sync>;
 
 /// Fired (off the reactor) whenever a bridge exchange reveals a version
 /// mismatch, to drive the GUI self-heal. Injected so `BridgeLink` stays
@@ -174,6 +194,7 @@ pub struct BridgeLink {
     /// `production_driver_liveness`; tests inject a stub.
     driver_liveness: DriverLiveness,
     service_status: ServiceStatusProbe,
+    public_status: PublicStatusReader,
     /// Held while an exchange commits.
     seen: std::sync::Mutex<Sightings>,
     asks: Asks,
@@ -213,6 +234,8 @@ struct Sightings {
     connection_events: u64,
     /// [`Self::connection_events`] when the bridge last told of its connection.
     told_at: u64,
+    /// The editions of the public status that are older than an answer that was committed.
+    superseded: Vec<Edition>,
 }
 
 impl Sightings {
@@ -263,16 +286,30 @@ struct Exchanged {
 struct Unreached {
     /// [`Sightings::exchanges`] when this was found.
     exchange: u64,
-    decision: CutoverDecision,
+    why: UnreachedKind,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum UnreachedKind {
+    /// The bridge refused this account.
+    Refused,
+    /// Nobody answered.
+    Gone(CutoverDecision),
 }
 
 impl BridgeLink {
-    pub fn new(socket_path: PathBuf, self_heal: SelfHealHook, service_status: ServiceStatusProbe) -> Self {
+    pub fn new(
+        socket_path: PathBuf,
+        self_heal: SelfHealHook,
+        service_status: ServiceStatusProbe,
+        public_status: PublicStatusReader,
+    ) -> Self {
         Self::with_service_log_dir(
             socket_path,
             hole_common::update_marker::service_log_dir(),
             self_heal,
             service_status,
+            public_status,
         )
     }
 
@@ -283,6 +320,7 @@ impl BridgeLink {
         service_log_dir: PathBuf,
         self_heal: SelfHealHook,
         service_status: ServiceStatusProbe,
+        public_status: PublicStatusReader,
     ) -> Self {
         Self::with_service_log_dir_and_liveness(
             socket_path,
@@ -290,6 +328,7 @@ impl BridgeLink {
             self_heal,
             production_driver_liveness(),
             service_status,
+            public_status,
         )
     }
 
@@ -302,6 +341,7 @@ impl BridgeLink {
         self_heal: SelfHealHook,
         driver_liveness: DriverLiveness,
         service_status: ServiceStatusProbe,
+        public_status: PublicStatusReader,
     ) -> Self {
         let cell = ProxyStateCell::new();
         Self {
@@ -313,6 +353,7 @@ impl BridgeLink {
             self_heal,
             driver_liveness,
             service_status,
+            public_status,
             seen: std::sync::Mutex::default(),
         }
     }
@@ -560,8 +601,10 @@ impl BridgeLink {
             Observation::Disconnected => Resolved::Stopped(Stopped::Disconnected),
             // A refusal says nothing about the tunnel: no wedge, and the bridge's last report stands.
             Observation::Refused => {
-                cell.commit_refused();
-                return None;
+                return Some(Unreached {
+                    exchange: seen.exchanges,
+                    why: UnreachedKind::Refused,
+                });
             }
             // It says nothing about the tunnel either.
             Observation::Unblocked => {
@@ -573,7 +616,7 @@ impl BridgeLink {
             Observation::Unreachable => {
                 return Some(Unreached {
                     exchange: seen.exchanges,
-                    decision: start.decision,
+                    why: UnreachedKind::Gone(start.decision),
                 });
             }
         };
@@ -597,35 +640,49 @@ impl BridgeLink {
         None
     }
 
-    /// Name a bridge that could not be reached by asking the service manager, on a blocking thread (the probe
-    /// spawns processes and waits on them), and commit the answer unless a later exchange has sighted the bridge meanwhile:
-    /// that one saw the bridge more recently.
+    /// Find out without the bridge what is so, and commit it unless a later exchange has sighted the bridge meanwhile:
+    /// that one saw the bridge more recently. The service manager names a bridge that could not be reached. The public
+    /// status tells an account that was refused what the bridge does.
     async fn finish_unreached(&self, unreached: Unreached) {
-        let probe = self.service_status.clone();
-        let service = match tokio::task::spawn_blocking(move || probe()).await {
-            Ok(service) => service,
-            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-            // The runtime is shutting down: nobody is left to show the answer to.
-            Err(e) => {
-                tracing::debug!(
-                    error = &e as &dyn std::error::Error,
-                    "the service-manager probe was cancelled"
-                );
+        match unreached.why {
+            UnreachedKind::Refused => {
+                let Some(published) = ask_off_thread(&self.public_status).await else {
+                    return;
+                };
+                self.finish_refused(unreached.exchange, published);
+            }
+            UnreachedKind::Gone(decision) => {
+                let Some(service) = ask_off_thread(&self.service_status).await else {
+                    return;
+                };
+                self.commit_unreached(unreached.exchange, |_seen, cell| {
+                    let stopped = Resolved::Stopped(Stopped::Unreachable(service));
+                    self.commit_resolved(cell, decision, stopped, None);
+                });
+            }
+        }
+    }
+
+    /// Commit what the service has `published`, as it was read after the `exchange` in which the bridge refused this
+    /// account. What an answer [superseded](Self::supersede) is not shown after it: the answer stays.
+    fn finish_refused(&self, exchange: u64, published: Option<Publication>) {
+        self.commit_unreached(exchange, |seen, cell| {
+            let is_superseded = |now: &Publication| seen.superseded.contains(&now.edition);
+            if published.as_ref().is_some_and(is_superseded) {
                 return;
             }
-        };
-        let seen = self.seen.lock().expect("no commit panics");
-        if seen.exchanges != unreached.exchange {
-            return;
-        }
-        self.cell.commit_at_once(false, |cell| {
-            self.commit_resolved(
-                cell,
-                unreached.decision,
-                Resolved::Stopped(Stopped::Unreachable(service)),
-                None,
-            )
+            // Each publication replaces the last, so none of these comes back.
+            seen.superseded.clear();
+            cell.commit_refused(published.map(|now| now.status));
         });
+    }
+
+    /// Commit what was found out after the `exchange`, unless a later one has sighted the bridge.
+    fn commit_unreached(&self, exchange: u64, commit: impl FnOnce(&mut Sightings, &ProxyStateCell)) {
+        let mut seen = self.seen.lock().expect("no commit panics");
+        if seen.exchanges == exchange {
+            self.cell.commit_at_once(false, |cell| commit(&mut seen, cell));
+        }
     }
 
     /// Ask the bridge for its Status. Each time `bound` ends before the bridge has answered, and no other exchange has
@@ -671,6 +728,21 @@ impl BridgeLink {
     pub fn stop_answered_to_elevated_run(&self, answer: BridgeResponse) {
         let unreached = self.record(ReqKind::Stop, self.begin(ReqKind::Stop), &Ok(answer), None);
         debug_assert!(unreached.is_none(), "an answer comes from a bridge that was reached");
+    }
+
+    /// Commit the bridge's `answer` to the Unblock of an elevated run of Hole, as this link's own would be.
+    pub fn unblock_answered_to_elevated_run(&self, answer: BridgeResponse) {
+        let unreached = self.record(ReqKind::Unblock, self.begin(ReqKind::Unblock), &Ok(answer), None);
+        debug_assert!(unreached.is_none(), "an answer comes from a bridge that was reached");
+    }
+
+    /// Take note that what has one of these `editions` of the public status is older than an answer that the caller is
+    /// about to commit. It may still be read after that.
+    pub fn supersede(&self, editions: Vec<Edition>) {
+        let mut seen = self.seen.lock().expect("no commit panics");
+        // A reading that is under way may be of a publication older still.
+        seen.exchanges += 1;
+        seen.superseded.extend(editions);
     }
 
     /// Drive the self-heal hook if the exchange revealed a version mismatch.
@@ -851,6 +923,23 @@ impl BridgeLink {
     }
 }
 
+/// Asks `source` on a blocking thread: it may spawn processes and wait on them. `None` if the runtime is shutting down:
+/// nobody is left to show the answer to.
+async fn ask_off_thread<T: Send + 'static>(source: &std::sync::Arc<dyn Fn() -> T + Send + Sync>) -> Option<T> {
+    let source = source.clone();
+    match tokio::task::spawn_blocking(move || source()).await {
+        Ok(answer) => Some(answer),
+        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+        Err(e) => {
+            tracing::debug!(
+                error = &e as &dyn std::error::Error,
+                "what is known of the bridge without it was not asked for"
+            );
+            None
+        }
+    }
+}
+
 // System-wide settings ================================================================================================
 
 /// Emitted when [`SettingsCell::view`] answers something else than before.
@@ -1025,12 +1114,11 @@ impl OwnChange {
         }
     }
 
-    /// Whether it is still to be told that this failed once the bridge is in this state. What a bridge that did not answer
-    /// does is not known.
+    /// Whether it is still to be told that this failed once the bridge is in this state. It is where nothing tells what
+    /// the bridge does.
     fn failure_outlasts(self, bridge: BridgeState) -> bool {
-        let connection = match bridge {
-            BridgeState::Answered(connection) => connection,
-            BridgeState::Unanswered(_) => return true,
+        let Some(connection) = bridge.known_connection() else {
+            return true;
         };
         match self {
             Self::Connecting => connection == ConnectionState::Stopped,
@@ -1066,10 +1154,11 @@ impl ShownConnection {
         let connection = match (own, bridge) {
             (Some(OwnChange::Connecting), _) => return Self::Connecting,
             (Some(OwnChange::Disconnecting), _) => return Self::Disconnecting,
+            (None, BridgeState::Unanswered(NoAnswer::NoAccess(Some(published)))) => published.connection.into(),
             (None, BridgeState::Unanswered(why)) => {
                 return match why {
                     NoAnswer::NotYet(_) => Self::Checking,
-                    NoAnswer::NoAccess => Self::Stopped,
+                    NoAnswer::NoAccess(_) => Self::Stopped,
                     NoAnswer::Unreachable(_) => Self::Stopped,
                     NoAnswer::Silent(ConnectionState::Stopped) => Self::Stopped,
                     NoAnswer::Silent(ConnectionState::Connecting) => Self::Silent,
@@ -1194,7 +1283,7 @@ impl ProxySnapshot {
     /// told of its end. A bridge that is gone may come back and connect again, even one whose service is not installed: an
     /// upgrade removes the service for a while.
     pub fn has_what_a_stop_ends(&self) -> bool {
-        self.told_of_a_connection() || self.block().escapes().disconnect || self.startup_choice_pending
+        self.told_of_a_connection() || self.told_block().escapes().disconnect || self.startup_choice_pending
     }
 
     fn told_of_a_connection(&self) -> bool {
@@ -1270,8 +1359,20 @@ impl ProxySnapshot {
         })
     }
 
-    /// The block on the network, as of the bridge's last report.
+    /// The block on the network, as far as this account knows. What is published now is newer than what the bridge has
+    /// told.
     pub fn block(&self) -> HostBlock {
+        match self.bridge.published_block() {
+            Some(PublicBlock::On) => HostBlock::KillSwitch,
+            // It could not be ruled out.
+            Some(PublicBlock::Unknown) => HostBlock::KillSwitch,
+            Some(PublicBlock::Off) => HostBlock::Open,
+            None => self.told_block(),
+        }
+    }
+
+    /// The block on the network, as of the bridge's last report to this account.
+    fn told_block(&self) -> HostBlock {
         if self.blocked_until_connected {
             return HostBlock::ConnectFailed;
         }
@@ -1604,11 +1705,12 @@ impl ProxyStateCell {
     /// [`ReqKind::lockdown_after`] has the setting.
     fn commit_unblocked(&self) {
         self.tx.send_if_modified(|snap| {
-            let cover = snap.cover_after_disconnect();
-            if snap.cover == cover && !snap.blocked_until_connected {
+            let (bridge, cover) = (snap.bridge.once_unblocked(), snap.cover_after_disconnect());
+            if (snap.bridge, snap.cover) == (bridge, cover) && !snap.blocked_until_connected {
                 return false;
             }
             snap.seq += 1;
+            snap.bridge = bridge;
             snap.cover = cover;
             snap.blocked_until_connected = false;
             true
@@ -1623,8 +1725,8 @@ impl ProxyStateCell {
     }
 
     /// Commit a refused connection.
-    pub fn commit_refused(&self) {
-        self.commit_bridge_state(|_| BridgeState::Unanswered(NoAnswer::NoAccess));
+    pub fn commit_refused(&self, published: Option<PublicStatus>) {
+        self.commit_bridge_state(|_| BridgeState::Unanswered(NoAnswer::NoAccess(published)));
     }
 
     /// Commit a bridge that leaves a request unanswered.

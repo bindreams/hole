@@ -3,7 +3,7 @@
 use super::*;
 use crate::bridge_state::{NoAnswer, ServiceState};
 use crate::setup::BridgeInstallStatus::Running;
-use crate::state::state_tests::{noop_hook, serve_router, test_socket_path};
+use crate::state::state_tests::{noop_hook, nothing_published, serve_router, test_socket_path};
 use std::path::Path;
 use std::sync::Arc;
 use std::task::Poll;
@@ -15,7 +15,13 @@ fn link_with_probe(
 ) -> (BridgeLink, tempfile::TempDir) {
     let marker_dir = tempfile::tempdir().unwrap();
     let markers = marker_dir.path().to_path_buf();
-    let link = BridgeLink::with_service_log_dir(path.to_path_buf(), markers, noop_hook(), Arc::new(probe));
+    let link = BridgeLink::with_service_log_dir(
+        path.to_path_buf(),
+        markers,
+        noop_hook(),
+        Arc::new(probe),
+        nothing_published(),
+    );
     (link, marker_dir)
 }
 
@@ -24,7 +30,7 @@ fn link_with_probe(
 async fn an_unblock_that_reaches_nobody_gives_the_same_steps_whatever_state_the_service_is_in() {
     let services = every_no_answer().into_iter().filter_map(|why| match why {
         NoAnswer::Unreachable(service) => Some(service),
-        NoAnswer::NotYet(_) | NoAnswer::NoAccess | NoAnswer::Silent(_) => None,
+        NoAnswer::NotYet(_) | NoAnswer::NoAccess(_) | NoAnswer::Silent(_) => None,
     });
     let nobody = test_socket_path("unblock-advice-nobody");
     let mut wrong = Vec::new();
@@ -32,7 +38,7 @@ async fn an_unblock_that_reaches_nobody_gives_the_same_steps_whatever_state_the_
         let (link, _marker_dir) = link_with_probe(&nobody, move || service);
         let told = Mutex::new(Vec::new());
         let tell = |text, _| told.lock().unwrap().push(text);
-        unblock_telling(&link, link.asks().ask_unblock(), std::future::pending(), tell).await;
+        unblock_unelevated(&link, std::future::pending::<()>, tell).await;
         let told = told.into_inner().unwrap();
         if told != [unblock_text(UNREACHABLE)] {
             wrong.push(format!("{service:?}: {told:#?}"));
@@ -75,7 +81,7 @@ async fn exit_at_wait(path: &Path, wait: usize) -> Option<(&'static str, Vec<Str
     });
     let told = Mutex::new(Vec::new());
     let tell = |text, _| told.lock().unwrap().push(text);
-    let click = unblock_telling(&link, link.asks().ask_unblock(), std::future::pending(), tell);
+    let click = unblock_unelevated(&link, std::future::pending::<()>, tell);
     tokio::pin!(click);
     let mut waits = 0;
     let mut release = Some(release);

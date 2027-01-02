@@ -735,6 +735,56 @@ fn a_version_skewed_response_is_rejected_before_its_body_is_parsed() {
     });
 }
 
+// The editions of the public status ===================================================================================
+
+#[skuld::test]
+fn the_last_answer_names_what_it_supersedes() {
+    // (the header, the editions, how many warnings)
+    let table: [(Option<&'static str>, &[&str], usize); 5] = [
+        (Some("a,b"), &["a", "b"], 0),
+        (Some("a"), &["a"], 0),
+        (Some("a,,b"), &[], 1),
+        (Some("a b"), &[], 1),
+        (None, &[], 0),
+    ];
+    for (header, editions, warnings) in table {
+        let expected: Vec<Edition> = editions.iter().map(|edition| edition.parse().unwrap()).collect();
+        let log = garter::tracing_test::captured(|| {
+            rt_current_thread().block_on(async {
+                let path = test_socket_path("superseded");
+                let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+                let named = move || async move {
+                    let header = header.map(|editions| [(SUPERSEDED_HEADER, editions)]);
+                    (header.map(axum::response::AppendHeaders), Json(EmptyResponse {}))
+                };
+                let unnamed = || async { Json(EmptyResponse {}) };
+                let router = axum::Router::new()
+                    .route(ROUTE_STOP, axum::routing::post(named))
+                    .route(ROUTE_UNBLOCK, axum::routing::post(unnamed));
+                let _bridge = serve_one(listener, stamp_version(router));
+                let mut client = BridgeClient::connect(&path).await.unwrap();
+
+                let stop = BridgeRequest::Stop { supersedes: Vec::new() };
+                client.send(stop).await.unwrap();
+                assert_eq!(client.superseded(), expected, "{header:?}");
+
+                let unblock = BridgeRequest::Unblock { supersedes: Vec::new() };
+                client.send(unblock).await.unwrap();
+                assert_eq!(client.superseded(), [], "the answer after {header:?}");
+            })
+        });
+        assert_eq!(log.matches("WARN").count(), warnings, "{header:?}: {log}");
+    }
+}
+
+/// The log of a test is that of its own thread.
+fn rt_current_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
 // Typed 4xx client errors =============================================================================================
 
 /// Stamp the bridge version header on every response (so `check_version` passes).

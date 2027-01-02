@@ -361,7 +361,7 @@ fn proxy_snapshot_serializes_a_breakdown() {
     assert!(none["bridge_notice"].is_null());
     let refused = serde_json::to_value(ProxySnapshot {
         seq: 2,
-        bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
+        bridge: BridgeState::Unanswered(NoAnswer::NoAccess(None)),
         told: Some(ConnectionState::Connected),
         startup_choice_pending: false,
         breakdown: None,
@@ -536,12 +536,57 @@ pub(crate) fn test_link(socket_path: PathBuf, self_heal: SelfHealHook) -> Bridge
         std::process::id(),
         socket_path.file_name().and_then(|s| s.to_str()).unwrap_or("x")
     ));
-    BridgeLink::with_service_log_dir(socket_path, marker_dir, self_heal, stopped_service())
+    BridgeLink::with_service_log_dir(
+        socket_path,
+        marker_dir,
+        self_heal,
+        stopped_service(),
+        nothing_published(),
+    )
 }
 
 /// A service-status stub stating `status` for every read.
 fn service_stub(status: BridgeInstallStatus) -> ServiceStatusProbe {
     std::sync::Arc::new(move || ServiceState::Managed(status))
+}
+
+/// For a link whose test does not turn on the public status.
+pub(crate) fn nothing_published() -> PublicStatusReader {
+    std::sync::Arc::new(|| None)
+}
+
+/// The place of the public status, which holds what the test publishes.
+#[allow(dead_code)] // The library has no tray, whose tests use it.
+#[derive(Default)]
+pub(crate) struct PublicPlace(std::sync::Mutex<Option<Publication>>);
+
+#[allow(dead_code)] // As above.
+impl PublicPlace {
+    pub(crate) fn publish(&self, edition: &str, status: PublicStatus) {
+        *self.0.lock().unwrap() = Some(Publication {
+            status,
+            edition: edition.parse().unwrap(),
+        });
+    }
+
+    /// The process that published has ended, or its line was taken away.
+    pub(crate) fn clear(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+
+    pub(crate) fn reader(self: &std::sync::Arc<Self>) -> PublicStatusReader {
+        let place = std::sync::Arc::clone(self);
+        std::sync::Arc::new(move || place.0.lock().unwrap().clone())
+    }
+}
+
+/// [`test_link`] with this reader of the public status.
+#[allow(dead_code)] // As above.
+pub(crate) fn test_link_reading(socket_path: PathBuf, public_status: PublicStatusReader) -> BridgeLink {
+    BridgeLink {
+        public_status,
+        ..test_link(socket_path, noop_hook())
+    }
 }
 
 /// The service manager's answer for a link whose test does not turn on it: installed, not running.
@@ -562,6 +607,7 @@ fn link_with(path: PathBuf, dir: &std::path::Path, a: cosca::identity::Liveness)
         noop_hook(),
         liveness_stub(a),
         stopped_service(),
+        nothing_published(),
     )
 }
 
@@ -707,8 +753,13 @@ async fn transport_error_names_the_service_state() {
         let path = test_socket_path(&format!("dead-{i}"));
         let _ = std::fs::remove_file(&path);
         let marker_dir = tempfile::tempdir().unwrap();
-        let link =
-            BridgeLink::with_service_log_dir(path, marker_dir.path().to_path_buf(), noop_hook(), service_stub(status));
+        let link = BridgeLink::with_service_log_dir(
+            path,
+            marker_dir.path().to_path_buf(),
+            noop_hook(),
+            service_stub(status),
+            nothing_published(),
+        );
         link.cell().commit(ConnectionState::Connected); // pretend we believed it was running
         let _ = link.send(PlainRequest::Status).await.unwrap_err();
         assert_eq!(
@@ -742,6 +793,7 @@ fn link_counting_probe(path: PathBuf, marker_dir: &std::path::Path) -> (BridgeLi
             asked2.fetch_add(1, Ordering::SeqCst);
             ServiceState::Managed(BridgeInstallStatus::Running)
         }),
+        nothing_published(),
     );
     (link, asked)
 }
@@ -768,6 +820,7 @@ fn the_service_manager_is_asked_off_the_async_thread() {
             *probe_thread2.lock().unwrap() = Some(std::thread::current().id());
             ServiceState::Managed(BridgeInstallStatus::Installed)
         }),
+        nothing_published(),
     );
     runtime.block_on(async {
         let _ = link.send(PlainRequest::Status).await.unwrap_err();
@@ -822,6 +875,7 @@ async fn an_answering_bridge_is_not_looked_up_in_the_service_manager() {
             asked2.fetch_add(1, Ordering::SeqCst);
             ServiceState::Managed(BridgeInstallStatus::Installed)
         }),
+        nothing_published(),
     );
     link.send(PlainRequest::Status).await.unwrap();
     assert_eq!(
@@ -835,16 +889,9 @@ async fn an_answering_bridge_is_not_looked_up_in_the_service_manager() {
 async fn a_refused_connection_commits_no_access() {
     let link = test_link(test_socket_path("refused"), noop_hook());
     link.cell().commit(ConnectionState::Connected); // believed Connected before the refusal
-    assert!(link
-        .record(
-            ReqKind::Status,
-            link.begin_under(ReqKind::Status, CutoverDecision::PassThrough),
-            &Err(ClientError::PermissionDenied),
-            None
-        )
-        .is_none());
+    record_all(&link, None, vec![(ReqKind::Status, Err(ClientError::PermissionDenied))]).await;
     let snap = link.cell().snapshot();
-    assert_eq!(snap.bridge, BridgeState::Unanswered(NoAnswer::NoAccess));
+    assert_eq!(snap.bridge, BridgeState::Unanswered(NoAnswer::NoAccess(None)));
     assert_eq!(snap.seq, 2);
 }
 
@@ -905,7 +952,8 @@ async fn after_a_confirmed_disconnect_a_block_is_possible_again_once_the_bridge_
             "{case}"
         );
 
-        record(ReqKind::Status, Err(ClientError::PermissionDenied));
+        let refused = vec![(ReqKind::Status, Err(ClientError::PermissionDenied))];
+        record_all(&link, None, refused).await;
         assert_eq!(link.cell().snapshot().block(), super::HostBlock::Untold, "{case}");
 
         record(ReqKind::Status, status_with(cover));
@@ -952,16 +1000,11 @@ async fn a_refusal_during_an_abandoned_cutover_is_not_a_failed_update() {
         cosca::identity::Liveness::Dead,
     );
     link.cell().commit(ConnectionState::Connected);
-    assert!(link
-        .record(
-            ReqKind::Status,
-            link.begin_under(ReqKind::Status, CutoverDecision::UnmaskFailed),
-            &Err(ClientError::PermissionDenied),
-            None
-        )
-        .is_none());
+    let start = link.begin_under(ReqKind::Status, CutoverDecision::UnmaskFailed);
+    let refused = link.record(ReqKind::Status, start, &Err(ClientError::PermissionDenied), None);
+    link.finish_unreached(refused.unwrap()).await;
     let snap = link.cell().snapshot();
-    assert_eq!(snap.bridge, BridgeState::Unanswered(NoAnswer::NoAccess));
+    assert_eq!(snap.bridge, BridgeState::Unanswered(NoAnswer::NoAccess(None)));
     assert_eq!(snap.breakdown, None);
 }
 
@@ -977,20 +1020,13 @@ async fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
         standing(CoverPresence::Live),
         true,
     );
-    assert!(link
-        .record(
-            ReqKind::Status,
-            link.begin_under(ReqKind::Status, CutoverDecision::PassThrough),
-            &Err(ClientError::PermissionDenied),
-            None
-        )
-        .is_none());
+    record_all(&link, None, vec![(ReqKind::Status, Err(ClientError::PermissionDenied))]).await;
     let snap = link.cell().snapshot();
     assert_eq!(
         snap,
         ProxySnapshot {
             seq: 3,
-            bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
+            bridge: BridgeState::Unanswered(NoAnswer::NoAccess(None)),
             told: Some(ConnectionState::Stopped),
             startup_choice_pending: false,
             breakdown: Some(Breakdown {
@@ -1160,6 +1196,7 @@ async fn healthy_swept_before_commit_no_false_failure() {
         noop_hook(),
         sweeping_dead_stub(dir.path().to_path_buf()),
         stopped_service(),
+        nothing_published(),
     );
     link.cell().commit(ConnectionState::Connected);
     let _ = link.send(PlainRequest::Status).await;
@@ -1228,6 +1265,7 @@ async fn update_failed_clears_when_marker_gone() {
         noop_hook(),
         liveness_stub(cosca::identity::Liveness::Unknown),
         stopped_service(),
+        nothing_published(),
     );
     link.cell().commit(ConnectionState::Connected);
     link.cell()
@@ -1249,6 +1287,7 @@ async fn assert_wedge_surfaces_failure(case: &str, dir: &std::path::Path) {
         noop_hook(),
         super::production_driver_liveness(),
         stopped_service(),
+        nothing_published(),
     );
     link.cell().commit(ConnectionState::Connected);
     let _ = link.send(PlainRequest::Status).await;
@@ -1346,6 +1385,7 @@ async fn real_live_driver_holds_via_send() {
         noop_hook(),
         super::production_driver_liveness(),
         stopped_service(),
+        nothing_published(),
     );
     link.cell().commit(ConnectionState::Connected);
     let before = link.cell().snapshot().seq;
@@ -1374,6 +1414,7 @@ async fn real_dead_driver_unmasks_once() {
         noop_hook(),
         super::production_driver_liveness(),
         stopped_service(),
+        nothing_published(),
     );
     link.cell().commit(ConnectionState::Connected);
     let _ = link.send(PlainRequest::Status).await;
@@ -2440,7 +2481,8 @@ async fn only_an_unblock_that_the_bridge_answered_tells_of_the_bridge() {
         };
         record(ReqKind::Unblock, &unblocked);
 
-        record(ReqKind::Status, &Err(ClientError::PermissionDenied));
+        let refused = vec![(ReqKind::Status, Err(ClientError::PermissionDenied))];
+        record_all(&link, None, refused).await;
 
         assert_eq!(link.cell().snapshot().block(), block, "{unblocked:?}");
     }
@@ -2585,7 +2627,7 @@ async fn a_connect_that_a_stop_overtook_is_not_shown_as_connected() {
 fn every_unanswered() -> [BridgeState; 5] {
     [
         NoAnswer::Silent(ConnectionState::Stopped),
-        NoAnswer::NoAccess,
+        NoAnswer::NoAccess(None),
         NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::Running)),
         NoAnswer::Unreachable(ServiceState::Unmanaged),
         NoAnswer::Unreachable(ServiceState::Unreadable),
@@ -2755,7 +2797,7 @@ fn a_stop_ends_what_the_bridge_last_told_of() {
 fn a_bridge_that_does_not_answer_keeps_the_connection_that_it_told_of() {
     type Commit = fn(&ProxyStateCell);
     let commits: [(&str, Commit); 4] = [
-        ("refused", ProxyStateCell::commit_refused),
+        ("refused", |cell| cell.commit_refused(None)),
         ("silent", ProxyStateCell::commit_silent),
         ("unreachable", |cell| cell.commit_unanswered(ServiceState::Unmanaged)),
         ("unreachable, update broken off", |cell| {
@@ -2788,9 +2830,9 @@ fn a_bridge_that_does_not_answer_keeps_the_connection_that_it_told_of() {
 #[skuld::test]
 fn a_second_refusal_wakes_nobody() {
     let cell = ProxyStateCell::new();
-    cell.commit_refused();
+    cell.commit_refused(None);
     let seq = cell.snapshot().seq;
-    cell.commit_refused();
+    cell.commit_refused(None);
     assert_eq!(cell.snapshot().seq, seq);
 }
 
@@ -2834,7 +2876,10 @@ impl News {
         let ok = |response| Ok(response);
         let (kind, result) = match self {
             Self::Status(state) => (ReqKind::Status, ok(status_resp(state))),
-            Self::Refused => (ReqKind::Status, Err(ClientError::PermissionDenied)),
+            Self::Refused => {
+                record_status(link, Err(ClientError::PermissionDenied));
+                return link.cell().commit_refused(None);
+            }
             Self::Unreachable => return link.cell().commit_unanswered(ServiceState::Unmanaged),
             Self::LockdownOn => (ReqKind::LockdownOn, ok(BridgeResponse::Ack)),
             Self::LockdownOff => (ReqKind::LockdownOff, ok(BridgeResponse::Ack)),
@@ -4027,7 +4072,7 @@ fn snapshot_after(seen: Seen, decision: CutoverDecision, status_answer: bool) ->
             ..changed
         },
         Seen::NoAccess => ProxySnapshot {
-            bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
+            bridge: BridgeState::Unanswered(NoAnswer::NoAccess(None)),
             ..changed
         },
         Seen::In(ConnectionState::Stopped) if wedged && status_answer => ProxySnapshot {
@@ -4112,6 +4157,7 @@ async fn every_exchange_outcome_commits_only_what_the_bridge_said() {
                     marker_dir.path().to_path_buf(),
                     noop_hook(),
                     service_stub(BridgeInstallStatus::Running),
+                    nothing_published(),
                 );
                 let s0 = before();
                 link.cell().commit_at_once(false, |cell| {
@@ -4446,6 +4492,7 @@ fn link_with_held_probe(
             release_rx.lock().unwrap().recv().unwrap();
             ServiceState::Managed(BridgeInstallStatus::Running)
         }),
+        nothing_published(),
     );
     (link, entered_rx, release_tx)
 }
@@ -4653,8 +4700,11 @@ fn the_event_names_match_the_frontend() {
     }
 }
 
+#[allow(dead_code)] // The library has no tray, whose tests use it.
+#[path = "state_tests/public_order_tests.rs"]
+pub(crate) mod public_orders;
 #[path = "state_tests/report_order_tests.rs"]
 mod report_order_tests;
-#[allow(dead_code)] // The library has no tray, whose tests use it.
+#[allow(dead_code)] // As above.
 #[path = "state_tests/every_order_tests.rs"]
 pub(crate) mod report_orders;

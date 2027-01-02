@@ -3,6 +3,14 @@ use hole_common::protocol::{BridgeRequest, ProxyConfig, SessionSource, TunnelMod
 
 use crate::handover::{take, Handover, TakeOutcome};
 
+/// A run whose answer names no edition of the public status.
+pub(crate) fn with_reply<R>(reply: R) -> ElevationResult<R> {
+    ElevationResult::Answered {
+        reply,
+        superseded: Vec::new(),
+    }
+}
+
 #[skuld::test]
 fn encode_request_roundtrips() {
     use base64::Engine;
@@ -209,22 +217,27 @@ fn failure(kind: SendFailureKind) -> SendFailure {
 #[skuld::test]
 fn a_run_ends_as_its_helper_reports() {
     use HelperEnd::{Declined, Failed, NotStarted, Succeeded, Unknown};
-    let answered = || Ok(Report::Answered(StopReply::Stopped));
+    let answered = || {
+        Ok(Report::Answered {
+            reply: StopReply::Stopped,
+            superseded: Vec::new(),
+        })
+    };
     let failed = || Ok(Report::Failed(failure(SendFailureKind::Unanswered)));
     let withdrawn = || Ok(Report::Withdrawn);
     let unreadable = || Err(io::Error::other("no report"));
     let told = ElevationResult::Failed(failure(SendFailureKind::Unanswered));
     type Left = fn() -> io::Result<Report<StopReply>>;
     let cases: [(_, Left, _); 14] = [
-        (Succeeded, answered, ElevationResult::Answered(StopReply::Stopped)),
-        (Failed, answered, ElevationResult::Answered(StopReply::Stopped)),
+        (Succeeded, answered, with_reply(StopReply::Stopped)),
+        (Failed, answered, with_reply(StopReply::Stopped)),
         (Succeeded, failed, told.clone()),
         (Failed, failed, told),
         (Succeeded, withdrawn, ElevationResult::Withdrawn),
         (Failed, withdrawn, ElevationResult::GrantFailed),
         (Succeeded, unreadable, ElevationResult::Silent),
         (Failed, unreadable, ElevationResult::Silent),
-        (Unknown, answered, ElevationResult::Answered(StopReply::Stopped)),
+        (Unknown, answered, with_reply(StopReply::Stopped)),
         (
             Unknown,
             failed,
@@ -402,10 +415,10 @@ async fn an_elevated_connect_grants_access_as_the_person_answered() {
         let expected = Elevation {
             dialog_shown: grant.is_some(),
             ran: vec![run],
-            result: ElevationResult::Answered(StartReply::Started),
+            result: with_reply(StartReply::Started),
         };
         assert_eq!(
-            elevated(grant, nothing, nothing, ElevationResult::Answered(StartReply::Started)).await,
+            elevated(grant, nothing, nothing, with_reply(StartReply::Started)).await,
             expected,
             "{grant:?}"
         );
@@ -423,7 +436,7 @@ async fn a_connect_withdrawn_before_the_dialog_asks_nothing_and_runs_nothing() {
         };
         for withdraw in [unblock, disconnect] {
             assert_eq!(
-                elevated(grant, withdraw, nothing, ElevationResult::Answered(StartReply::Started)).await,
+                elevated(grant, withdraw, nothing, with_reply(StartReply::Started)).await,
                 expected,
                 "{grant:?}"
             );
@@ -461,13 +474,7 @@ async fn a_no_to_permanent_access_runs_nothing_for_a_withdrawn_connect() {
     };
     for withdraw in [unblock, disconnect] {
         assert_eq!(
-            elevated(
-                Some(false),
-                nothing,
-                withdraw,
-                ElevationResult::Answered(StartReply::Started)
-            )
-            .await,
+            elevated(Some(false), nothing, withdraw, with_reply(StartReply::Started)).await,
             expected
         );
     }
@@ -535,11 +542,11 @@ async fn a_connect_that_the_helper_has_is_named_to_the_bridge() {
         let start = move |run: ElevatedRun| {
             assert_eq!(take(left_for(&run)).unwrap(), TakeOutcome::Request(test_start()));
             take_back(&clicks);
-            std::future::ready(ElevationResult::Answered(StartReply::Started))
+            std::future::ready(with_reply(StartReply::Started))
         };
         let request = ElevatedStart(&asked);
         let result = elevate(&Questions::default(), request, || false, start).await;
-        assert_eq!(result, ElevationResult::Answered(StartReply::Started), "{way}");
+        assert_eq!(result, with_reply(StartReply::Started), "{way}");
         assert!(asked.is_withdrawn(), "{way}");
     }
 }
@@ -576,14 +583,14 @@ async fn an_exit_takes_a_change_back_unless_the_helper_has_it() {
             let mut exit = Task::spawn(async { asks.exit_ended(|| "given up", || "goes").await.0 });
             assert_eq!(exit.poll().is_pending(), helper_first, "it waits only for the helper");
             std::future::ready(if helper_first {
-                ElevationResult::Answered(ChangeReply::Kept)
+                with_reply(ChangeReply::Kept)
             } else {
                 ElevationResult::Withdrawn
             })
         };
         let result = elevate(&Questions::default(), request, || false, start).await;
         let expected = if helper_first {
-            (ElevationResult::Answered(ChangeReply::Kept), Ok(()))
+            (with_reply(ChangeReply::Kept), Ok(()))
         } else {
             (ElevationResult::Withdrawn, Err(crate::asked::Withdrawn))
         };
@@ -615,12 +622,12 @@ async fn a_request_that_vanished_is_a_failure() {
 async fn an_unblock_names_a_connect_the_helper_may_still_deliver() {
     use hole_common::protocol::StartError;
     let cases = [
-        (ElevationResult::Answered(StartReply::Started), false),
+        (with_reply(StartReply::Started), false),
         (
-            ElevationResult::Answered(StartReply::Error(StartError::NetworkBlocked.not_tried_again())),
+            with_reply(StartReply::Error(StartError::NetworkBlocked.not_tried_again())),
             false,
         ),
-        (ElevationResult::Answered(StartReply::Concurrent), false),
+        (with_reply(StartReply::Concurrent), false),
         (ElevationResult::Failed(failure(SendFailureKind::NotReached)), false),
         (ElevationResult::Failed(failure(SendFailureKind::NotSent)), false),
         (ElevationResult::Failed(failure(SendFailureKind::Unanswered)), true),
@@ -659,12 +666,12 @@ async fn an_elevated_disconnect_names_the_connect_before_it() {
         let (ran_tx, ran) = std::sync::mpsc::channel();
         let start = move |run: ElevatedRun| {
             ran_tx.send(Ran::of(&run)).unwrap();
-            std::future::ready(ElevationResult::Answered(StopReply::Stopped))
+            std::future::ready(with_reply(StopReply::Stopped))
         };
         let result = elevate(&Questions::default(), ElevatedStop(&open), move || grant, start).await;
         assert_eq!(
             (result, ran.iter().collect()),
-            (ElevationResult::Answered(StopReply::Stopped), vec![run])
+            (with_reply(StopReply::Stopped), vec![run])
         );
     }
 }
@@ -731,7 +738,7 @@ async fn the_next_administrator_prompt_opens_while_the_helper_before_it_runs() {
         let (answer, answered) = tokio::sync::oneshot::channel();
         let start = |_: ElevatedRun| async {
             runs.send(()).unwrap();
-            ElevationResult::Answered(answered.await.unwrap())
+            with_reply(answered.await.unwrap())
         };
         let mut elevated = Box::pin(elevate(&questions, request, || false, start));
         tokio::select! {
@@ -744,7 +751,7 @@ async fn the_next_administrator_prompt_opens_while_the_helper_before_it_runs() {
         drop(next);
 
         answer.send(reply.clone()).unwrap();
-        assert_eq!(elevated.await, ElevationResult::Answered(reply), "{name}");
+        assert_eq!(elevated.await, with_reply(reply), "{name}");
     }
     let asks = Asks::default();
     lets_the_next_open(ElevatedStart(&asks.ask(Ask::Connect)), StartReply::Started).await;

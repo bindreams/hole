@@ -14,7 +14,7 @@ fn each_state_names_itself() {
             Some("Checking status..."),
         ),
         (
-            BridgeState::Unanswered(NoAnswer::NoAccess),
+            BridgeState::Unanswered(NoAnswer::NoAccess(None)),
             false,
             Some("No access to the bridge"),
         ),
@@ -84,6 +84,31 @@ fn each_state_names_itself() {
         (ConnectionState::Disconnecting, "Disconnecting..."),
     ] {
         assert_eq!(BridgeState::Answered(connection).status_text(), text);
+    }
+}
+
+/// A status line that is current takes the place of the refusal, but for the settings, which stay unread.
+#[skuld::test]
+fn a_published_status_names_the_connection_to_an_account_without_access() {
+    use hole_bridge::public_status::PublicConnection as P;
+    let table = [
+        (P::Connected, ConnectionState::Connected, "Connected"),
+        (P::Connecting, ConnectionState::Connecting, "Connecting..."),
+        (P::Disconnecting, ConnectionState::Disconnecting, "Disconnecting..."),
+        (P::Disconnected, ConnectionState::Stopped, "Disconnected"),
+    ];
+    for block in [PublicBlock::On, PublicBlock::Off, PublicBlock::Unknown] {
+        for (connection, known, text) in table {
+            let status = PublicStatus { connection, block };
+            let state = BridgeState::Unanswered(NoAnswer::NoAccess(Some(status)));
+            assert_eq!(state.known_connection(), Some(known), "{status:?}");
+            assert_eq!(state.connection(), known, "{status:?}");
+            assert_eq!(state.status_text(), text, "{status:?}");
+            assert_eq!(state.notice(), None, "{status:?}");
+            assert_eq!(state.missing_settings_notice(), PERMISSION_REQUIRED, "{status:?}");
+            // Its end is not told as that of a connection of this account.
+            assert_eq!(state.untold_end(), ConnectionState::Stopped, "{status:?}");
+        }
     }
 }
 

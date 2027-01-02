@@ -6,19 +6,24 @@ use crate::asked::asked_tests::ask_as;
 use crate::elevation::{elevate, ElevatedRun, ElevationRequest};
 use crate::handover::{take, TakeOutcome};
 use crate::questions::Questions;
-use crate::state::state_tests::{admit, noop_hook, poll_once, serve_router, standing, test_link, test_socket_path};
+use crate::state::state_tests::{
+    admit, poll_once, serve_router, standing, test_link_reading, test_socket_path, PublicPlace,
+};
 use crate::state::CoverReport;
+use hole_bridge::public_status::{PublicBlock, PublicConnection, PublicStatus};
+use hole_common::edition::Edition;
 use hole_common::protocol::BridgeRequest;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, Notify};
 use tokio::task::{spawn_local, JoinHandle, LocalSet};
 
 /// An administrator prompt on the screen. Dropped, it is declined.
-struct Prompt {
+pub(super) struct Prompt {
     /// The request it is for, with the Connects that this takes back.
-    what: String,
+    pub(super) what: String,
     allow: std::sync::mpsc::Sender<Allowed>,
 }
 
@@ -28,10 +33,10 @@ struct Allowed {
 }
 
 /// An elevated helper that has the request, and waits for the bridge. Dropped, it gets the bridge's answer.
-struct RunningHelper(#[allow(dead_code)] oneshot::Sender<()>);
+pub(super) struct RunningHelper(#[allow(dead_code)] oneshot::Sender<()>);
 
 impl Prompt {
-    async fn allow(self) -> RunningHelper {
+    pub(super) async fn allow(self) -> RunningHelper {
         let (claimed, is_claimed) = oneshot::channel();
         let (ends, end) = oneshot::channel();
         self.allow.send(Allowed { claimed, end }).ok().unwrap();
@@ -40,8 +45,14 @@ impl Prompt {
     }
 }
 
-struct App {
-    link: BridgeLink,
+pub(super) struct App {
+    pub(super) link: BridgeLink,
+    /// What the service publishes for every account.
+    pub(super) place: Arc<PublicPlace>,
+    /// The editions that the bridge names in its next answers to a helper.
+    pub(super) superseded: RefCell<Vec<Edition>>,
+    /// What the person was told of an Unblock.
+    pub(super) told: RefCell<Vec<String>>,
     questions: Questions,
     prompts: mpsc::UnboundedSender<Prompt>,
     /// The Exit has looked at what it waits for.
@@ -58,12 +69,41 @@ struct HeldAnswer {
 }
 
 impl App {
+    /// An app that the bridge at a new socket refuses, the prompts that it shows, and that bridge.
+    pub(super) async fn refused() -> (Rc<Self>, mpsc::UnboundedReceiver<Prompt>, JoinHandle<()>) {
+        static RUNS: AtomicUsize = AtomicUsize::new(0);
+        let path = test_socket_path(&format!("not-admitted-{}", RUNS.fetch_add(1, Ordering::Relaxed)));
+        let bridge = serve_router(&path, axum::Router::new()).await;
+        admit(&path, false);
+        let (prompts, shown) = mpsc::unbounded_channel::<Prompt>();
+        let place = Arc::new(PublicPlace::default());
+        let app = Rc::new(App {
+            link: test_link_reading(path, place.reader()),
+            place,
+            superseded: RefCell::default(),
+            told: RefCell::default(),
+            questions: Questions::default(),
+            prompts,
+            exit_looked: Notify::new(),
+            connects: Cell::new(0),
+            answer_held: Cell::new(None),
+        });
+        (app, shown, bridge)
+    }
+
+    /// The app asks for a Status, which the bridge refuses.
+    pub(super) async fn poll(&self) {
+        let status = self.link.send(PlainRequest::Status).await;
+        assert!(matches!(status, Err(ClientError::PermissionDenied)), "{status:?}");
+    }
+
     /// Elevates `request` as the app does. The bridge answers the helper with `reply`.
     async fn elevate<Q: ElevationRequest>(&self, request: Q, reply: Q::Reply) -> ElevationResult<Q::Reply>
     where
         Q::Reply: Send + 'static,
     {
         let prompts = self.prompts.clone();
+        let superseded = self.superseded.borrow().clone();
         let start = move |run: ElevatedRun| {
             let ElevatedRun::Send(left) = run else {
                 panic!("nobody grants access: {run:?}");
@@ -74,6 +114,7 @@ impl App {
                     let ids: String = supersedes.iter().map(|id| format!(" {id}")).collect();
                     format!("disconnect{ids}")
                 }
+                BridgeRequest::Unblock { .. } => "unblock".to_owned(),
                 other => panic!("{other:?}"),
             };
             let (allow, allowed) = std::sync::mpsc::channel();
@@ -87,12 +128,24 @@ impl App {
                 claimed.send(()).unwrap();
                 let _ = end.await;
                 match taken {
-                    TakeOutcome::Request(_) => ElevationResult::Answered(reply),
+                    TakeOutcome::Request(_) => ElevationResult::Answered { reply, superseded },
                     TakeOutcome::Claimed | TakeOutcome::NotThere => ElevationResult::Withdrawn,
                 }
             }
         };
         elevate(&self.questions, request, || false, start).await
+    }
+
+    /// Sends an Unblock. `bound` is how long the person waits for its answer before they are told.
+    pub(super) async fn unblock<F: std::future::Future<Output = ()>>(
+        &self,
+        asked: AskedUnblock,
+        reply: UnblockReply,
+        bound: impl Fn() -> F,
+    ) {
+        let elevate = async |unblock: ElevatedUnblock<'_>| self.elevate(unblock, reply).await;
+        let tell = |text, _told| self.told.borrow_mut().push(text);
+        unblock_telling(&self.link, asked, false, bound, elevate, tell).await;
     }
 
     async fn carry_out(&self, errand: Errand) -> String {
@@ -118,15 +171,16 @@ impl App {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Click {
+pub(super) enum Click {
     Connect,
     Disconnect,
+    Unblock,
     Lockdown,
     Exit,
 }
 
 /// Clicks now. Answers the task of the click, which ends with what came of it.
-fn click(app: &Rc<App>, click: Click) -> JoinHandle<String> {
+pub(super) fn click(app: &Rc<App>, click: Click) -> JoinHandle<String> {
     let app = Rc::clone(app);
     let asks = app.link.asks().clone();
     match click {
@@ -142,6 +196,17 @@ fn click(app: &Rc<App>, click: Click) -> JoinHandle<String> {
             }
             AskedDisconnect::NotTaken => panic!("the app takes requests"),
         },
+        Click::Unblock => {
+            let asked = asks.ask_unblock();
+            spawn_local(async move {
+                app.unblock(asked, UnblockReply::Unblocked, std::future::pending::<()>)
+                    .await;
+                match app.told.take().pop() {
+                    Some(text) => text,
+                    None => "Unblocked".to_owned(),
+                }
+            })
+        }
         Click::Lockdown => {
             let asked = asks.ask(Ask::LockdownOn);
             spawn_local(async move {
@@ -166,13 +231,22 @@ fn click(app: &Rc<App>, click: Click) -> JoinHandle<String> {
     }
 }
 
+/// The administrator prompt that a click opens.
+pub(super) async fn prompt_of(click: &mut JoinHandle<String>, shown: &mut mpsc::UnboundedReceiver<Prompt>) -> Prompt {
+    tokio::select! {
+        biased;
+        prompt = shown.recv() => prompt.unwrap(),
+        came = click => panic!("it ended without a prompt: {came:?}"),
+    }
+}
+
 /// How far the first click has come when the next ones are made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum At {
     /// Its request has not been sent.
     Click,
-    /// Its administrator prompt is on the screen. After the other clicks the person declines that of a Connect, and
-    /// allows that of a Disconnect.
+    /// Its administrator prompt is on the screen. After the other clicks the person declines it, but for that of a
+    /// Disconnect, which they allow.
     Prompt,
     /// The helper has the request. It has the bridge's answer after the other clicks.
     Helper,
@@ -185,6 +259,8 @@ enum At {
 enum Before {
     Nothing,
     Status(ConnectionState, HostBlock),
+    /// Nothing, but the service has published this for every account.
+    Published(PublicStatus),
     /// A bridge that may still connect by itself.
     StartupChoicePending,
     /// The bridge's answer to an elevated Connect: it connected.
@@ -193,19 +269,7 @@ enum Before {
 
 /// What came of each click, and the administrator prompts that were shown. The person allows each but the first.
 async fn outcomes(before: Before, first: Click, at: At, then: &[Click]) -> (Vec<String>, Vec<String>) {
-    static RUNS: AtomicUsize = AtomicUsize::new(0);
-    let path = test_socket_path(&format!("not-admitted-{}", RUNS.fetch_add(1, Ordering::Relaxed)));
-    let _bridge = serve_router(&path, axum::Router::new()).await;
-    admit(&path, false);
-    let (prompts, mut shown) = mpsc::unbounded_channel::<Prompt>();
-    let app = Rc::new(App {
-        link: test_link(path, noop_hook()),
-        questions: Questions::default(),
-        prompts,
-        exit_looked: Notify::new(),
-        connects: Cell::new(0),
-        answer_held: Cell::new(None),
-    });
+    let (app, mut shown, _bridge) = App::refused().await;
     if let Before::Status(connection, block) = before {
         let cover = match block {
             HostBlock::KillSwitch => standing(CoverPresence::Live),
@@ -219,11 +283,13 @@ async fn outcomes(before: Before, first: Click, at: At, then: &[Click]) -> (Vec<
     if before == Before::StartupChoicePending {
         app.link.cell().commit_startup_choice(true);
     }
-    let status = app.link.send(PlainRequest::Status).await;
-    assert!(matches!(status, Err(ClientError::PermissionDenied)), "{status:?}");
+    if let Before::Published(status) = before {
+        app.place.publish("first", status);
+    }
+    app.poll().await;
     if before == Before::ElevatedConnect {
-        let connect = click(&app, Click::Connect);
-        drop(shown.recv().await.unwrap().allow().await);
+        let mut connect = click(&app, Click::Connect);
+        drop(prompt_of(&mut connect, &mut shown).await.allow().await);
         connect.await.unwrap();
     }
     let (there, answer_there) = oneshot::channel();
@@ -239,7 +305,7 @@ async fn outcomes(before: Before, first: Click, at: At, then: &[Click]) -> (Vec<
     let mut prompted = Vec::new();
     let (mut on_screen, mut helper) = (None, None);
     if at != At::Click {
-        let prompt = shown.recv().await.unwrap();
+        let prompt = prompt_of(&mut tasks[0], &mut shown).await;
         prompted.push(prompt.what.clone());
         match at {
             At::Helper => helper = Some(prompt.allow().await),
@@ -288,7 +354,7 @@ async fn every_click_after_another_comes_to_its_end() {
     type Row<'a> = (Before, Click, At, &'a [Click], &'a [&'a str], &'a [&'a str]);
     // (what was told before, the first click, how far it is, the next clicks, what comes of each, the prompts)
     #[rustfmt::skip]
-    let table: [Row; 18] = [
+    let table: [Row; 21] = [
         // The Connect never left the app, and the prompt for it was enough.
         (Nothing, Connect, Prompt, &[Disconnect], &["Cancelled", "Cancelled"], &["connect"]),
         (Nothing, Connect, Prompt, &[Exit], &["Cancelled", "goes at once"], &["connect"]),
@@ -309,6 +375,11 @@ async fn every_click_after_another_comes_to_its_end() {
         // The helper ends without the person, so the Exit waits for what the bridge says of Lockdown.
         (Nothing, Disconnect, Helper, &[Lockdown, Exit], &["Stopped", "refused", "given up"], &["disconnect"]),
         (Nothing, Disconnect, Helper, &[Connect, Exit], &["Stopped", "Cancelled", "goes at once"], &["disconnect"]),
+        // Nothing takes an Unblock back, so the Exit waits for the person. A failed one is told, and the app stays.
+        (Nothing, Unblock, Prompt, &[Exit], &["Elevation was cancelled.", "given up"], &["unblock"]),
+        (Nothing, Unblock, Helper, &[Exit], &["Unblocked", "goes"], &["unblock"]),
+        // The Connect is the later wish.
+        (Nothing, Unblock, Helper, &[Connect], &["Unblocked", "Running"], &["unblock", "connect"]),
         (Nothing, Lockdown, At::Click, &[Disconnect], &["refused", "Stopped"], &["disconnect"]),
         (Nothing, Lockdown, At::Click, &[Exit], &["refused", "given up"], &[]),
         (Nothing, Lockdown, At::Click, &[Lockdown], &["refused", "refused"], &[]),
@@ -353,4 +424,17 @@ async fn a_disconnect_ends_what_the_bridge_told_of_before_it_refused_the_account
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What is published is nothing that a Disconnect has to end: the bridge has told this account of none of it.
+#[skuld::test]
+async fn taking_back_a_connect_over_a_published_block_asks_nobody() {
+    for connection in [PublicConnection::Disconnected, PublicConnection::Connected] {
+        let block = PublicBlock::On;
+        let before = Before::Published(PublicStatus { connection, block });
+        let run = outcomes(before, Click::Connect, At::Prompt, &[Click::Disconnect]);
+        let (came, prompts) = LocalSet::new().run_until(run).await;
+        assert_eq!(came, ["Cancelled", "Cancelled"], "{connection:?}");
+        assert_eq!(prompts, ["connect"], "{connection:?}");
+    }
 }

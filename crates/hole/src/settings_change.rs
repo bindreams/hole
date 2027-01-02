@@ -83,9 +83,12 @@ impl ChangeFailure {
     /// What an elevated run made of the change. `Ok`: the bridge keeps it.
     fn of_elevated_run(run: ElevationResult<ChangeReply>) -> Result<(), Self> {
         match run {
-            ElevationResult::Answered(ChangeReply::Kept) => Ok(()),
-            ElevationResult::Answered(ChangeReply::Rejected(reason)) => Err(Self::Rejected(reason)),
-            ElevationResult::Answered(ChangeReply::NotStored(text)) => Err(Self::NotStored(text)),
+            // Nothing that is published depends on the settings.
+            ElevationResult::Answered { reply, superseded: _ } => match reply {
+                ChangeReply::Kept => Ok(()),
+                ChangeReply::Rejected(reason) => Err(Self::Rejected(reason)),
+                ChangeReply::NotStored(text) => Err(Self::NotStored(text)),
+            },
             ElevationResult::Failed(failure) => Err(Self::of_send_failure(failure.kind)),
             ElevationResult::Silent => Err(Self::Unconfirmed),
             ElevationResult::Cancelled => Err(Self::NotAdmitted),

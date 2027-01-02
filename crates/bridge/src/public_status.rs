@@ -14,6 +14,7 @@ use std::io;
 
 use cosca::identity::{Liveness, Platform, ProcessId, ProcessIdRecord, RECORD_VERSION};
 use hole_common::edition::Edition;
+use hole_common::protocol::ConnectionState;
 use serde::{Deserialize, Serialize};
 use util::parse_error::ParseFailure;
 
@@ -39,6 +40,18 @@ pub enum PublicConnection {
     Connecting,
     Disconnecting,
     Disconnected,
+}
+
+/// The state that is published so. Two states have one word, `connecting`, which is read as the first connecting.
+impl From<PublicConnection> for ConnectionState {
+    fn from(connection: PublicConnection) -> Self {
+        match connection {
+            PublicConnection::Connected => ConnectionState::Connected,
+            PublicConnection::Connecting => ConnectionState::Connecting,
+            PublicConnection::Disconnecting => ConnectionState::Disconnecting,
+            PublicConnection::Disconnected => ConnectionState::Stopped,
+        }
+    }
 }
 
 /// Whether Hole refuses traffic outside the tunnel, as it last measured it.

@@ -289,7 +289,7 @@ fn map_status_names_a_bridge_that_did_not_answer() {
     let refused = || ClientError::PermissionDenied;
     let unreachable = || ClientError::Connection(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
     let cases: [(NoAnswer, ClientError, &str); 2] = [
-        (NoAnswer::NoAccess, refused(), "No access to the bridge"),
+        (NoAnswer::NoAccess(None), refused(), "No access to the bridge"),
         (
             NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::Installed)),
             unreachable(),
@@ -804,7 +804,7 @@ fn what_the_dashboard_is_told_of_the_settings() {
     use crate::bridge_state::{NoAnswer, ServiceState};
     let shown = |view, bridge| serde_json::to_value(ShownSettings::of(view, bridge)).unwrap();
     let answered = BridgeState::Answered(ConnectionState::Stopped);
-    let refused = BridgeState::Unanswered(NoAnswer::NoAccess);
+    let refused = BridgeState::Unanswered(NoAnswer::NoAccess(None));
     let unreachable = BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Unmanaged));
 
     let settings = SystemSettings {
