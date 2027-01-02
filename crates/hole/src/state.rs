@@ -266,11 +266,20 @@ enum Touched {
 /// What was so when an exchange began.
 #[derive(Debug, Clone, Copy)]
 pub struct ExchangeStart {
+    asker: Asker,
     decision: CutoverDecision,
     /// See [`Sightings::lockdown_events`].
     lockdown_events: u64,
     /// See [`Sightings::connection_events`].
     connection_events: u64,
+}
+
+/// Whom the bridge answers in an exchange.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Asker {
+    ThisAccount,
+    /// The elevated run of Hole.
+    Administrator,
 }
 
 /// How an exchange with the bridge ended. What the bridge showed is committed.
@@ -397,9 +406,18 @@ impl BridgeLink {
                 .commit_at_once(false, |cell| cell.commit_lockdown(|now| now.once_asked(enabled)));
         }
         ExchangeStart {
+            asker: Asker::ThisAccount,
             decision,
             lockdown_events: seen.lockdown_events,
             connection_events: seen.connection_events,
+        }
+    }
+
+    /// As [`begin`](Self::begin), for a request that an elevated run of Hole sends.
+    fn begin_elevated(&self, kind: ReqKind) -> ExchangeStart {
+        ExchangeStart {
+            asker: Asker::Administrator,
+            ..self.begin(kind)
         }
     }
 
@@ -491,6 +509,12 @@ impl BridgeLink {
         let observation = observed.filter(|shown| !overtaken || !shown.is_answer());
         let failure = result.as_ref().err().and_then(ClientError::send_failure);
         let may_be_carried_out = reached || failure == Some(SendFailureKind::Unanswered);
+        // `None` if this exchange does not show whether the bridge refuses this account.
+        let is_account_refused = match (start.asker, result) {
+            (Asker::Administrator, _) => None,
+            (Asker::ThisAccount, Err(ClientError::PermissionDenied)) => Some(true),
+            (Asker::ThisAccount, _) => reached.then_some(false),
+        };
         // The bridge says that it refused the request.
         let is_refused = matches!(result, Err(ClientError::Withdrawn));
         let change_end = match observed {
@@ -578,6 +602,7 @@ impl BridgeLink {
                 if reached {
                     cell.commit_heard(seen.is_told_current(), kind == ReqKind::Status);
                 }
+                cell.commit_refusal(is_account_refused);
                 unreached
             })
         })
@@ -655,24 +680,31 @@ impl BridgeLink {
                 let Some(service) = ask_off_thread(&self.service_status).await else {
                     return;
                 };
-                self.commit_unreached(unreached.exchange, |_seen, cell| {
-                    let stopped = Resolved::Stopped(Stopped::Unreachable(service));
-                    self.commit_resolved(cell, decision, stopped, None);
-                });
+                self.finish_gone(unreached.exchange, decision, service);
             }
         }
+    }
+
+    /// Commit the state of the `service`, as it was asked for after the `exchange` in which nobody answered.
+    fn finish_gone(&self, exchange: u64, decision: CutoverDecision, service: ServiceState) {
+        self.commit_unreached(exchange, |_seen, cell| {
+            let stopped = Resolved::Stopped(Stopped::Unreachable(service));
+            self.commit_resolved(cell, decision, stopped, None);
+        });
     }
 
     /// Commit what the service has `published`, as it was read after the `exchange` in which the bridge refused this
     /// account. What an answer [superseded](Self::supersede) is not shown after it: the answer stays.
     fn finish_refused(&self, exchange: u64, published: Option<Publication>) {
         self.commit_unreached(exchange, |seen, cell| {
-            let is_superseded = |now: &Publication| seen.superseded.contains(&now.edition);
-            if published.as_ref().is_some_and(is_superseded) {
-                return;
+            // That nothing is current says nothing of them: the service may still be making one.
+            if let Some(now) = &published {
+                if seen.superseded.contains(&now.edition) {
+                    return;
+                }
+                // Each publication replaces the last, so none of these comes back.
+                seen.superseded.clear();
             }
-            // Each publication replaces the last, so none of these comes back.
-            seen.superseded.clear();
             cell.commit_refused(published.map(|now| now.status));
         });
     }
@@ -710,7 +742,7 @@ impl BridgeLink {
     /// Call before an elevated run of Hole that sends a Start, for
     /// [`start_answered_to_elevated_run`](Self::start_answered_to_elevated_run).
     pub fn begin_elevated_run(&self) -> ExchangeStart {
-        self.begin(ReqKind::Start)
+        self.begin_elevated(ReqKind::Start)
     }
 
     /// Commit the bridge's `answer` to the Start of an elevated run of Hole, as this link's own would be.
@@ -726,13 +758,18 @@ impl BridgeLink {
 
     /// Commit the bridge's `answer` to the Stop of an elevated run of Hole, as this link's own would be.
     pub fn stop_answered_to_elevated_run(&self, answer: BridgeResponse) {
-        let unreached = self.record(ReqKind::Stop, self.begin(ReqKind::Stop), &Ok(answer), None);
+        let unreached = self.record(ReqKind::Stop, self.begin_elevated(ReqKind::Stop), &Ok(answer), None);
         debug_assert!(unreached.is_none(), "an answer comes from a bridge that was reached");
     }
 
     /// Commit the bridge's `answer` to the Unblock of an elevated run of Hole, as this link's own would be.
     pub fn unblock_answered_to_elevated_run(&self, answer: BridgeResponse) {
-        let unreached = self.record(ReqKind::Unblock, self.begin(ReqKind::Unblock), &Ok(answer), None);
+        let unreached = self.record(
+            ReqKind::Unblock,
+            self.begin_elevated(ReqKind::Unblock),
+            &Ok(answer),
+            None,
+        );
         debug_assert!(unreached.is_none(), "an answer comes from a bridge that was reached");
     }
 
@@ -851,7 +888,7 @@ impl BridgeLink {
                     );
                     *start = self.drop_pooled(guard, kind);
                 }
-                result => return Self::keep_or_drop(guard, result),
+                result => return self.keep_or_drop(guard, result),
             }
         }
         let client = match BridgeClient::connect(&self.socket_path).await {
@@ -865,7 +902,7 @@ impl BridgeLink {
             return Err(ClientError::WithdrawnUnsent);
         }
         let result = client.send(req).await;
-        Self::keep_or_drop(guard, result)
+        self.keep_or_drop(guard, result)
     }
 
     /// Drop the pooled client, whose connection the bridge has closed. Returns the start of the exchange after that.
@@ -878,11 +915,16 @@ impl BridgeLink {
         self.begin(kind)
     }
 
-    /// Keep the pooled client after `result`, or drop it so the next exchange reconnects.
+    /// Keep the pooled client after `result`, or drop it so the next exchange reconnects. Takes note of what the answer
+    /// [supersedes](Self::supersede).
     fn keep_or_drop(
+        &self,
         guard: &mut Option<BridgeClient>,
         result: Result<BridgeResponse, ClientError>,
     ) -> Result<BridgeResponse, ClientError> {
+        if let Some(client) = guard.as_ref().filter(|client| !client.superseded().is_empty()) {
+            self.supersede(client.superseded().to_vec());
+        }
         match result {
             Ok(resp) => Ok(resp),
             // A version mismatch is not a broken connection — keep the pooled
@@ -1221,9 +1263,20 @@ pub struct ProxySnapshot {
     /// The last Connect or Disconnect of this app, if it has failed and nothing newer is known: nothing was asked for since,
     /// and the bridge [is as it left it](OwnChange::failure_outlasts).
     pub failed: Option<OwnChange>,
+    /// Whether the bridge refused this account when it last asked. What an administrator's run of Hole brings back is no
+    /// answer to this account.
+    pub is_refused: bool,
 }
 
 impl ProxySnapshot {
+    /// Whether the bridge answers this account: [`Self::bridge`] can also be from an answer to an administrator.
+    pub fn bridge_answers(&self) -> bool {
+        match self.bridge {
+            BridgeState::Answered(_) => !self.is_refused,
+            BridgeState::Unanswered(_) => false,
+        }
+    }
+
     pub fn connection(&self) -> ShownConnection {
         ShownConnection::of(self.bridge, self.own_change(), self.failed)
     }
@@ -1468,6 +1521,8 @@ struct ProxySnapshotWire {
     state: ShownConnection,
     /// The text naming a bridge that did not answer.
     bridge_notice: Option<&'static str>,
+    /// See [`ProxySnapshot::bridge_answers`].
+    bridge_answers: bool,
     breakdown: Option<Breakdown>,
     /// Whether a Disconnect lifts a block that the bridge told of.
     disconnect_lifts_block: bool,
@@ -1483,6 +1538,7 @@ impl From<ProxySnapshot> for ProxySnapshotWire {
             seq: snap.seq,
             state: snap.connection(),
             bridge_notice: snap.bridge.notice(),
+            bridge_answers: snap.bridge_answers(),
             breakdown: snap.breakdown,
         }
     }
@@ -1513,6 +1569,7 @@ impl ProxyStateCell {
             blocked_until_connected: false,
             own: None,
             failed: None,
+            is_refused: false,
         });
         Self { tx }
     }
@@ -1729,6 +1786,25 @@ impl ProxyStateCell {
         self.commit_bridge_state(|_| BridgeState::Unanswered(NoAnswer::NoAccess(published)));
     }
 
+    /// Commit whether the bridge refuses this account, `None` if the last exchange does not show it. No setting of Lockdown
+    /// outlives a refusal, nor does one come from what an administrator was told since.
+    fn commit_refusal(&self, is_refused: Option<bool>) {
+        self.tx.send_if_modified(|snap| {
+            let is_refused = is_refused.unwrap_or(snap.is_refused);
+            let lockdown = match is_refused {
+                true => snap.lockdown.once_refused(),
+                false => snap.lockdown,
+            };
+            if (snap.is_refused, snap.lockdown) == (is_refused, lockdown) {
+                return false;
+            }
+            snap.seq += 1;
+            snap.is_refused = is_refused;
+            snap.lockdown = lockdown;
+            true
+        });
+    }
+
     /// Commit a bridge that leaves a request unanswered.
     ///
     /// That is no [event](Sightings::happened): the answer that is still to come is newer than the silence. But the bridge may
@@ -1773,6 +1849,7 @@ impl ProxyStateCell {
                 seq: snap.seq + 1,
                 own: snap.own,
                 failed: snap.failed,
+                is_refused: snap.is_refused,
                 bridge,
                 told,
                 startup_choice_pending: snap.startup_choice_pending,
@@ -1839,6 +1916,7 @@ impl ProxyStateCell {
                 seq: snap.seq + 1,
                 own: snap.own,
                 failed: snap.failed,
+                is_refused: snap.is_refused,
                 bridge,
                 told: told_after,
                 startup_choice_pending: snap.startup_choice_pending,

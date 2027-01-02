@@ -1,5 +1,6 @@
 //! Every order of what an account without access hears of the bridge: the refusals of its own requests, what the
-//! service publishes for every account, and the answers that an elevated run of Hole brings back.
+//! service publishes for every account, and the answers that an elevated run of Hole brings back. Each ends with a
+//! bridge that is gone or silent.
 //!
 //! The rule is the order in which things became so at the bridge. Nothing that was so before an answer that the app has
 //! is shown after it, and a whole reading after everything else shows the newest.
@@ -10,6 +11,7 @@ use hole_bridge::public_status::{PublicBlock, PublicConnection};
 
 const CHECKING: &str = "Checking status...";
 const NO_ACCESS: &str = "No access to the bridge";
+const LOCKDOWN_UNKNOWN: &str = "Lockdown: Unknown";
 
 /// What the service publishes: this, or no more.
 type Line = Option<PublicStatus>;
@@ -124,6 +126,8 @@ impl Elevated {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Step {
+    /// The service begins to read what it publishes as the second line.
+    Made,
     /// The service publishes this one of the lines.
     Published(usize),
     /// A request of the app's own is refused.
@@ -134,17 +138,31 @@ enum Step {
     Noted,
     /// The person allows the helper, or has allowed it.
     Sent,
-    /// The app has the answer to the helper. It names what is still published from before it.
+    /// The app has the answer to the helper. It names what is still published from before it, and what is being made.
     Answered,
 }
 
 const POLL: [Step; 3] = [Step::Refused, Step::Read, Step::Noted];
+
+/// What becomes of the bridge after the last poll.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Fate {
+    Silent,
+    Gone(BridgeInstallStatus),
+}
+
+const FATES: [Fate; 3] = [
+    Fate::Silent,
+    Fate::Gone(BridgeInstallStatus::Running),
+    Fate::Gone(BridgeInstallStatus::Installed),
+];
 
 struct Case<'a> {
     told: Option<ConnectionState>,
     lines: [Line; 2],
     elevated: Elevated,
     steps: &'a [Step],
+    fate: Fate,
 }
 
 impl Case<'_> {
@@ -169,22 +187,30 @@ impl Case<'_> {
         let begin = |kind| link.begin_under(kind, CutoverDecision::PassThrough);
         let refused = || Err(ClientError::PermissionDenied);
 
+        let line = |i: usize| {
+            self.lines[i].map(|status| Publication {
+                status,
+                edition: format!("e{i}").parse().unwrap(),
+            })
+        };
         let mut place: Option<Publication> = None;
+        let mut being_made: Option<Publication> = None;
         let (mut unreached, mut read, mut connect) = (None, None, None);
         // Once the answer is there, what may be shown.
         let mut allowed: Option<(Vec<&'static str>, Vec<bool>)> = None;
-        // The edition that the answer names.
-        let mut named: Option<Publication> = None;
+        // What the answer names.
+        let mut named: Vec<Publication> = Vec::new();
+        // What is shown for as long as only that is published.
         let mut kept = None;
         let steps = self.steps.iter().chain(&POLL);
         for (at, step) in steps.enumerate() {
             match *step {
+                Step::Made => being_made = line(1),
                 Step::Published(i) => {
-                    place = self.lines[i].map(|status| Publication {
-                        status,
-                        edition: format!("e{i}").parse().unwrap(),
-                    });
-                    if let Some((texts, unblocks)) = &mut allowed {
+                    place = line(i);
+                    being_made = being_made.filter(|_| i != 1);
+                    let is_old = place.as_ref().is_some_and(|place| named.contains(place));
+                    if let (Some((texts, unblocks)), false) = (&mut allowed, is_old) {
                         let (text, unblock) = shown_of(self.lines[i]);
                         texts.push(text);
                         unblocks.push(unblock);
@@ -194,7 +220,12 @@ impl Case<'_> {
                 Step::Read => read = Some(place.clone()),
                 Step::Noted => {
                     let exchange = unreached.take().unwrap().exchange;
-                    link.finish_refused(exchange, read.take().unwrap());
+                    let read = read.take().unwrap();
+                    let is_empty = read.is_none();
+                    link.finish_refused(exchange, read);
+                    if is_empty && kept.is_some() && shown().0 == NO_ACCESS {
+                        kept = Some(shown());
+                    }
                 }
                 Step::Sent if self.elevated.is_connect() => {
                     let mut asked = link.asks().ask(Ask::Connect);
@@ -205,7 +236,7 @@ impl Case<'_> {
                 Step::Answered => {
                     // Beside what its own Connect shows.
                     let before = link.cell().snapshot().bridge;
-                    named = place.clone();
+                    named.extend(place.iter().chain(&being_made).cloned());
                     link.supersede(named.iter().map(|named| named.edition.clone()).collect());
                     match connect.take() {
                         Some((mut asked, began)) => {
@@ -236,6 +267,12 @@ impl Case<'_> {
                     kept = Some(shown());
                 }
             }
+            // Another account may have turned Lockdown on since an Unblock, and nothing published says no.
+            let is_refusal = matches!(step, Step::Refused | Step::Noted);
+            let is_published = link.cell().snapshot().bridge.published_block().is_some();
+            if let (Some((_, unblocks)), true, false) = (&mut allowed, is_refusal, is_published) {
+                unblocks.push(true);
+            }
             // While its Connect is under way, the app shows that.
             if connect.is_some() {
                 continue;
@@ -250,25 +287,49 @@ impl Case<'_> {
             }
         }
         // The last poll is whole, and nothing came during it.
-        let is_named = place.is_some() && place == named;
+        let is_named = place.as_ref().is_some_and(|place| named.contains(place));
         let newest = match kept {
             Some(kept) if is_named => kept.0,
             _ => shown_of(place.as_ref().map(|published| published.status)).0,
         };
-        (shown().0 != newest).then(|| format!("{:?} is shown in the end, not {newest:?}", shown()))
+        if shown().0 != newest {
+            return Some(format!("{:?} is shown in the end, not {newest:?}", shown()));
+        }
+
+        // Nobody told this account whether Lockdown is on since it was refused, and another one may have turned it on.
+        match self.fate {
+            Fate::Silent => link.cell().commit_silent(),
+            Fate::Gone(service) => {
+                let start = begin(ReqKind::Status);
+                let gone = link.record(ReqKind::Status, start, &Err(transport_err()), None);
+                link.finish_gone(gone.unwrap().exchange, start.decision, ServiceState::Managed(service));
+            }
+        }
+        let menu = (tray.menu)(&link.cell().snapshot());
+        (!menu.offers_unblock() || menu.lockdown.0 != LOCKDOWN_UNKNOWN).then(|| format!("once it is gone, {menu:?}"))
     }
 }
 
-/// A reading, two publications and an elevated request, in each order.
+/// A reading, two publications and an elevated request, in each order. The service can begin to read the second
+/// publication before it answers.
 pub(crate) fn a_refused_account(tray: &Tray) {
-    let publications = [Step::Published(0), Step::Published(1)];
+    let publications = [Step::Published(0), Step::Made, Step::Published(1)];
     let request = [Step::Sent, Step::Answered];
     let mut orders = Vec::new();
     for order in interleaved(&POLL, &publications) {
         orders.extend(interleaved(&order, &request));
     }
     let mut wrong = Vec::new();
-    let is_sent_late = |steps: &[Step]| steps.windows(2).any(|two| two == [Step::Sent, Step::Answered]);
+    // When it begins matters only before or after the answer.
+    orders.retain(|steps| {
+        let made = steps.iter().position(|step| *step == Step::Made).unwrap();
+        matches!(steps[made + 1], Step::Published(1) | Step::Answered)
+    });
+    let is_sent_late = |steps: &[Step]| {
+        let sent = steps.iter().position(|step| *step == Step::Sent).unwrap();
+        let after = steps[sent + 1..].iter().find(|step| **step != Step::Made);
+        after == Some(&Step::Answered)
+    };
     for told in [None, Some(ConnectionState::Connected)] {
         for first in LINES {
             for second in LINES {
@@ -277,16 +338,20 @@ pub(crate) fn a_refused_account(tray: &Tray) {
                     let orders = orders
                         .iter()
                         .filter(|steps| elevated.is_connect() || is_sent_late(steps));
-                    for steps in orders {
+                    // Each fate comes after many of the orders.
+                    for (steps, fate) in orders.zip(FATES.iter().copied().cycle()) {
                         let case = Case {
                             told,
                             lines: [first, second],
                             elevated,
                             steps,
+                            fate,
                         };
                         if let Some(why) = case.broken(tray) {
                             let lines = case.lines;
-                            wrong.push(format!("told {told:?}, {lines:?}, {elevated:?}, {steps:?}: {why}"));
+                            wrong.push(format!(
+                                "told {told:?}, {lines:?}, {elevated:?}, {steps:?}, {fate:?}: {why}"
+                            ));
                         }
                     }
                 }

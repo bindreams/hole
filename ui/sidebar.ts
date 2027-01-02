@@ -3,25 +3,25 @@
 // graph, stats, IP display, diagnostics, and version footer each live
 // in their own modules.
 
-import { initCapabilities, setCapabilityFlags as paintCapabilities } from "./capabilities";
+import { forgetCapabilities, initCapabilities, setCapabilityFlags as paintCapabilities } from "./capabilities";
 import { initDiagnostics, updateDiagnostics as paintDiagnostics } from "./diagnostics";
 import { initGraph, pushGraphData, renderGraph } from "./graph";
 import { initIpDisplay, startPublicIpAutoRefresh, updatePublicIp } from "./ip-display";
 import { initPowerButton } from "./power-button";
 import { newestSnapshot, onSnapshot } from "./snapshot";
-import { initStats, updateStats } from "./stats";
+import { forgetStats, initStats, updateStats } from "./stats";
 import type { DiagnosticsData, Metrics, Snapshot } from "./types";
 import { initVersion } from "./version";
 
 /// What a bridge that does not answer last said of its traffic and its network is not known to hold, whenever it arrives.
 function isBridgeHeard(): boolean {
-  return newestSnapshot().bridge_notice === null;
+  return newestSnapshot().bridge_answers;
 }
 
-/// Clears the traffic figures and the dots while the bridge does not answer.
+/// Shows the traffic figures and the dots as unknown while the bridge does not answer.
 function clearOverSilence(next: Snapshot): void {
-  if (next.bridge_notice === null) return;
-  updateStats({ bytes_in: 0, bytes_out: 0, speed_in_bps: 0, speed_out_bps: 0, uptime_secs: 0 });
+  if (next.bridge_answers) return;
+  forgetStats();
   paintDiagnostics({
     app: "ok",
     bridge: "unknown",
@@ -29,7 +29,7 @@ function clearOverSilence(next: Snapshot): void {
     vpn_server: "unknown",
     internet: "unknown",
   });
-  paintCapabilities(null, null, false);
+  forgetCapabilities();
 }
 
 /** Update the throughput graph + stats from a periodic metrics poll, unless the bridge does not answer by now. */

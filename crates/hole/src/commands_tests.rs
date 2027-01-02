@@ -123,6 +123,7 @@ fn status_snap(seq: u64, state: ConnectionState, reason: Option<&str>) -> crate:
         blocked_until_connected: false,
         own: None,
         failed: None,
+        is_refused: false,
     }
 }
 
@@ -150,6 +151,7 @@ fn a_poll_tells_what_the_event_tells() {
         "seq": 7,
         "state": "connect_failed",
         "bridge_notice": null,
+        "bridge_answers": true,
         "breakdown": { "seq": 7, "reason": "the session died" },
         "disconnect_lifts_block": true,
         "may_still_run": false,

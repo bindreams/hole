@@ -30,7 +30,14 @@ vi.mock("./ip-display", () => ({ updatePublicIp }));
 vi.mock("./toast", () => ({ showToast }));
 
 const snapshot = (seq: number, state: ConnectionState, rest: Partial<Snapshot> = {}): Snapshot => {
-  const common = { seq, breakdown: null, disconnect_lifts_block: false, may_still_run: false, ...rest };
+  const common = {
+    seq,
+    bridge_answers: true,
+    breakdown: null,
+    disconnect_lifts_block: false,
+    may_still_run: false,
+    ...rest,
+  };
   return state === "silent" || state === "checking"
     ? { ...common, state, bridge_notice: rest.bridge_notice ?? NOTICE }
     : { ...common, state, bridge_notice: rest.bridge_notice ?? null };

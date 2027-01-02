@@ -119,6 +119,7 @@ fn cell_bumps_seq_only_on_change() {
             blocked_until_connected: false,
             own: None,
             failed: None,
+            is_refused: false,
         }
     );
     cell.commit(ConnectionState::Stopped);
@@ -139,6 +140,7 @@ fn cell_bumps_seq_only_on_change() {
             blocked_until_connected: false,
             own: None,
             failed: None,
+            is_refused: false,
         }
     );
     cell.commit(ConnectionState::Stopped);
@@ -155,6 +157,7 @@ fn cell_bumps_seq_only_on_change() {
             blocked_until_connected: false,
             own: None,
             failed: None,
+            is_refused: false,
         }
     );
 }
@@ -181,6 +184,7 @@ async fn cell_wakes_watchers_only_on_change() {
             blocked_until_connected: false,
             own: None,
             failed: None,
+            is_refused: false,
         }
     );
 }
@@ -337,6 +341,7 @@ fn proxy_snapshot_serializes_a_breakdown() {
         blocked_until_connected: false,
         own: None,
         failed: None,
+        is_refused: false,
     })
     .unwrap();
     assert_eq!(some["breakdown"], serde_json::json!({ "seq": 1, "reason": "boom" }));
@@ -351,6 +356,7 @@ fn proxy_snapshot_serializes_a_breakdown() {
         blocked_until_connected: false,
         own: None,
         failed: None,
+        is_refused: false,
     })
     .unwrap();
     assert!(
@@ -370,6 +376,7 @@ fn proxy_snapshot_serializes_a_breakdown() {
         blocked_until_connected: false,
         own: None,
         failed: None,
+        is_refused: false,
     })
     .unwrap();
     assert_eq!(refused["state"], "stopped");
@@ -694,6 +701,7 @@ async fn start_ack_commits_true() {
             blocked_until_connected: false,
             own: None,
             failed: None,
+            is_refused: false,
         }
     );
 }
@@ -775,6 +783,7 @@ async fn transport_error_names_the_service_state() {
                 blocked_until_connected: false,
                 own: None,
                 failed: None,
+                is_refused: false,
             },
             "{status:?}"
         );
@@ -892,7 +901,6 @@ async fn a_refused_connection_commits_no_access() {
     record_all(&link, None, vec![(ReqKind::Status, Err(ClientError::PermissionDenied))]).await;
     let snap = link.cell().snapshot();
     assert_eq!(snap.bridge, BridgeState::Unanswered(NoAnswer::NoAccess(None)));
-    assert_eq!(snap.seq, 2);
 }
 
 /// A Status answer over a stopped proxy with `cover` over the host.
@@ -1010,7 +1018,8 @@ async fn a_refusal_during_an_abandoned_cutover_is_not_a_failed_update() {
 
 #[skuld::test]
 async fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
-    // Blocked-until-connected and the death reason are the bridge's own report; a refusal does not retract them.
+    // Blocked-until-connected and the death reason are the bridge's own report; a refusal does not retract them. Lockdown
+    // is a setting, which another account may change.
     let link = test_link(test_socket_path("refused-blocked"), noop_hook());
     link.cell().commit(ConnectionState::Connected);
     link.cell().commit_status(
@@ -1025,7 +1034,7 @@ async fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
     assert_eq!(
         snap,
         ProxySnapshot {
-            seq: 3,
+            seq: 4,
             bridge: BridgeState::Unanswered(NoAnswer::NoAccess(None)),
             told: Some(ConnectionState::Stopped),
             startup_choice_pending: false,
@@ -1033,11 +1042,12 @@ async fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
                 seq: 2,
                 reason: "proxy task exited unexpectedly".into(),
             }),
-            lockdown: LockdownSetting::Told(true),
+            lockdown: LockdownSetting::Open,
             cover: Some(standing(CoverPresence::Live)),
             blocked_until_connected: true,
             own: None,
             failed: None,
+            is_refused: true,
         }
     );
 }
@@ -1067,6 +1077,7 @@ async fn transport_error_holds_snapshot_while_marker_present() {
             blocked_until_connected: false,
             own: None,
             failed: None,
+            is_refused: false,
         },
         "marker present => transport error holds the last snapshot"
     );
@@ -2151,6 +2162,12 @@ async fn an_unblock_commits_only_its_success() {
                     blocked_until_connected: false,
                     ..s0
                 },
+                Outcome::PermissionDenied => ProxySnapshot {
+                    seq: 2,
+                    lockdown: LockdownSetting::Open,
+                    is_refused: true,
+                    ..s0
+                },
                 _ if outcome.is_not_carried_out() => s0,
                 _ => ProxySnapshot {
                     seq: 2,
@@ -2207,6 +2224,11 @@ async fn a_change_of_lockdown_commits_only_its_success() {
                         lockdown: LockdownSetting::Told(false),
                         cover: Some(CoverReport::NONE),
                         blocked_until_connected: false,
+                        ..s0
+                    },
+                    (Outcome::PermissionDenied, _) => ProxySnapshot {
+                        lockdown: LockdownSetting::Open,
+                        is_refused: true,
                         ..s0
                     },
                     _ if outcome.is_not_carried_out() => s0,
@@ -2521,6 +2543,7 @@ async fn untracked_requests_never_commit() {
             blocked_until_connected: false,
             own: None,
             failed: None,
+            is_refused: false,
         }
     );
 }
@@ -4036,6 +4059,7 @@ fn before() -> ProxySnapshot {
         blocked_until_connected: true,
         own: None,
         failed: None,
+        is_refused: false,
     }
 }
 
@@ -4183,6 +4207,16 @@ async fn every_exchange_outcome_commits_only_what_the_bridge_said() {
                     // Only a Status that is believed tells of it.
                     startup_choice_pending: !status_answer || matches!(seen, Seen::Nothing),
                     ..snapshot_after(seen, decision, status_answer)
+                };
+                // The public status is read after the refusal is committed.
+                let expected = match result {
+                    Err(ClientError::PermissionDenied) => ProxySnapshot {
+                        seq: expected.seq + 1,
+                        lockdown: LockdownSetting::Open,
+                        is_refused: true,
+                        ..expected
+                    },
+                    _ => expected,
                 };
                 let actual = link.cell().snapshot();
                 if actual != expected {

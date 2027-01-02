@@ -3,14 +3,15 @@
 
 use super::not_admitted_tests::{click, prompt_of, App, Click, Prompt};
 use super::*;
-use crate::bridge_state::{NoAnswer, PERMISSION_REQUIRED};
+use crate::bridge_state::{NoAnswer, ServiceState, PERMISSION_REQUIRED};
 use crate::elevation::elevation_tests::with_reply;
 use crate::elevation::report::SendFailure;
+use crate::setup::BridgeInstallStatus;
 use crate::state::state_tests::{
     noop_hook, poll_once, serve_router, standing, status_response, test_link, test_link_reading, test_socket_path,
     PublicPlace,
 };
-use crate::state::ProxyStateCell;
+use crate::state::{ProxyStateCell, ReqKind};
 use hole_bridge::public_status::{PublicBlock, PublicConnection, PublicStatus, Publication};
 use hole_common::edition::Edition;
 use std::cell::Cell;
@@ -86,6 +87,7 @@ fn no_access_table() {
         let dashboard = serde_json::to_value(&snap).unwrap();
         assert_eq!(dashboard["state"], state, "{published:?}");
         assert_eq!(dashboard["bridge_notice"], serde_json::json!(notice), "{published:?}");
+        assert_eq!(dashboard["bridge_answers"], false, "{published:?}");
         assert_eq!(dashboard["disconnect_lifts_block"], lifts, "{published:?}");
         assert_eq!(dashboard["may_still_run"], false, "{published:?}");
         assert_eq!(
@@ -246,13 +248,181 @@ async fn an_own_action_is_not_covered_by_what_came_before_it() {
             app.place.clear();
             app.poll().await;
             assert_eq!(shown(&app.link).0, "No access to the bridge", "{:?}", action.click);
-            // What had been superseded is forgotten with it.
+            // The service was still making it when it answered.
             app.place.publish("old", action.before);
+            app.poll().await;
+            assert_eq!(shown(&app.link).0, "No access to the bridge", "{:?}", action.click);
+            app.place.publish("next", action.before);
             app.poll().await;
             assert_eq!(shown(&app.link).0, before, "{:?}", action.click);
         }
     };
     LocalSet::new().run_until(run).await;
+}
+
+/// How a bridge stops answering an account that it refused.
+#[derive(Debug, Clone, Copy)]
+enum Fate {
+    Silent,
+    Unreachable,
+    Stopped,
+}
+
+/// Another account can turn Lockdown on after an Unblock of this one, which is not told.
+#[skuld::test]
+async fn an_elevated_unblock_hides_no_later_block() {
+    let run = async {
+        for fate in [Fate::Silent, Fate::Unreachable, Fate::Stopped] {
+            // Whether the app reads the later block before the bridge stops answering.
+            for is_read in [true, false] {
+                let (app, mut prompts, bridge) = App::refused().await;
+                let [.., unblock] = ACTIONS;
+                unblock.carry_out(&app, &mut prompts).await;
+                app.place
+                    .publish("next", status(PublicConnection::Connected, PublicBlock::On));
+                if is_read {
+                    app.poll().await;
+                    assert!(offers_unblock(&app.link), "{fate:?}");
+                }
+
+                match fate {
+                    Fate::Silent => app.link.cell().commit_silent(),
+                    Fate::Unreachable | Fate::Stopped => {
+                        bridge.abort();
+                        assert!(bridge.await.unwrap_err().is_cancelled());
+                        let gone = Err(crate::state::state_tests::transport_err());
+                        crate::state::state_tests::record_all(&app.link, None, vec![(ReqKind::Status, gone)]).await;
+                    }
+                }
+                if let Fate::Unreachable = fate {
+                    let running = ServiceState::Managed(BridgeInstallStatus::Running);
+                    app.link.cell().commit_unanswered(running);
+                }
+
+                let case = format!("{fate:?}, read: {is_read}, {:?}", shown(&app.link));
+                assert!(offers_unblock(&app.link), "{case}");
+                let lockdown = TrayView::of(&app.link.cell().snapshot()).lockdown;
+                assert_eq!(lockdown.text, "Lockdown: Unknown", "{case}");
+            }
+        }
+    };
+    LocalSet::new().run_until(run).await;
+}
+
+/// What the bridge told an account of Lockdown while it admitted it is not known to hold once it does not.
+#[skuld::test]
+async fn an_account_that_lost_its_access_is_shown_no_setting_of_lockdown() {
+    for enabled in [false, true] {
+        let (app, _prompts, _bridge) = App::refused().await;
+        let cell = app.link.cell();
+        let cover = standing(CoverPresence::Absent);
+        cell.commit_status(ConnectionState::Connected, None, enabled, cover, false);
+        app.poll().await;
+        let lockdown = TrayView::of(&cell.snapshot()).lockdown;
+        assert_eq!(
+            (lockdown.text, lockdown.clickable),
+            ("Lockdown: Unknown", false),
+            "{enabled}"
+        );
+    }
+}
+
+/// The bridge refuses this account right after it has answered it.
+#[skuld::test]
+async fn an_answer_to_the_account_itself_is_not_covered_by_what_came_before_it() {
+    use axum::routing::post;
+    use hole_common::protocol::{
+        EmptyResponse, ROUTE_LOCKDOWN, ROUTE_START, ROUTE_STOP, ROUTE_UNBLOCK, SUPERSEDED_HEADER,
+    };
+    #[derive(Debug, Clone, Copy)]
+    enum Own {
+        Connect,
+        Disconnect,
+        Unblock,
+        LockdownOff,
+    }
+    // (the request, the connection before it, what is shown after it)
+    let table = [
+        (Own::Connect, PublicConnection::Disconnected, "Connected"),
+        (Own::Disconnect, PublicConnection::Connected, "Disconnected"),
+        // These say nothing of the connection.
+        (Own::Unblock, PublicConnection::Connected, "Checking status..."),
+        (Own::LockdownOff, PublicConnection::Connected, "Checking status..."),
+    ];
+    for (own, before, answered) in table {
+        let path = test_socket_path(&format!("own-{own:?}"));
+        let named = || async { ([(SUPERSEDED_HEADER, "older,old")], axum::Json(EmptyResponse {})) };
+        let router = axum::Router::new()
+            .route(ROUTE_START, post(named))
+            .route(ROUTE_STOP, post(named))
+            .route(ROUTE_UNBLOCK, post(named))
+            .route(ROUTE_LOCKDOWN, post(named));
+        let _bridge = serve_router(&path, router).await;
+        let place = Arc::new(PublicPlace::default());
+        let link = test_link_reading(path.clone(), place.reader());
+        let before = status(before, PublicBlock::On);
+        place.publish("old", before);
+
+        let answer = match own {
+            Own::Connect => {
+                let mut asked = link.asks().ask(Ask::Connect);
+                let answer = link.send_asked(&mut asked).await;
+                asked.settle();
+                answer
+            }
+            Own::Disconnect => link.stop(&[]).await,
+            Own::Unblock => link.unblock(&link.asks().ask_unblock()).await,
+            Own::LockdownOff => link.send_asked(&mut link.asks().ask(Ask::LockdownOff)).await,
+        };
+        assert!(matches!(answer, Ok(BridgeResponse::Ack)), "{own:?}: {answer:?}");
+        assert_eq!(shown(&link).0, answered, "{own:?}");
+        crate::state::state_tests::admit(&path, false);
+        for poll in 0..2 {
+            let refused = link.send(PlainRequest::Status).await;
+            assert!(
+                matches!(refused, Err(ClientError::PermissionDenied)),
+                "{own:?}: {refused:?}"
+            );
+            assert_eq!(shown(&link).0, answered, "{own:?}, poll {poll}");
+        }
+
+        place.publish("next", before);
+        let _refused = link.send(PlainRequest::Status).await;
+        let newest = BridgeState::Unanswered(NoAnswer::NoAccess(Some(before)));
+        assert_eq!(link.cell().snapshot().bridge, newest, "{own:?}");
+    }
+}
+
+/// The figures and the dots of a dashboard are the bridge's answers to this account, which an administrator's are not.
+#[skuld::test]
+async fn the_answer_to_a_helper_is_no_answer_to_this_account() {
+    let run = async {
+        for action in ACTIONS {
+            let (app, mut prompts, _bridge) = App::refused().await;
+            action.carry_out(&app, &mut prompts).await;
+            action.assert_answer_is_shown(&app.link, "with the answer");
+            let dashboard = serde_json::to_value(app.link.cell().snapshot()).unwrap();
+            assert_eq!(dashboard["bridge_answers"], false, "{:?}", action.click);
+        }
+    };
+    LocalSet::new().run_until(run).await;
+}
+
+/// Any request shows whether the bridge answers this account.
+#[skuld::test]
+async fn the_bridge_answers_an_account_from_its_answer_to_the_next_refusal() {
+    let path = test_socket_path("answered");
+    let answer = || async { axum::Json(status_response(ConnectionState::Connected)) };
+    let router = axum::Router::new().route(hole_common::protocol::ROUTE_STATUS, axum::routing::get(answer));
+    let _bridge = serve_router(&path, router).await;
+    let link = test_link(path, noop_hook());
+    for kind in [ReqKind::Status, ReqKind::Other] {
+        link.send(PlainRequest::Status).await.unwrap();
+        assert!(link.cell().snapshot().bridge_answers(), "before {kind:?}");
+        let refused = Err(ClientError::PermissionDenied);
+        crate::state::state_tests::record_all(&link, None, vec![(kind, refused)]).await;
+        assert!(!link.cell().snapshot().bridge_answers(), "after {kind:?}");
+    }
 }
 
 #[skuld::test]

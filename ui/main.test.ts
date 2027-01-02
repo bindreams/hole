@@ -18,6 +18,7 @@ const defaultInvokeImpl = (cmd: string, _args?: unknown): Promise<unknown> => {
       seq: 0,
       breakdown: null,
       bridge_notice: null,
+      bridge_answers: true,
       disconnect_lifts_block: false,
       may_still_run: false,
     });
@@ -28,6 +29,7 @@ const defaultInvokeImpl = (cmd: string, _args?: unknown): Promise<unknown> => {
       uptime_secs: 0,
       breakdown: null,
       bridge_notice: null,
+      bridge_answers: true,
       disconnect_lifts_block: false,
       may_still_run: false,
       invalid_filters: [],
@@ -183,6 +185,7 @@ describe("init ordering", () => {
       seq: 1,
       state: "connected",
       bridge_notice: null,
+      bridge_answers: true,
       breakdown: null,
       disconnect_lifts_block: false,
       may_still_run: false,

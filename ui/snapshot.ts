@@ -9,6 +9,7 @@ let newest: Snapshot = {
   seq: -1,
   state: "stopped",
   bridge_notice: null,
+  bridge_answers: true,
   breakdown: null,
   disconnect_lifts_block: false,
   may_still_run: false,

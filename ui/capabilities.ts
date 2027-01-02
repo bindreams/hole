@@ -26,21 +26,31 @@ function paint(el: HTMLElement | null, value: boolean | null, label: string): vo
   el.title = value ? `${label}: available` : `${label}: unavailable on this connection`;
 }
 
+/// Makes both dots neutral and clears last-known. `why` is what their titles say.
+function clearCapabilities(why: string): void {
+  lastUdp = null;
+  lastIpv6 = null;
+  if (udpEl) {
+    udpEl.className = "nd unknown";
+    udpEl.title = `UDP proxy: ${why}`;
+  }
+  if (ipv6El) {
+    ipv6El.className = "nd unknown";
+    ipv6El.title = `IPv6 bypass: ${why}`;
+  }
+}
+
+/// Shows both capabilities as unknown, whether or not there is a connection.
+export function forgetCapabilities(): void {
+  clearCapabilities("unknown");
+}
+
 /// Update both dots from a status poll. `udp`/`ipv6` are `null` when the bridge
 /// could not vouch this poll (a non-Status arm) — keep the last-known value.
 /// When disconnected, the dots are neutral and last-known is cleared.
 export function setCapabilityFlags(udp: boolean | null, ipv6: boolean | null, running: boolean): void {
   if (!running) {
-    lastUdp = null;
-    lastIpv6 = null;
-    if (udpEl) {
-      udpEl.className = "nd unknown";
-      udpEl.title = "UDP proxy: not connected";
-    }
-    if (ipv6El) {
-      ipv6El.className = "nd unknown";
-      ipv6El.title = "IPv6 bypass: not connected";
-    }
+    clearCapabilities("not connected");
     return;
   }
   if (udp !== null) lastUdp = udp;
