@@ -2,6 +2,7 @@
 
 use crate::asked::{Asked, AskedUnblock, Asks, SendEnd};
 use crate::bridge_client::{BridgeClient, ClientError, SendFailureKind};
+use crate::bridge_connection::{ask_off_thread, Endpoint, Obstacle, Opening, Start};
 use crate::bridge_state::{BridgeState, NoAnswer, ServiceState};
 use crate::lockdown_setting::{ChangeEnd, LockdownSetting};
 use crate::questions::Questions;
@@ -16,7 +17,6 @@ use hole_common::protocol::{
 };
 use hole_common::settings::SettingsView;
 use std::future::Future;
-use std::ops::DerefMut;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use tauri::Emitter;
@@ -46,16 +46,11 @@ impl AppState {
             std::sync::Arc::new(move |bridge, asks| hole::selfheal::trigger(&hook_app, bridge, asks.clone()));
         let events = app_handle;
         let on_settings_changed = Box::new(move || announce(&events, EVENT_SETTINGS_CHANGED));
-        let (socket_path, externally_supervised) =
-            resolve_bridge_socket(std::env::var_os("HOLE_BRIDGE_SOCKET").map(PathBuf::from));
+        let (endpoint, externally_supervised) =
+            resolve_bridge(std::env::var_os("HOLE_BRIDGE_SOCKET").map(PathBuf::from));
         Self {
             user_store,
-            link: BridgeLink::new(
-                socket_path,
-                self_heal,
-                service_status_probe(externally_supervised),
-                public_status_reader(externally_supervised),
-            ),
+            link: BridgeLink::new(endpoint, self_heal, public_status_reader(externally_supervised)),
             settings: SettingsCell::new(on_settings_changed),
             questions: Questions::default(),
             bridge_externally_supervised: externally_supervised,
@@ -94,27 +89,18 @@ pub(crate) fn announce(app: &tauri::AppHandle, event: &str) {
     }
 }
 
-/// Resolve the bridge socket path and whether it was externally provided.
+/// Resolve the bridge and whether it was externally provided.
 /// `override_path` is the `HOLE_BRIDGE_SOCKET` value (read once at `AppState`
 /// construction; the env var is process-global and skuld tests share a process,
 /// so this takes the value as a parameter to stay purely testable). A non-empty
 /// value ⇒ externally supervised (dev-console / manual dev run); absent or empty
-/// ⇒ the platform default production socket (an empty `HOLE_BRIDGE_SOCKET=` is
+/// ⇒ the installed service (an empty `HOLE_BRIDGE_SOCKET=` is
 /// malformed and conventionally means unset — never an external "" socket).
-fn resolve_bridge_socket(override_path: Option<PathBuf>) -> (PathBuf, bool) {
+fn resolve_bridge(override_path: Option<PathBuf>) -> (Endpoint, bool) {
     match override_path.filter(|path| !path.as_os_str().is_empty()) {
-        Some(path) => (path, true),
-        None => (hole_common::protocol::default_bridge_socket_path(), false),
+        Some(path) => (Endpoint::external(path), true),
+        None => (Endpoint::installed(), false),
     }
-}
-
-/// The service-manager probe for a bridge that did not answer. An externally supervised bridge is no service, so
-/// the production service is not asked about it.
-fn service_status_probe(externally_supervised: bool) -> ServiceStatusProbe {
-    if externally_supervised {
-        return std::sync::Arc::new(|| ServiceState::Unmanaged);
-    }
-    std::sync::Arc::new(|| ServiceState::of(crate::setup::bridge_install_status()))
 }
 
 /// The reader of the public status. Only the installed service publishes one, so there is none of a bridge that is
@@ -127,10 +113,6 @@ fn public_status_reader(externally_supervised: bool) -> PublicStatusReader {
 }
 
 // BridgeLink ==========================================================================================================
-
-/// Asks the service manager for the bridge service's state when the bridge did not answer. Injected so tests state
-/// the answer instead of reading this machine's service.
-pub type ServiceStatusProbe = std::sync::Arc<dyn Fn() -> ServiceState + Send + Sync>;
 
 /// Reads what the bridge has published for every account, `None` if that is not current. Asked when the bridge refused
 /// this account.
@@ -182,7 +164,7 @@ fn production_driver_liveness() -> DriverLiveness {
 ///
 /// The shared client is for requests that the bridge answers at once ([`PlainRequest::connection`]).
 pub struct BridgeLink {
-    socket_path: PathBuf,
+    endpoint: Endpoint,
     /// SERVICE log dir where the privileged bridge writes the update-in-progress
     /// marker. Cached at construction; overridable for tests (skuld shares a
     /// process, so per-test markers must not collide on the real system dir).
@@ -193,7 +175,6 @@ pub struct BridgeLink {
     /// Resolves the cutover driver's liveness. Production self-wires
     /// `production_driver_liveness`; tests inject a stub.
     driver_liveness: DriverLiveness,
-    service_status: ServiceStatusProbe,
     public_status: PublicStatusReader,
     /// Held while an exchange commits.
     seen: std::sync::Mutex<Sightings>,
@@ -304,20 +285,16 @@ enum UnreachedKind {
     Refused,
     /// Nobody answered.
     Gone(CutoverDecision),
+    /// The service manager has named the state of the service already.
+    NotRunning(CutoverDecision, ServiceState),
 }
 
 impl BridgeLink {
-    pub fn new(
-        socket_path: PathBuf,
-        self_heal: SelfHealHook,
-        service_status: ServiceStatusProbe,
-        public_status: PublicStatusReader,
-    ) -> Self {
+    pub fn new(endpoint: Endpoint, self_heal: SelfHealHook, public_status: PublicStatusReader) -> Self {
         Self::with_service_log_dir(
-            socket_path,
+            endpoint,
             hole_common::update_marker::service_log_dir(),
             self_heal,
-            service_status,
             public_status,
         )
     }
@@ -325,18 +302,16 @@ impl BridgeLink {
     /// Construct with an explicit service log dir (tests inject a temp dir so
     /// per-test markers don't collide across the shared skuld process).
     pub fn with_service_log_dir(
-        socket_path: PathBuf,
+        endpoint: Endpoint,
         service_log_dir: PathBuf,
         self_heal: SelfHealHook,
-        service_status: ServiceStatusProbe,
         public_status: PublicStatusReader,
     ) -> Self {
         Self::with_service_log_dir_and_liveness(
-            socket_path,
+            endpoint,
             service_log_dir,
             self_heal,
             production_driver_liveness(),
-            service_status,
             public_status,
         )
     }
@@ -345,23 +320,21 @@ impl BridgeLink {
     /// Tests inject a stub liveness so the mask/unmask/failure arms are driven
     /// without a real process to probe.
     pub fn with_service_log_dir_and_liveness(
-        socket_path: PathBuf,
+        endpoint: Endpoint,
         service_log_dir: PathBuf,
         self_heal: SelfHealHook,
         driver_liveness: DriverLiveness,
-        service_status: ServiceStatusProbe,
         public_status: PublicStatusReader,
     ) -> Self {
         let cell = ProxyStateCell::new();
         Self {
-            socket_path,
+            endpoint,
             service_log_dir,
             client: tokio::sync::Mutex::new(None),
             asks: Asks::shown_in(cell.clone()),
             cell,
             self_heal,
             driver_liveness,
-            service_status,
             public_status,
             seen: std::sync::Mutex::default(),
         }
@@ -639,9 +612,13 @@ impl BridgeLink {
             // See `ReqKind::lockdown_after`.
             Observation::LockdownOn => return None,
             Observation::Unreachable => {
+                let why = match result {
+                    Err(ClientError::Unavailable(service)) => UnreachedKind::NotRunning(start.decision, *service),
+                    _ => UnreachedKind::Gone(start.decision),
+                };
                 return Some(Unreached {
                     exchange: seen.exchanges,
-                    why: UnreachedKind::Gone(start.decision),
+                    why,
                 });
             }
         };
@@ -671,17 +648,19 @@ impl BridgeLink {
     async fn finish_unreached(&self, unreached: Unreached) {
         match unreached.why {
             UnreachedKind::Refused => {
-                let Some(published) = ask_off_thread(&self.public_status).await else {
+                let read = self.public_status.clone();
+                let Some(published) = ask_off_thread(move || read()).await else {
                     return;
                 };
                 self.finish_refused(unreached.exchange, published);
             }
             UnreachedKind::Gone(decision) => {
-                let Some(service) = ask_off_thread(&self.service_status).await else {
+                let Some(service) = self.endpoint.service_state().await else {
                     return;
                 };
                 self.finish_gone(unreached.exchange, decision, service);
             }
+            UnreachedKind::NotRunning(decision, service) => self.finish_gone(unreached.exchange, decision, service),
         }
     }
 
@@ -720,7 +699,7 @@ impl BridgeLink {
     /// Ask the bridge for its Status. Each time `bound` ends before the bridge has answered, and no other exchange has
     /// sighted the bridge since it began, commit a silent bridge.
     async fn send_status<F: Future<Output = ()>>(&self, bound: &impl Fn() -> F) -> Result<BridgeResponse, ClientError> {
-        let notice_silence = async {
+        let notice_silence = || async {
             loop {
                 let exchange = self.seen.lock().expect("no commit panics").exchanges;
                 bound().await;
@@ -735,7 +714,10 @@ impl BridgeLink {
                 }
             }
         };
-        let exchanged = tell_while_unanswered(self.ask(PlainRequest::Status), notice_silence).await;
+        let status = PlainRequest::Status;
+        let exchanged = self
+            .exchange_noticing(status.connection(), status.into(), Start::Never, None, notice_silence)
+            .await;
         self.conclude(exchanged).await
     }
 
@@ -794,16 +776,9 @@ impl BridgeLink {
     /// A Connect and a change of Lockdown go through [`send_asked`](Self::send_asked), a Stop through
     /// [`stop`](Self::stop) and an Unblock through [`unblock`](Self::unblock).
     pub async fn send(&self, req: PlainRequest) -> Result<BridgeResponse, ClientError> {
-        let exchanged = self.ask(req).await;
+        let connection = req.connection();
+        let exchanged = self.exchange_as_asked(connection, req.into(), None).await;
         self.conclude(exchanged).await
-    }
-
-    /// The part of [`send`](Self::send) that waits for the bridge.
-    async fn ask(&self, req: PlainRequest) -> Exchanged {
-        match req.connection() {
-            ConnectionKind::Shared => self.exchange(self.client.lock().await, req.into(), None).await,
-            ConnectionKind::Own => self.exchange(&mut None, req.into(), None).await,
-        }
     }
 
     /// Send what the person asked for, over a connection of its own, once the [earlier requests](Asked::earlier_over) it
@@ -815,16 +790,44 @@ impl BridgeLink {
             () = asked.withdrawn() => return Err(ClientError::WithdrawnUnsent),
             () = asked.earlier_over() => {}
         }
-        let exchanged = self.exchange(&mut None, asked.request(), Some(asked)).await;
+        let exchanged = self
+            .exchange_as_asked(ConnectionKind::Own, asked.request(), Some(asked))
+            .await;
         self.conclude(exchanged).await
     }
 
-    /// Exchange `req` over `client`, and commit what the bridge showed. [`conclude`](Self::conclude) has the rest.
+    /// [`exchange`](Self::exchange), which starts the service if that is [for this request](Start::for_request).
+    async fn exchange_as_asked(
+        &self,
+        connection: ConnectionKind,
+        req: BridgeRequest,
+        asked: Option<&mut Asked>,
+    ) -> Exchanged {
+        let service = Start::for_request(&req);
+        self.exchange(connection, req, service, asked).await
+    }
+
+    /// Exchange `req` over this `connection`, and commit what the bridge showed. [`conclude`](Self::conclude) has the rest.
     async fn exchange(
         &self,
-        mut client: impl DerefMut<Target = Option<BridgeClient>>,
+        connection: ConnectionKind,
         req: BridgeRequest,
+        service: Start,
+        asked: Option<&mut Asked>,
+    ) -> Exchanged {
+        self.exchange_noticing(connection, req, service, asked, std::future::pending)
+            .await
+    }
+
+    /// [`exchange`](Self::exchange), which runs `meanwhile` while the bridge leaves it waiting, and not while the service
+    /// manager does.
+    async fn exchange_noticing<F: Future<Output = ()>>(
+        &self,
+        connection: ConnectionKind,
+        req: BridgeRequest,
+        service: Start,
         mut asked: Option<&mut Asked>,
+        meanwhile: impl Fn() -> F,
     ) -> Exchanged {
         // What waits for `asked` begins only once it is over, so after this exchange has been recorded.
         if let Some(Err(_withdrawn)) = asked.as_deref_mut().map(Asked::let_out) {
@@ -834,8 +837,19 @@ impl BridgeLink {
             };
         }
         let kind = ReqKind::of(&req);
-        let mut start = self.begin(kind);
-        let result = self.send_over(&mut client, req, asked.as_deref(), &mut start).await;
+        let mut opening = self.endpoint.opening(service);
+        let (start, result) = loop {
+            let attempt = self.attempt(connection, &req, &opening, asked.as_deref());
+            let (start, obstacle) = match tell_while_unanswered(attempt, meanwhile()).await {
+                (start, Ok(result)) => break (start, result),
+                (start, Err(obstacle)) => (start, obstacle),
+            };
+            if let Err(e) = opening.settle(obstacle).await {
+                let e = ClientError::from(e);
+                warn!(error = &e as &dyn std::error::Error, "failed to connect to bridge");
+                break (start, Err(e));
+            }
+        };
         let unreached = self.record(kind, start, &result, asked.as_deref());
         if let Some(asked) = asked {
             asked.came_back(SendEnd::of(&result));
@@ -854,7 +868,32 @@ impl BridgeLink {
         result
     }
 
-    /// The transport body. `guard` is the shared client, or `None` for a connection of the request's own.
+    /// One go at the exchange, and its start. It holds the shared client, so it ends where the service manager is to be asked.
+    async fn attempt(
+        &self,
+        connection: ConnectionKind,
+        req: &BridgeRequest,
+        opening: &Opening,
+        asked: Option<&Asked>,
+    ) -> (ExchangeStart, Result<Result<BridgeResponse, ClientError>, Obstacle>) {
+        let (mut shared, mut own);
+        let client = match connection {
+            ConnectionKind::Shared => {
+                shared = self.client.lock().await;
+                &mut *shared
+            }
+            ConnectionKind::Own => {
+                own = None;
+                &mut own
+            }
+        };
+        let mut start = self.begin(ReqKind::of(req));
+        let sent = self.send_over(client, req, opening, asked, &mut start).await;
+        (start, sent)
+    }
+
+    /// The transport body. `guard` is the shared client, or `None` for a connection of the request's own. Fails with what
+    /// stands in the way of a connection.
     ///
     /// A pooled connection the bridge closed while it sat idle does not say that the bridge is gone: a request it was never
     /// written to goes once over a fresh connection instead, and so does one written to it that got no answer, if
@@ -867,11 +906,12 @@ impl BridgeLink {
     async fn send_over(
         &self,
         guard: &mut Option<BridgeClient>,
-        req: BridgeRequest,
+        req: &BridgeRequest,
+        opening: &Opening,
         asked: Option<&Asked>,
         start: &mut ExchangeStart,
-    ) -> Result<BridgeResponse, ClientError> {
-        let kind = ReqKind::of(&req);
+    ) -> Result<Result<BridgeResponse, ClientError>, Obstacle> {
+        let kind = ReqKind::of(req);
         if let Some(pooled) = guard.as_mut() {
             match pooled.send(req.clone()).await {
                 Err(ClientError::Closed(e)) => {
@@ -888,21 +928,15 @@ impl BridgeLink {
                     );
                     *start = self.drop_pooled(guard, kind);
                 }
-                result => return self.keep_or_drop(guard, result),
+                result => return Ok(self.keep_or_drop(guard, result)),
             }
         }
-        let client = match BridgeClient::connect(&self.socket_path).await {
-            Ok(client) => guard.insert(client),
-            Err(e) => {
-                warn!(error = &e as &dyn std::error::Error, "failed to connect to bridge");
-                return Err(e);
-            }
-        };
+        let client = guard.insert(opening.connect().await?);
         if asked.is_some_and(Asked::is_withdrawn) {
-            return Err(ClientError::WithdrawnUnsent);
+            return Ok(Err(ClientError::WithdrawnUnsent));
         }
-        let result = client.send(req).await;
-        self.keep_or_drop(guard, result)
+        let result = client.send(req.clone()).await;
+        Ok(self.keep_or_drop(guard, result))
     }
 
     /// Drop the pooled client, whose connection the bridge has closed. Returns the start of the exchange after that.
@@ -948,7 +982,7 @@ impl BridgeLink {
     /// Send an Unblock on a connection of its own: it is the way out when another request is never answered.
     pub async fn unblock(&self, asked: &AskedUnblock) -> Result<BridgeResponse, ClientError> {
         let request = asked.request().ok_or(ClientError::WithdrawnUnsent)?;
-        let exchanged = self.exchange(&mut None, request, None).await;
+        let exchanged = self.exchange_as_asked(ConnectionKind::Own, request, None).await;
         self.conclude(exchanged).await
     }
 
@@ -957,28 +991,13 @@ impl BridgeLink {
     /// Start that it reads after that.
     ///
     /// Nothing here bounds the wait. A request to the bridge ends at the latest when the bridge does, since its
-    /// connection then breaks.
-    pub async fn stop(&self, let_out: &[AttemptId]) -> Result<BridgeResponse, ClientError> {
+    /// connection then breaks. `service`: whether it starts a stopped service, which may have a block to release.
+    pub async fn stop(&self, let_out: &[AttemptId], service: Start) -> Result<BridgeResponse, ClientError> {
         let supersedes = let_out.to_vec();
-        let exchanged = self.exchange(&mut None, BridgeRequest::Stop { supersedes }, None).await;
+        let exchanged = self
+            .exchange(ConnectionKind::Own, BridgeRequest::Stop { supersedes }, service, None)
+            .await;
         self.conclude(exchanged).await
-    }
-}
-
-/// Asks `source` on a blocking thread: it may spawn processes and wait on them. `None` if the runtime is shutting down:
-/// nobody is left to show the answer to.
-async fn ask_off_thread<T: Send + 'static>(source: &std::sync::Arc<dyn Fn() -> T + Send + Sync>) -> Option<T> {
-    let source = source.clone();
-    match tokio::task::spawn_blocking(move || source()).await {
-        Ok(answer) => Some(answer),
-        Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-        Err(e) => {
-            tracing::debug!(
-                error = &e as &dyn std::error::Error,
-                "what is known of the bridge without it was not asked for"
-            );
-            None
-        }
     }
 }
 
@@ -2241,6 +2260,8 @@ pub(crate) fn observe(
         (Status | Start | Stop, Err(E::NotSent(_))) => None,
         (Status | Start | Stop, Err(E::UnusableReply(_))) => None,
         (Status | Start | Stop, Err(E::PermissionDenied)) => Some(Observation::Refused),
+        (Status | Start | Stop, Err(E::Unavailable(_))) => unreachable,
+        (Status | Start | Stop, Err(E::StartRefused)) => unreachable,
         (Status | Start | Stop, Err(E::Connection(_))) => unreachable,
         // `send_over` replaced a pooled connection that had closed, so this one was opened for the exchange.
         (Status | Start | Stop, Err(E::Closed(_))) => unreachable,

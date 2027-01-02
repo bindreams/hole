@@ -276,10 +276,12 @@ async fn a_connect_that_succeeds_after_a_disconnect_is_told_as_cancelled() {
     assert!(!link.cell().snapshot().running());
 }
 
-/// A Connect that waits for the offer to install Hole's service, say. Nothing listens on the socket.
+/// A Connect that waits for an earlier request, say. The service does not run, and does not start.
 #[skuld::test]
 async fn a_disconnect_without_a_bridge_ends_a_connect_that_was_not_sent() {
+    use crate::bridge_connection::bridge_connection_tests::{at, stopped_service};
     use crate::bridge_state::ServiceState;
+    use crate::state::state_tests::test_link_to;
     use ConnectionState::{Connected, Stopped};
     /// What the app learned after the bridge told that.
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -340,7 +342,7 @@ async fn a_disconnect_without_a_bridge_ends_a_connect_that_was_not_sent() {
     ];
     for row in table {
         let (told, since, connects, done) = row;
-        let link = test_link(test_socket_path("disconnect-no-bridge"), noop_hook());
+        let link = test_link_to(at(test_socket_path("disconnect-no-bridge"), stopped_service()));
         if let Some((connection, block)) = told {
             let cover = match block {
                 HostBlock::KillSwitch => crate::state::state_tests::standing(CoverPresence::Live),

@@ -895,7 +895,15 @@ pub async fn prompt_bridge_install(app: tauri::AppHandle, offer: InstallOffer, p
             );
         }
     };
-    install_offered(offer, prompt, question, InstallRun::wait, poll_bridge_ipc(), tell).await
+    install_offered(
+        offer,
+        prompt,
+        question,
+        InstallRun::wait,
+        installed_bridge_answers(),
+        tell,
+    )
+    .await
 }
 
 /// [`prompt_bridge_install`] with what it does outside the app handed in. `question` starts the installation if the person
@@ -1009,22 +1017,23 @@ impl InstallRun {
     }
 }
 
-/// Poll the bridge IPC socket to check if it's reachable after install.
-async fn poll_bridge_ipc() -> bool {
-    use crate::bridge_client::BridgeClient;
+/// Whether the installed bridge answers, once its service runs.
+async fn installed_bridge_answers() -> bool {
+    use crate::bridge_connection::{Endpoint, Start};
     use hole_common::protocol::BridgeRequest;
 
-    let socket_path = hole_common::protocol::default_bridge_socket_path();
-    for _ in 0..10 {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-
-        if let Ok(mut client) = BridgeClient::connect(&socket_path).await {
-            if client.send(BridgeRequest::Status).await.is_ok() {
-                return true;
-            }
-        }
-    }
-    false
+    let answered = match Endpoint::installed().open(Start::IfStopped).await {
+        Ok(mut client) => client.send(BridgeRequest::Status).await,
+        Err(error) => Err(error.into()),
+    };
+    answered
+        .inspect_err(|e| {
+            tracing::warn!(
+                error = e as &dyn std::error::Error,
+                "the bridge that was installed did not answer"
+            );
+        })
+        .is_ok()
 }
 
 #[cfg(test)]

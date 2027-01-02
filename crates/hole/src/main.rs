@@ -17,6 +17,7 @@ const _: () = assert!(
 mod asked;
 mod autostart;
 mod bridge_client;
+mod bridge_connection;
 mod bridge_state;
 #[macro_use]
 mod cli_log;

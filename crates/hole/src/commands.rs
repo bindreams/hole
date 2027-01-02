@@ -547,6 +547,8 @@ fn kept_test_result(answer: Result<BridgeResponse, ClientError>) -> Result<Serve
             error!(error = &e as &dyn std::error::Error, "a server test was not answered");
             Err(match e {
                 ClientError::PermissionDenied => PERMISSION_REQUIRED.to_owned(),
+                ClientError::Unavailable(_) => format!("{e}."),
+                ClientError::StartRefused => format!("{e}."),
                 _ => TEST_NOT_ANSWERED.to_owned(),
             })
         }

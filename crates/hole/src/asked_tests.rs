@@ -1,4 +1,6 @@
 use super::*;
+use crate::bridge_state::ServiceState;
+use crate::setup::BridgeInstallStatus;
 use crate::state::state_tests::a_broken_exchange;
 use hole_common::protocol::ConnectionState;
 
@@ -584,14 +586,18 @@ fn what_waits_behind_the_helper_of_a_disconnect_is_waited_for_by_an_exit() {
 async fn a_disconnect_without_the_bridge_is_done_if_all_it_took_back_was_still_in_the_app() {
     let connection = ClientError::Connection(std::io::ErrorKind::ConnectionRefused.into());
     let closed = ClientError::Closed(a_broken_exchange().await);
+    let stopped = ServiceState::Managed(BridgeInstallStatus::Installed);
+    // (the answer, whether the Stop did not get to the bridge, whether that was because none runs)
     let answers = [
-        (Err(ClientError::PermissionDenied), true),
-        (Err(connection), true),
-        (Err(closed), true),
+        (Err(ClientError::Unavailable(stopped)), true, true),
+        (Err(ClientError::StartRefused), true, true),
+        (Err(ClientError::PermissionDenied), true, false),
+        (Err(connection), true, false),
+        (Err(closed), true, false),
         // The bridge may have the Stop.
-        (Err(ClientError::Transport(a_broken_exchange().await)), false),
-        (Err(ClientError::VersionMismatch { bridge: None }), false),
-        (Ok(BridgeResponse::Ack), false),
+        (Err(ClientError::Transport(a_broken_exchange().await)), false, false),
+        (Err(ClientError::VersionMismatch { bridge: None }), false, false),
+        (Ok(BridgeResponse::Ack), false, false),
     ];
     let disconnect = |connects: &[&str], state: Option<ConnectionState>, startup_choice_pending: bool| {
         let cell = ProxyStateCell::new();
@@ -646,7 +652,12 @@ async fn a_disconnect_without_the_bridge_is_done_if_all_it_took_back_was_still_i
     for (connects, state, done) in table {
         for startup_choice_pending in [false, true] {
             let disconnect = disconnect(connects, state, startup_choice_pending);
-            for (answer, without_the_bridge) in &answers {
+            for (answer, not_reached, none_runs) in &answers {
+                // What the bridge does is not known before its first Status.
+                let without_the_bridge = match state {
+                    None => none_runs,
+                    Some(_) => not_reached,
+                };
                 assert_eq!(
                     disconnect.is_done_after(answer),
                     done && *without_the_bridge && !startup_choice_pending,

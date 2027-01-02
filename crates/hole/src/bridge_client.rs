@@ -17,6 +17,8 @@ use std::path::Path;
 use thiserror::Error;
 use tracing::{debug, warn};
 
+use crate::bridge_state::ServiceState;
+
 const MAX_RESPONSE_SIZE: usize = 1024 * 1024;
 
 // Errors ==============================================================================================================
@@ -25,6 +27,12 @@ const MAX_RESPONSE_SIZE: usize = 1024 * 1024;
 pub enum ClientError {
     #[error("permission denied: insufficient privileges to connect to the Hole bridge")]
     PermissionDenied,
+    /// The service does not run. Nothing was sent.
+    #[error("{}", .0.unavailable_text())]
+    Unavailable(ServiceState),
+    /// The service does not run, and this account may not start it. Nothing was sent.
+    #[error("Hole's service is not running, and your account may not start it")]
+    StartRefused,
     #[error("connection error: {0}")]
     Connection(#[source] std::io::Error),
     /// The request could not be built, so nothing reached the bridge.
@@ -81,6 +89,8 @@ impl ClientError {
     pub fn reached_bridge(&self) -> bool {
         match self {
             Self::PermissionDenied => false,
+            Self::Unavailable(_) => false,
+            Self::StartRefused => false,
             Self::Connection(_) => false,
             Self::NotSent(_) => false,
             Self::Closed(_) => false,
@@ -99,10 +109,36 @@ impl ClientError {
         }
     }
 
+    /// Whether no bridge was there to send the request to.
+    pub fn is_without_a_service(&self) -> bool {
+        match self {
+            Self::PermissionDenied => false,
+            Self::Unavailable(_) => true,
+            Self::StartRefused => true,
+            Self::Connection(_) => false,
+            Self::NotSent(_) => false,
+            Self::Closed(_) => false,
+            Self::Transport(_) => false,
+            Self::UnusableReply(_) => false,
+            Self::VersionMismatch { .. } => false,
+            Self::ConsentRequired { .. } => false,
+            Self::CutoverInProgress { .. } => false,
+            Self::PayloadVerificationFailed { .. } => false,
+            Self::UpdateRefused(_) => false,
+            Self::InvalidUpdateDestination { .. } => false,
+            Self::ConcurrentStart => false,
+            Self::ChangeRejected { .. } => false,
+            Self::WithdrawnUnsent => false,
+            Self::Withdrawn => false,
+        }
+    }
+
     /// How far the request came, if it has no usable answer. `None` for an answer, and for a request that was taken back.
     pub fn send_failure(&self) -> Option<SendFailureKind> {
         match self {
             Self::PermissionDenied => Some(SendFailureKind::NotReached),
+            Self::Unavailable(_) => Some(SendFailureKind::NotReached),
+            Self::StartRefused => Some(SendFailureKind::NotReached),
             Self::Connection(_) => Some(SendFailureKind::NotReached),
             Self::NotSent(_) => Some(SendFailureKind::NotSent),
             Self::Closed(_) => Some(SendFailureKind::NotReached),

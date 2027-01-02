@@ -170,10 +170,9 @@ impl Case<'_> {
     fn broken(&self, tray: &Tray) -> Option<String> {
         let nowhere = PathBuf::new;
         let link = BridgeLink::with_service_log_dir(
-            nowhere(),
+            at(nowhere(), stopped_service()),
             nowhere(),
             noop_hook(),
-            stopped_service(),
             nothing_published(),
         );
         if let Some(told) = self.told {

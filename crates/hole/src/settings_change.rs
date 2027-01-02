@@ -35,6 +35,8 @@ pub(crate) enum ChangeFailure {
     NotStored(String),
     /// It never reached the bridge.
     NotReached,
+    /// No bridge runs to take it. Holds why, as a clause.
+    NotRunning(String),
     /// It could not be sent, which is a bug or a helper that did not start.
     NotSent,
     /// It may be stored or not.
@@ -63,6 +65,8 @@ impl ChangeFailure {
     pub(crate) fn of(e: &ClientError) -> Self {
         match e {
             ClientError::PermissionDenied => Self::NotAdmitted,
+            ClientError::Unavailable(_) => Self::NotRunning(e.to_string()),
+            ClientError::StartRefused => Self::NotRunning(e.to_string()),
             ClientError::ChangeRejected { message } => Self::Rejected(message.clone()),
             _ => e
                 .send_failure()
@@ -108,6 +112,7 @@ impl ChangeFailure {
             Self::Rejected(reason) => format!("Hole refused the change: {reason}."),
             Self::NotStored(text) => text.clone(),
             Self::NotReached => "Hole's service did not answer; the change was not saved.".into(),
+            Self::NotRunning(why) => format!("{why}. The change was not saved."),
             Self::NotSent => "Hole could not send the change.".into(),
             Self::Unconfirmed => "Hole could not confirm the change.".into(),
             Self::TakenBack => "Hole was about to close, so the change was not saved.".into(),
@@ -123,6 +128,7 @@ impl ChangeFailure {
             Self::Rejected(_) => Some(asked.failed()),
             Self::NotStored(_) => Some(asked.failed()),
             Self::NotReached => Some(asked.failed()),
+            Self::NotRunning(_) => Some(asked.failed()),
             Self::NotSent => Some(asked.failed()),
             Self::Unconfirmed => Some(asked.failed()),
             Self::TakenBack => None,

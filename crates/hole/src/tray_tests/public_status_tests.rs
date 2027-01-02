@@ -135,7 +135,7 @@ async fn an_account_with_access_never_reads_the_public_status() {
     let router = axum::Router::new().route(hole_common::protocol::ROUTE_STATUS, axum::routing::get(answer));
     let _bridge = serve_router(&path, router).await;
     let nobody = test_socket_path("never-reads-nobody");
-    for (path, line) in [(path, "Connected"), (nobody, "Bridge stopped")] {
+    for (path, line) in [(path, "Connected"), (nobody, "Bridge not responding")] {
         let link = test_link_reading(path, Arc::new(|| panic!("nobody was refused")));
         let _ = link.send(PlainRequest::Status).await;
         assert_eq!(shown(&link).0, line);
@@ -370,7 +370,7 @@ async fn an_answer_to_the_account_itself_is_not_covered_by_what_came_before_it()
                 asked.settle();
                 answer
             }
-            Own::Disconnect => link.stop(&[]).await,
+            Own::Disconnect => link.stop(&[], Start::IfStopped).await,
             Own::Unblock => link.unblock(&link.asks().ask_unblock()).await,
             Own::LockdownOff => link.send_asked(&mut link.asks().ask(Ask::LockdownOff)).await,
         };

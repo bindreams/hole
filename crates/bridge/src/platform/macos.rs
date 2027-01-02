@@ -12,6 +12,7 @@ use crate::own_folders::service::{lock_registration, OuterFolders, Repair, Servi
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
 use crate::proxy::PluginSource;
 use crate::public_status::StatusWriter;
+use crate::service_scm::{Observed, OnStopped};
 use crate::service_start::{InstallNotice, InstallStart};
 use crate::supervision::ServiceEnd;
 
@@ -736,6 +737,28 @@ pub fn enable() -> std::io::Result<()> {
 /// Whether a process of the installed bridge runs. It asks the kernel and never connects, which would start one.
 pub fn is_running() -> std::io::Result<bool> {
     app_processes::helper_runs()
+}
+
+/// What the service does, and its process. `None` if it is not installed.
+pub fn service_activity() -> std::io::Result<Option<(Observed, Option<u32>)>> {
+    if !is_installed()? {
+        return Ok(None);
+    }
+    Ok(Some(match app_processes::running_helper()? {
+        Some(helper) => (Observed::Running, Some(helper.id().pid())),
+        None => (Observed::Stopped, None),
+    }))
+}
+
+/// Whether a connect to the bridge's socket starts the service.
+pub const A_CONNECT_STARTS_THE_SERVICE: bool = true;
+
+/// launchd starts the service for whoever connects, so nobody asks for a start.
+pub fn await_running(_on_stopped: OnStopped) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "a connect starts the macOS bridge",
+    ))
 }
 
 /// Whether launchd has the bridge's job, and so starts a bridge on a connect. It does not say that one runs.

@@ -9,7 +9,7 @@
 
 pub mod call_error;
 pub mod hold;
-mod registration;
+pub mod registration;
 pub mod repair;
 pub mod retire;
 pub mod scan;

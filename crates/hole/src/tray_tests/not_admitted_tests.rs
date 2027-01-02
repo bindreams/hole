@@ -218,7 +218,10 @@ pub(super) fn click(app: &Rc<App>, click: Click) -> JoinHandle<String> {
         Click::Exit => {
             let let_out = asks.begin_exit(|| {}).unwrap();
             spawn_local(async move {
-                assert!(app.link.stop(&let_out).await.is_err(), "the bridge admits nobody");
+                assert!(
+                    app.link.stop(&let_out, Start::Never).await.is_err(),
+                    "the bridge admits nobody"
+                );
                 let mut ended = Box::pin(asks.exit_ended(|| "given up", || "goes"));
                 let at_once = poll_once(ended.as_mut());
                 app.exit_looked.notify_one();

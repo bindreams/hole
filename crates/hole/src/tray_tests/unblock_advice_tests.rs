@@ -1,11 +1,11 @@
 //! What the person is told when an Unblock does not lift the block, and what that does to an Exit.
 
 use super::*;
+use crate::bridge_connection::bridge_connection_tests::{at, service_answering};
 use crate::bridge_state::{NoAnswer, ServiceState};
 use crate::setup::BridgeInstallStatus::Running;
 use crate::state::state_tests::{noop_hook, nothing_published, serve_router, test_socket_path};
 use std::path::Path;
-use std::sync::Arc;
 use std::task::Poll;
 
 /// A link to the bridge at `path` whose service manager answers with `probe`, and the folder of the update's marker.
@@ -16,10 +16,9 @@ fn link_with_probe(
     let marker_dir = tempfile::tempdir().unwrap();
     let markers = marker_dir.path().to_path_buf();
     let link = BridgeLink::with_service_log_dir(
-        path.to_path_buf(),
+        at(path.to_path_buf(), service_answering(probe)),
         markers,
         noop_hook(),
-        Arc::new(probe),
         nothing_published(),
     );
     (link, marker_dir)

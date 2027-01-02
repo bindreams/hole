@@ -214,6 +214,8 @@ impl End {
             Outcome::TestServerResult => only(&[Other], Self::Unclear),
             Outcome::Settings => only(&[Other], Self::Unclear),
             Outcome::PermissionDenied => Some(Self::Refused),
+            Outcome::Unavailable => Some(Self::NotReached),
+            Outcome::StartRefused => Some(Self::NotReached),
             Outcome::Connection => Some(Self::NotReached),
             Outcome::Closed => Some(Self::NotReached),
             Outcome::Transport => Some(Self::Broken),
@@ -666,10 +668,9 @@ impl Case<'_> {
     async fn carry_out(&self, tray: &Tray) -> ProxySnapshot {
         let nowhere = PathBuf::new;
         let link = BridgeLink::with_service_log_dir(
-            nowhere(),
+            at(nowhere(), stopped_service()),
             nowhere(),
             noop_hook(),
-            stopped_service(),
             nothing_published(),
         );
         let begin = |kind| {

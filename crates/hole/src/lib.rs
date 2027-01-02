@@ -8,6 +8,7 @@ pub mod account_layout;
 pub mod asked;
 pub mod autostart_registration;
 pub mod bridge_client;
+pub mod bridge_connection;
 pub mod bridge_state;
 #[macro_use]
 pub mod cli_log;

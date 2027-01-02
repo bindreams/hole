@@ -42,14 +42,13 @@ async fn a_connection_lost_in_an_update_that_broke_off_is_told_after_any_answer(
     let is_dead = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let dead = Arc::clone(&is_dead);
     let link = BridgeLink::with_service_log_dir_and_liveness(
-        test_socket_path("lost-in-update"),
+        at(test_socket_path("lost-in-update"), stopped_service()),
         marker_dir.path().to_path_buf(),
         noop_hook(),
         Arc::new(move |_| match dead.load(Ordering::SeqCst) {
             true => cosca::identity::Liveness::Dead,
             false => cosca::identity::Liveness::Alive,
         }),
-        stopped_service(),
         nothing_published(),
     );
     link.cell().commit(ConnectionState::Connected);

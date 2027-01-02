@@ -115,6 +115,17 @@ impl BridgeState {
         }
     }
 
+    /// Whether the next Status is to tell what the bridge does ([`NoAnswer::NotYet`]).
+    pub fn is_untold(self) -> bool {
+        match self {
+            BridgeState::Answered(_) => false,
+            BridgeState::Unanswered(NoAnswer::NotYet(_)) => true,
+            BridgeState::Unanswered(NoAnswer::NoAccess(_)) => false,
+            BridgeState::Unanswered(NoAnswer::Unreachable(_)) => false,
+            BridgeState::Unanswered(NoAnswer::Silent(_)) => false,
+        }
+    }
+
     pub fn is_silent(self) -> bool {
         match self {
             BridgeState::Answered(_) => false,
@@ -267,6 +278,36 @@ impl ServiceState {
                 );
                 ServiceState::Unreadable
             }
+        }
+    }
+
+    /// Whether the service is installed, does not run and may be started.
+    pub fn can_start(self) -> bool {
+        use BridgeInstallStatus as S;
+        match self {
+            ServiceState::Managed(S::NotInstalled) => false,
+            ServiceState::Managed(S::Installed) => true,
+            ServiceState::Managed(S::Disabled(DisabledBy::InterruptedChange)) => false,
+            ServiceState::Managed(S::Disabled(DisabledBy::Elsewhere)) => false,
+            ServiceState::Managed(S::ChangeInProgress) => false,
+            ServiceState::Managed(S::Running) => false,
+            ServiceState::Unmanaged => false,
+            ServiceState::Unreadable => false,
+        }
+    }
+
+    /// Why a request did not reach the bridge, as a clause without its full stop.
+    pub fn unavailable_text(self) -> &'static str {
+        use BridgeInstallStatus as S;
+        match self {
+            ServiceState::Managed(S::NotInstalled) => "Hole's service is not installed",
+            ServiceState::Managed(S::Installed) => "Hole's service is not running",
+            ServiceState::Managed(S::Disabled(DisabledBy::InterruptedChange)) => "Hole's service needs a repair",
+            ServiceState::Managed(S::Disabled(DisabledBy::Elsewhere)) => "Hole's service is disabled",
+            ServiceState::Managed(S::ChangeInProgress) => "Hole's service is being changed",
+            ServiceState::Managed(S::Running) => "Hole's service did not answer",
+            ServiceState::Unmanaged => "the bridge did not answer",
+            ServiceState::Unreadable => "Hole could not find out whether its service runs",
         }
     }
 

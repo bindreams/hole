@@ -1,5 +1,7 @@
 use super::*;
 use crate::bridge_client::ClientError;
+use crate::bridge_state::ServiceState;
+use crate::setup::BridgeInstallStatus;
 use hole_common::config::ServerEntry;
 use hole_common::protocol::{ConnectionState, CoverPresence, FileProblem, UnfinishedUpdate};
 use hole_common::settings::Revision;
@@ -938,6 +940,16 @@ fn a_test_with_no_kept_result_is_an_error() {
         (
             Err(ClientError::PermissionDenied),
             "Hole requires administrator permissions to use the VPN and change its settings.",
+        ),
+        (
+            Err(ClientError::Unavailable(ServiceState::Managed(
+                BridgeInstallStatus::NotInstalled,
+            ))),
+            "Hole's service is not installed.",
+        ),
+        (
+            Err(ClientError::StartRefused),
+            "Hole's service is not running, and your account may not start it.",
         ),
         (
             Err(ClientError::Connection(refused())),

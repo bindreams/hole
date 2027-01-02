@@ -23,6 +23,7 @@ use crate::service_ctrl::{self, Control, ControlResult, StatusHandle};
 use crate::service_scm::call_error::{ScmCall, ServiceGone};
 use crate::service_scm::repair;
 use crate::service_scm::retire::{retire_over, Disposition};
+use crate::service_scm::{run_via_notify, Observed, OnStopped, ReportedPid, SystemScmActor};
 use crate::service_start::{InstallNotice, InstallStart, RepairStep};
 use crate::service_stop::{self, StopPhase, StopProgress};
 
@@ -1028,13 +1029,46 @@ pub fn has_anything_to_uninstall() -> bool {
 
 /// Whether the service is registered and the SCM reports it running.
 pub fn is_running() -> std::io::Result<bool> {
+    Ok(service_activity()?.is_some_and(|(observed, _)| observed == Observed::Running))
+}
+
+/// What the service does, and its process if the SCM names one for certain. `None` when the SCM has no entry for it.
+pub fn service_activity() -> std::io::Result<Option<(Observed, Option<u32>)>> {
     let Some(service) = open_for_query()? else {
-        return Ok(false);
+        return Ok(None);
     };
     let status = service
         .query_status()
         .map_err(|e| scm_failure(ScmCall::QueryServiceStatusEx, e))?;
-    Ok(status.current_state == ServiceState::Running)
+    let observed = match status.current_state {
+        ServiceState::Running => Observed::Running,
+        ServiceState::Stopped => Observed::Stopped,
+        ServiceState::StartPending => Observed::StartPending,
+        ServiceState::StopPending => Observed::StopPending,
+        paused @ (ServiceState::ContinuePending | ServiceState::PausePending | ServiceState::Paused) => {
+            return Err(std::io::Error::other(format!(
+                "the SCM reports the state {paused:?}, and the service takes no pause"
+            )));
+        }
+    };
+    let pid = match observed.reported_pid() {
+        ReportedPid::Valid => status.process_id,
+        ReportedPid::MayBeInvalid => None,
+        ReportedPid::Never => None,
+    };
+    Ok(Some((observed, pid)))
+}
+
+/// Whether a connect to the bridge's socket starts the service.
+pub const A_CONNECT_STARTS_THE_SERVICE: bool = false;
+
+/// Returns once the service is RUNNING, or STOPPED if it is not to be started: see [`run_via_notify`].
+pub fn await_running(on_stopped: OnStopped) -> std::io::Result<()> {
+    let mut scm = match on_stopped {
+        OnStopped::Start => SystemScmActor::open(SERVICE_NAME),
+        OnStopped::Return => SystemScmActor::open_to_wait(SERVICE_NAME),
+    }?;
+    run_via_notify(&mut scm, on_stopped)
 }
 
 /// The service opened to query its status, or `None` when the SCM has no entry for it.

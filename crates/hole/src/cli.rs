@@ -7,6 +7,8 @@ use clap::{Parser, Subcommand};
 use hole_bridge::own_folders::service::{self, OuterFolders, ServiceFolders};
 use hole_bridge::own_folders::{prepare, JudgedState};
 
+use crate::bridge_connection::{Endpoint, Start};
+
 // CLI structure =======================================================================================================
 
 #[derive(Parser)]
@@ -877,8 +879,7 @@ fn handle_upgrade(yes: bool) -> i32 {
 
             use std::io::{IsTerminal, Write};
             let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
-            let socket = hole_common::protocol::default_bridge_socket_path();
-            let consent = match upgrade_consent_decision(&socket, yes, interactive) {
+            let consent = match upgrade_consent_decision(&Endpoint::installed(), yes, interactive) {
                 hole::update::CliConsent::Proceed { consent } => {
                     if consent {
                         cli_log!(info, "update consent granted");
@@ -966,9 +967,9 @@ fn handle_upgrade(yes: bool) -> i32 {
     }
 }
 
-/// Whether `hole upgrade` goes on, asks or refuses, by what the bridge at `socket_path` says now.
-fn upgrade_consent_decision(socket_path: &std::path::Path, yes: bool, interactive: bool) -> hole::update::CliConsent {
-    let status = send_bridge_request_inner_at(hole_common::protocol::BridgeRequest::Status, socket_path).0;
+/// Whether `hole upgrade` goes on, asks or refuses, by what the `bridge` says now.
+fn upgrade_consent_decision(bridge: &Endpoint, yes: bool, interactive: bool) -> hole::update::CliConsent {
+    let status = send_bridge_request_inner_at(hole_common::protocol::BridgeRequest::Status, bridge, Start::IfStopped).0;
     let standing_cover_expected = crate::state::standing_cover_expected(&status);
     hole::update::cli_consent_decision(standing_cover_expected, yes, interactive)
 }
@@ -1190,7 +1191,12 @@ fn handle_bridge(started_file: Option<&std::path::Path>, action: BridgeAction, f
             (_, Some(path)) => send_request_file_at(
                 &path,
                 result_file.as_deref(),
-                &hole_common::protocol::default_bridge_socket_path(),
+                &Endpoint::installed(),
+                // With a result file the app runs this, and may have gone by now.
+                match &result_file {
+                    Some(_) => Start::Never,
+                    None => Start::IfStopped,
+                },
             ),
             (None, None) => unreachable!("clap ensures one is present"),
         },
@@ -1422,22 +1428,18 @@ fn handle_grant_access(
         cli_log!(error, "could not let the hole group start the service: {e}");
     }
 
-    grant_access_at(
-        &hole_common::protocol::default_bridge_socket_path(),
-        then_send,
-        then_send_file,
-        result_file,
-    )
+    grant_access_at(&Endpoint::installed(), then_send, then_send_file, result_file)
 }
 
-/// [`handle_grant_access`] after the group is prepared, against the bridge socket at `socket_path`.
+/// [`handle_grant_access`] after the group is prepared, against `bridge`. It starts no service: the app that runs it may
+/// have gone by now.
 fn grant_access_at(
-    socket_path: &std::path::Path,
+    bridge: &Endpoint,
     then_send: Option<String>,
     then_send_file: Option<std::path::PathBuf>,
     result_file: Option<std::path::PathBuf>,
 ) -> i32 {
-    let refresh = refresh_bridge_access(socket_path);
+    let refresh = refresh_bridge_access(bridge);
     match &refresh {
         RefreshBridgeAccessOutcome::Refreshed => {
             cli_log!(info, "the bridge set its socket's access list from the hole group")
@@ -1453,8 +1455,13 @@ fn grant_access_at(
 
     // Optionally proxy a command to the bridge
     let send = match (then_send, then_send_file) {
-        (Some(b64), _) => Some(ipc_send_b64_at(&b64, socket_path)),
-        (_, Some(path)) => Some(send_request_file_at(&path, result_file.as_deref(), socket_path)),
+        (Some(b64), _) => Some(ipc_send_b64_at(&b64, bridge, Start::Never)),
+        (_, Some(path)) => Some(send_request_file_at(
+            &path,
+            result_file.as_deref(),
+            bridge,
+            Start::Never,
+        )),
         (None, None) => None,
     };
 
@@ -1499,6 +1506,7 @@ fn refresh_bridge_access_outcome(
         Ok(BridgeResponse::Ack) => RefreshBridgeAccessOutcome::Refreshed,
         Ok(BridgeResponse::Error { message }) => RefreshBridgeAccessOutcome::Failed(format!("bridge error: {message}")),
         Ok(other) => unreachable!("the client answers a refresh request with Ack or Error, not {other:?}"),
+        Err(ClientError::Unavailable(_)) => RefreshBridgeAccessOutcome::NoBridge,
         // Refused: nothing listens, or the name was left by a dead bridge; the next start reads the group. A live bridge
         // with a full queue of unaccepted connections may refuse too; that takes 128 clients connecting at once, which
         // this command does not guard against.
@@ -1514,11 +1522,11 @@ fn refresh_bridge_access_outcome(
     }
 }
 
-/// Asks the bridge listening at `socket_path` to rebuild its socket's access list from the `hole` group, and returns
+/// Asks the `bridge`, if it runs, to rebuild its socket's access list from the `hole` group, and returns
 /// once it has answered.
-fn refresh_bridge_access(socket_path: &std::path::Path) -> RefreshBridgeAccessOutcome {
+fn refresh_bridge_access(bridge: &Endpoint) -> RefreshBridgeAccessOutcome {
     let request = hole_common::protocol::BridgeRequest::RefreshAccess;
-    refresh_bridge_access_outcome(send_bridge_request_inner_at(request, socket_path).0)
+    refresh_bridge_access_outcome(send_bridge_request_inner_at(request, bridge, Start::Never).0)
 }
 
 /// Decode the `--base64` elevation payload, or return a message safe to log.
@@ -1552,10 +1560,10 @@ fn decode_b64_request(base64_request: &str) -> Result<hole_common::protocol::Bri
 }
 
 fn handle_ipc_send_b64(base64_request: &str) -> i32 {
-    ipc_send_b64_at(base64_request, &hole_common::protocol::default_bridge_socket_path())
+    ipc_send_b64_at(base64_request, &Endpoint::installed(), Start::IfStopped)
 }
 
-fn ipc_send_b64_at(base64_request: &str, socket_path: &std::path::Path) -> i32 {
+fn ipc_send_b64_at(base64_request: &str, bridge: &Endpoint, start: Start) -> i32 {
     let request = match decode_b64_request(base64_request) {
         Ok(r) => r,
         Err(msg) => {
@@ -1564,7 +1572,7 @@ fn ipc_send_b64_at(base64_request: &str, socket_path: &std::path::Path) -> i32 {
         }
     };
 
-    send_bridge_request_at(request, socket_path)
+    send_bridge_request_at(request, bridge, start)
 }
 
 /// CLI disposition for a typed start error: process exit code + an optional line for
@@ -1662,7 +1670,8 @@ fn leftover_cli(left: hole_common::protocol::Leftover) -> &'static str {
 fn send_request_file_at(
     path: &std::path::Path,
     result_file: Option<&std::path::Path>,
-    socket_path: &std::path::Path,
+    bridge: &Endpoint,
+    start: Start,
 ) -> i32 {
     use crate::bridge_client::SendFailureKind;
     use crate::elevation::report::{write_report, NoReply, Report, SendFailure};
@@ -1674,8 +1683,8 @@ fn send_request_file_at(
     let why = match crate::handover::take(path) {
         Ok(TakeOutcome::Request(request)) => {
             return match result_file {
-                Some(result_file) => send_reported_request_at(request, result_file, socket_path),
-                None => send_bridge_request_at(request, socket_path),
+                Some(result_file) => send_reported_request_at(request, result_file, bridge, start),
+                None => send_bridge_request_at(request, bridge, start),
             }
         }
         Ok(TakeOutcome::Claimed) => format!(
@@ -1705,7 +1714,8 @@ fn send_request_file_at(
 fn send_reported_request_at(
     request: hole_common::protocol::BridgeRequest,
     result_file: &std::path::Path,
-    socket_path: &std::path::Path,
+    bridge: &Endpoint,
+    start: Start,
 ) -> i32 {
     let Some(write) = crate::elevation::report::writer_for(&request) else {
         cli_log!(
@@ -1714,7 +1724,7 @@ fn send_reported_request_at(
         );
         return 1;
     };
-    let (answer, superseded) = send_bridge_request_inner_at(request, socket_path);
+    let (answer, superseded) = send_bridge_request_inner_at(request, bridge, start);
     let written = write(result_file, &answer, superseded);
     exit_code_once_reported(written, exit_code_of(answer))
 }
@@ -1731,8 +1741,8 @@ fn exit_code_once_reported(written: std::io::Result<()>, code: i32) -> i32 {
 }
 
 /// Send a `BridgeRequest` for someone at a terminal, who gets the exit code and, on an error, a line on stderr.
-fn send_bridge_request_at(request: hole_common::protocol::BridgeRequest, socket_path: &std::path::Path) -> i32 {
-    exit_code_of(send_bridge_request_inner_at(request, socket_path).0)
+fn send_bridge_request_at(request: hole_common::protocol::BridgeRequest, bridge: &Endpoint, start: Start) -> i32 {
+    exit_code_of(send_bridge_request_inner_at(request, bridge, start).0)
 }
 
 /// 0 on success, 1 on an error, which is logged.
@@ -1823,24 +1833,25 @@ pub(crate) fn arm_request_redaction(request: &hole_common::protocol::BridgeReque
 fn send_bridge_request_inner(
     request: hole_common::protocol::BridgeRequest,
 ) -> Result<hole_common::protocol::BridgeResponse, crate::bridge_client::ClientError> {
-    send_bridge_request_inner_at(request, &hole_common::protocol::default_bridge_socket_path()).0
+    send_bridge_request_inner_at(request, &Endpoint::installed(), Start::IfStopped).0
 }
 
-/// Pure seam for [`send_bridge_request_inner`]: the socket path is a
+/// Pure seam for [`send_bridge_request_inner`]: the bridge is a
 /// parameter so a test can point it at a controlled, unlistened path and
 /// still exercise arming plus the real connect attempt, instead of ever
-/// reaching the live production bridge socket. Beside the answer, what
+/// reaching the live production bridge or starting its service. Beside the answer, what
 /// [it supersedes](crate::bridge_client::BridgeClient::superseded).
 fn send_bridge_request_inner_at(
     request: hole_common::protocol::BridgeRequest,
-    socket_path: &std::path::Path,
+    bridge: &Endpoint,
+    start: Start,
 ) -> (crate::elevation::report::Answer, Vec<hole_common::edition::Edition>) {
     arm_request_redaction(&request);
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let mut client = match crate::bridge_client::BridgeClient::connect(socket_path).await {
+        let mut client = match bridge.open(start).await {
             Ok(client) => client,
-            Err(e) => return (Err(e), Vec::new()),
+            Err(e) => return (Err(e.into()), Vec::new()),
         };
         let answer = client.send(request).await;
         (answer, client.superseded().to_vec())

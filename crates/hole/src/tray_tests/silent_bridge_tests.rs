@@ -1,6 +1,7 @@
 //! A bridge that accepts connections and answers nothing, and what the person then sees.
 
 use super::*;
+use crate::bridge_connection::bridge_connection_tests::{at, service_answering};
 use crate::bridge_state::{NoAnswer, ServiceState};
 use crate::setup::BridgeInstallStatus;
 use crate::state::state_tests::{
@@ -57,11 +58,13 @@ async fn bridge(name: &str) -> Bridge {
     let marker_dir = tempfile::tempdir().unwrap();
     Bridge {
         link: BridgeLink::with_service_log_dir_and_liveness(
-            path,
+            at(
+                path,
+                service_answering(|| panic!("a bridge that takes the connection was reached")),
+            ),
             marker_dir.path().to_path_buf(),
             noop_hook(),
             Arc::new(|_| cosca::identity::Liveness::Alive),
-            Arc::new(|| panic!("a bridge that takes the connection was reached")),
             nothing_published(),
         ),
         settings: SettingsCell::new(Box::new(|| {})),
@@ -493,7 +496,7 @@ impl Act {
     async fn carry_out(self, link: &BridgeLink) {
         let answer = match self {
             Self::Connect => link.send_asked(&mut link.asks().ask(Ask::Connect)).await,
-            Self::Disconnect => link.stop(&[]).await,
+            Self::Disconnect => link.stop(&[], Start::IfStopped).await,
             Self::Unblock => link.unblock(&link.asks().ask_unblock()).await,
         };
         assert!(matches!(answer, Ok(BridgeResponse::Ack)), "{self:?}: {answer:?}");
@@ -557,7 +560,7 @@ async fn a_late_answer_does_not_take_back_a_newer_one() {
     Told::ConnectedUnderLockdown.commit(link);
     let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
     bridge.bound.begin(poll.as_mut());
-    link.stop(&[]).await.unwrap();
+    link.stop(&[], Start::IfStopped).await.unwrap();
     let disconnected = shown(link);
     assert_eq!(disconnected.status, "Disconnected");
 
@@ -670,13 +673,15 @@ async fn the_wait_for_the_service_manager_is_no_silence_of_the_bridge() {
     let answered = Mutex::new(answered);
     let marker_dir = tempfile::tempdir().unwrap();
     let link = BridgeLink::with_service_log_dir(
-        test_socket_path("slow-service-manager"),
+        at(
+            test_socket_path("slow-service-manager"),
+            service_answering(move || {
+                asked.send(()).unwrap();
+                answered.lock().unwrap().recv().unwrap()
+            }),
+        ),
         marker_dir.path().to_path_buf(),
         noop_hook(),
-        Arc::new(move || {
-            asked.send(()).unwrap();
-            answered.lock().unwrap().recv().unwrap()
-        }),
         nothing_published(),
     );
     let settings = SettingsCell::new(Box::new(|| {}));

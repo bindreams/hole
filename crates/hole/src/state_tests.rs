@@ -2,6 +2,9 @@ use super::*;
 use crate::asked::asked_tests::{ask_as, names, taken_back};
 use crate::asked::Ask;
 use crate::bridge_client::ClientError;
+use crate::bridge_connection::bridge_connection_tests::{
+    at, running_service, service_answering, service_stub, stopped_service,
+};
 use crate::setup::BridgeInstallStatus;
 use hole_common::protocol::{BridgeResponse, FailedStart, SessionSource, StartError};
 use hole_common::update_marker::{Marker, MarkerInfo};
@@ -493,7 +496,7 @@ fn unblock(link: &BridgeLink) -> impl std::future::Future<Output = Result<Bridge
 fn exit(link: &BridgeLink) -> impl std::future::Future<Output = Result<BridgeResponse, ClientError>> + '_ {
     let let_out = link.asks().begin_exit(|| {}).expect("no exit is under way");
     async move {
-        let answer = link.stop(&let_out).await;
+        let answer = link.stop(&let_out, Start::Never).await;
         let _ = link.asks().exit_ended(|| panic!("given up"), || ()).await;
         answer
     }
@@ -538,23 +541,22 @@ pub(crate) fn noop_hook() -> SelfHealHook {
 /// the snapshot, breaking these transport-error assertions. A non-existent dir
 /// reads as "no marker" (the `read` ENOENT path), keeping every test hermetic.
 pub(crate) fn test_link(socket_path: PathBuf, self_heal: SelfHealHook) -> BridgeLink {
+    test_link_with(at(socket_path, running_service()), self_heal)
+}
+
+/// [`test_link`] to this `endpoint`.
+#[allow(dead_code)] // The library has no tray, whose tests use it.
+pub(crate) fn test_link_to(endpoint: Endpoint) -> BridgeLink {
+    test_link_with(endpoint, noop_hook())
+}
+
+fn test_link_with(endpoint: Endpoint, self_heal: SelfHealHook) -> BridgeLink {
     let marker_dir = std::env::temp_dir().join(format!(
         "hole-link-marker-{}-{}",
         std::process::id(),
-        socket_path.file_name().and_then(|s| s.to_str()).unwrap_or("x")
+        endpoint.socket_path.file_name().and_then(|s| s.to_str()).unwrap_or("x")
     ));
-    BridgeLink::with_service_log_dir(
-        socket_path,
-        marker_dir,
-        self_heal,
-        stopped_service(),
-        nothing_published(),
-    )
-}
-
-/// A service-status stub stating `status` for every read.
-fn service_stub(status: BridgeInstallStatus) -> ServiceStatusProbe {
-    std::sync::Arc::new(move || ServiceState::Managed(status))
+    BridgeLink::with_service_log_dir(endpoint, marker_dir, self_heal, nothing_published())
 }
 
 /// For a link whose test does not turn on the public status.
@@ -596,11 +598,6 @@ pub(crate) fn test_link_reading(socket_path: PathBuf, public_status: PublicStatu
     }
 }
 
-/// The service manager's answer for a link whose test does not turn on it: installed, not running.
-fn stopped_service() -> ServiceStatusProbe {
-    service_stub(BridgeInstallStatus::Installed)
-}
-
 /// A driver-liveness stub reporting a fixed `Liveness` regardless of the marker.
 fn liveness_stub(a: cosca::identity::Liveness) -> DriverLiveness {
     std::sync::Arc::new(move |_id| a)
@@ -609,11 +606,10 @@ fn liveness_stub(a: cosca::identity::Liveness) -> DriverLiveness {
 /// A `BridgeLink` with an explicit service-log dir AND a stubbed driver liveness.
 fn link_with(path: PathBuf, dir: &std::path::Path, a: cosca::identity::Liveness) -> BridgeLink {
     BridgeLink::with_service_log_dir_and_liveness(
-        path,
+        at(path, running_service()),
         dir.to_path_buf(),
         noop_hook(),
         liveness_stub(a),
-        stopped_service(),
         nothing_published(),
     )
 }
@@ -762,10 +758,9 @@ async fn transport_error_names_the_service_state() {
         let _ = std::fs::remove_file(&path);
         let marker_dir = tempfile::tempdir().unwrap();
         let link = BridgeLink::with_service_log_dir(
-            path,
+            at(path, service_stub(status)),
             marker_dir.path().to_path_buf(),
             noop_hook(),
-            service_stub(status),
             nothing_published(),
         );
         link.cell().commit(ConnectionState::Connected); // pretend we believed it was running
@@ -795,13 +790,15 @@ fn link_counting_probe(path: PathBuf, marker_dir: &std::path::Path) -> (BridgeLi
     let asked = Arc::new(AtomicUsize::new(0));
     let asked2 = asked.clone();
     let link = BridgeLink::with_service_log_dir(
-        path,
+        at(
+            path,
+            service_answering(move || {
+                asked2.fetch_add(1, Ordering::SeqCst);
+                ServiceState::Managed(BridgeInstallStatus::Running)
+            }),
+        ),
         marker_dir.to_path_buf(),
         noop_hook(),
-        std::sync::Arc::new(move || {
-            asked2.fetch_add(1, Ordering::SeqCst);
-            ServiceState::Managed(BridgeInstallStatus::Running)
-        }),
         nothing_published(),
     );
     (link, asked)
@@ -822,13 +819,15 @@ fn the_service_manager_is_asked_off_the_async_thread() {
     let _ = std::fs::remove_file(&path);
     let marker_dir = tempfile::tempdir().unwrap();
     let link = BridgeLink::with_service_log_dir(
-        path,
+        at(
+            path,
+            service_answering(move || {
+                *probe_thread2.lock().unwrap() = Some(std::thread::current().id());
+                ServiceState::Managed(BridgeInstallStatus::Installed)
+            }),
+        ),
         marker_dir.path().to_path_buf(),
         noop_hook(),
-        std::sync::Arc::new(move || {
-            *probe_thread2.lock().unwrap() = Some(std::thread::current().id());
-            ServiceState::Managed(BridgeInstallStatus::Installed)
-        }),
         nothing_published(),
     );
     runtime.block_on(async {
@@ -877,13 +876,15 @@ async fn an_answering_bridge_is_not_looked_up_in_the_service_manager() {
     let asked2 = asked.clone();
     let marker_dir = tempfile::tempdir().unwrap();
     let link = BridgeLink::with_service_log_dir(
-        path,
+        at(
+            path,
+            service_answering(move || {
+                asked2.fetch_add(1, Ordering::SeqCst);
+                ServiceState::Managed(BridgeInstallStatus::Installed)
+            }),
+        ),
         marker_dir.path().to_path_buf(),
         noop_hook(),
-        std::sync::Arc::new(move || {
-            asked2.fetch_add(1, Ordering::SeqCst);
-            ServiceState::Managed(BridgeInstallStatus::Installed)
-        }),
         nothing_published(),
     );
     link.send(PlainRequest::Status).await.unwrap();
@@ -1202,11 +1203,10 @@ async fn healthy_swept_before_commit_no_false_failure() {
     let dir = tempfile::tempdir().unwrap();
     marker_in(dir.path());
     let link = super::BridgeLink::with_service_log_dir_and_liveness(
-        "/nonexistent/socket".into(),
+        at("/nonexistent/socket".into(), stopped_service()),
         dir.path().to_path_buf(),
         noop_hook(),
         sweeping_dead_stub(dir.path().to_path_buf()),
-        stopped_service(),
         nothing_published(),
     );
     link.cell().commit(ConnectionState::Connected);
@@ -1271,11 +1271,10 @@ async fn update_failed_clears_when_marker_gone() {
     let swept = std::env::temp_dir().join(format!("hole-616-clears-nonexistent-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&swept);
     let link = super::BridgeLink::with_service_log_dir_and_liveness(
-        path,
+        at(path, running_service()),
         swept,
         noop_hook(),
         liveness_stub(cosca::identity::Liveness::Unknown),
-        stopped_service(),
         nothing_published(),
     );
     link.cell().commit(ConnectionState::Connected);
@@ -1293,11 +1292,10 @@ async fn update_failed_clears_when_marker_gone() {
 /// driver liveness: a driver nothing can assess would hold the mask for good, so the failure must surface instead.
 async fn assert_wedge_surfaces_failure(case: &str, dir: &std::path::Path) {
     let link = super::BridgeLink::with_service_log_dir_and_liveness(
-        "/nonexistent/socket".into(),
+        at("/nonexistent/socket".into(), stopped_service()),
         dir.to_path_buf(),
         noop_hook(),
         super::production_driver_liveness(),
-        stopped_service(),
         nothing_published(),
     );
     link.cell().commit(ConnectionState::Connected);
@@ -1391,11 +1389,10 @@ async fn real_live_driver_holds_via_send() {
     let dir = tempfile::tempdir().unwrap();
     hole_common::update_marker::claim(dir.path(), &sample_marker(), None).unwrap();
     let link = super::BridgeLink::with_service_log_dir_and_liveness(
-        "/nonexistent/socket".into(),
+        at("/nonexistent/socket".into(), stopped_service()),
         dir.path().to_path_buf(),
         noop_hook(),
         super::production_driver_liveness(),
-        stopped_service(),
         nothing_published(),
     );
     link.cell().commit(ConnectionState::Connected);
@@ -1420,11 +1417,10 @@ async fn real_dead_driver_unmasks_once() {
     let dir = tempfile::tempdir().unwrap();
     hole_common::update_marker::claim(dir.path(), &marker_naming(record), None).unwrap();
     let link = super::BridgeLink::with_service_log_dir_and_liveness(
-        "/nonexistent/socket".into(),
+        at("/nonexistent/socket".into(), stopped_service()),
         dir.path().to_path_buf(),
         noop_hook(),
         super::production_driver_liveness(),
-        stopped_service(),
         nothing_published(),
     );
     link.cell().commit(ConnectionState::Connected);
@@ -1580,7 +1576,7 @@ async fn a_request_that_waits_for_a_start_keeps_no_stop_and_no_status_waiting() 
             "{case}: {status:?}"
         );
         assert!(!waits.is_finished(), "{case}: setup");
-        let stop = link.stop(&[]).await;
+        let stop = link.stop(&[], Start::IfStopped).await;
         assert!(matches!(stop, Ok(BridgeResponse::Ack)), "{case}: {stop:?}");
         let _ = waits.await.unwrap();
     }
@@ -2106,7 +2102,16 @@ async fn a_connect_taken_back_while_a_connection_opens_is_not_sent_on_it() {
     let _unblock = link.asks().ask_unblock();
 
     let mut start = link.begin(ReqKind::Start);
-    let sent = link.send_over(&mut None, test_start(), Some(&asked), &mut start).await;
+    let sent = link
+        .send_over(
+            &mut None,
+            &test_start(),
+            &link.endpoint.opening(Start::IfStopped),
+            Some(&asked),
+            &mut start,
+        )
+        .await
+        .expect("the bridge listens");
 
     assert!(matches!(sent, Err(ClientError::WithdrawnUnsent)), "{sent:?}");
     assert!(log.lock().unwrap().is_empty());
@@ -2634,7 +2639,7 @@ async fn a_connect_that_a_stop_overtook_is_not_shown_as_connected() {
     until_arrived(start.as_mut(), &mut bridge.arrived).await;
 
     let disconnect = bridge.link.asks().ask_disconnect();
-    let stop = bridge.link.stop(&[]).await;
+    let stop = bridge.link.stop(&[], Start::IfStopped).await;
     assert!(matches!(stop, Ok(BridgeResponse::Ack)), "{stop:?}");
     drop(disconnect);
     bridge.start.notify_one();
@@ -3399,7 +3404,7 @@ async fn a_server_test_holds_up_no_other_request() {
     });
     entered.notified().await;
     assert!(link.client.try_lock().is_ok(), "the test holds the shared client");
-    let stopped = link.stop(&[]).await;
+    let stopped = link.stop(&[], Start::IfStopped).await;
     release.notify_one();
 
     assert!(matches!(stopped, Ok(BridgeResponse::Ack)), "{stopped:?}");
@@ -3514,30 +3519,30 @@ async fn an_app_opened_during_a_connect_shows_the_settings() {
     assert_eq!(cell.view(), Some(shown));
 }
 
-// resolve_bridge_socket ===============================================================================================
+// resolve_bridge ======================================================================================================
 
 #[skuld::test]
-fn resolve_bridge_socket_override_is_external() {
+fn resolve_bridge_override_is_external() {
     let custom = std::path::PathBuf::from("/tmp/hole-dev.sock");
-    let (path, external) = resolve_bridge_socket(Some(custom.clone()));
-    assert_eq!(path, custom);
+    let (bridge, external) = resolve_bridge(Some(custom.clone()));
+    assert_eq!(bridge.socket_path, custom);
     assert!(external, "an explicit HOLE_BRIDGE_SOCKET ⇒ externally supervised");
 }
 
 #[skuld::test]
-fn resolve_bridge_socket_default_is_not_external() {
-    let (path, external) = resolve_bridge_socket(None);
-    assert_eq!(path, hole_common::protocol::default_bridge_socket_path());
+fn resolve_bridge_default_is_not_external() {
+    let (bridge, external) = resolve_bridge(None);
+    assert_eq!(bridge.socket_path, hole_common::protocol::default_bridge_socket_path());
     assert!(!external, "the platform default ⇒ GUI owns the bridge lifecycle");
 }
 
 #[skuld::test]
-fn resolve_bridge_socket_empty_override_is_not_external() {
+fn resolve_bridge_empty_override_is_not_external() {
     // An empty HOLE_BRIDGE_SOCKET= is malformed; treat it as unset (production
     // default, GUI owns the bridge) rather than an external "" socket — otherwise
     // an empty env var would wrongly skip the install gate.
-    let (path, external) = resolve_bridge_socket(Some(std::path::PathBuf::from("")));
-    assert_eq!(path, hole_common::protocol::default_bridge_socket_path());
+    let (bridge, external) = resolve_bridge(Some(std::path::PathBuf::from("")));
+    assert_eq!(bridge.socket_path, hole_common::protocol::default_bridge_socket_path());
     assert!(!external, "an empty override ⇒ not externally supervised");
 }
 
@@ -3695,6 +3700,8 @@ pub(crate) enum Outcome {
     TestServerResult,
     Settings,
     PermissionDenied,
+    Unavailable,
+    StartRefused,
     Connection,
     Closed,
     Transport,
@@ -3715,7 +3722,7 @@ pub(crate) enum Outcome {
     Withdrawn,
 }
 
-pub(crate) const EVERY_OUTCOME: [Outcome; 43] = {
+pub(crate) const EVERY_OUTCOME: [Outcome; 45] = {
     use Outcome::*;
     [
         Ack,
@@ -3743,6 +3750,8 @@ pub(crate) const EVERY_OUTCOME: [Outcome; 43] = {
         TestServerResult,
         Settings,
         PermissionDenied,
+        Unavailable,
+        StartRefused,
         Connection,
         Closed,
         Transport,
@@ -3770,6 +3779,8 @@ impl Outcome {
         matches!(
             self,
             Self::PermissionDenied
+                | Self::Unavailable
+                | Self::StartRefused
                 | Self::Connection
                 | Self::Closed
                 | Self::NotEncoded
@@ -3811,6 +3822,8 @@ impl Outcome {
             Ok(BridgeResponse::TestServerResult { .. }) => Self::TestServerResult,
             Ok(BridgeResponse::Settings(_)) => Self::Settings,
             Err(ClientError::PermissionDenied) => Self::PermissionDenied,
+            Err(ClientError::Unavailable(_)) => Self::Unavailable,
+            Err(ClientError::StartRefused) => Self::StartRefused,
             Err(ClientError::Connection(_)) => Self::Connection,
             Err(ClientError::Closed(_)) => Self::Closed,
             Err(ClientError::Transport(_)) => Self::Transport,
@@ -3904,6 +3917,10 @@ impl Outcome {
                 outcome: hole_common::protocol::ServerTestOutcome::Reachable { latency_ms: 1 },
             }),
             Self::PermissionDenied => Err(ClientError::PermissionDenied),
+            Self::Unavailable => Err(ClientError::Unavailable(ServiceState::Managed(
+                BridgeInstallStatus::Installed,
+            ))),
+            Self::StartRefused => Err(ClientError::StartRefused),
             Self::Connection => Err(transport_err()),
             Self::Closed => Err(ClientError::Closed(a_broken_exchange().await)),
             Self::Transport => Err(ClientError::Transport(a_broken_exchange().await)),
@@ -4020,6 +4037,8 @@ fn seen_after(outcome: Outcome) -> ([Seen; 4], [Seen; 4]) {
         Outcome::TestServerResult => same([X, X, X, N]),
         Outcome::Settings => same([X, X, X, N]),
         Outcome::PermissionDenied => same([R, R, R, N]),
+        Outcome::Unavailable => ([U, U, U, N], [N, N, N, N]),
+        Outcome::StartRefused => ([U, U, U, N], [N, N, N, N]),
         Outcome::Connection => ([U, U, U, N], [N, N, N, N]),
         // A connection opened for the exchange; a stale pooled one is replaced first.
         Outcome::Closed => ([U, U, U, N], [N, N, N, N]),
@@ -4177,10 +4196,9 @@ async fn every_exchange_outcome_commits_only_what_the_bridge_said() {
                     marker_in(marker_dir.path());
                 }
                 let link = BridgeLink::with_service_log_dir(
-                    test_socket_path("table"),
+                    at(test_socket_path("table"), service_stub(BridgeInstallStatus::Running)),
                     marker_dir.path().to_path_buf(),
                     noop_hook(),
-                    service_stub(BridgeInstallStatus::Running),
                     nothing_published(),
                 );
                 let s0 = before();
@@ -4214,6 +4232,11 @@ async fn every_exchange_outcome_commits_only_what_the_bridge_said() {
                         seq: expected.seq + 1,
                         lockdown: LockdownSetting::Open,
                         is_refused: true,
+                        ..expected
+                    },
+                    // It names the state of the service itself.
+                    Err(ClientError::Unavailable(service)) if matches!(seen, Seen::Unreachable) => ProxySnapshot {
+                        bridge: BridgeState::Unanswered(NoAnswer::Unreachable(service)),
                         ..expected
                     },
                     _ => expected,
@@ -4289,7 +4312,7 @@ async fn a_reply_the_app_cannot_read_says_nothing_of_the_host() {
                     bridge: BridgeState::Unanswered(NoAnswer::NotYet(ConnectionState::Connected)),
                     ..before
                 };
-                (link.stop(&[]).await, unclear)
+                (link.stop(&[], Start::IfStopped).await, unclear)
             }
         };
         assert!(
@@ -4301,12 +4324,13 @@ async fn a_reply_the_app_cannot_read_says_nothing_of_the_host() {
     }
 }
 
-// service_status_probe ================================================================================================
+// The service of the bridge that is resolved ==========================================================================
 
 #[skuld::test]
-fn a_bridge_that_is_no_service_and_does_not_answer_is_not_responding() {
+async fn a_bridge_that_is_no_service_and_does_not_answer_is_not_responding() {
     // `HOLE_BRIDGE_SOCKET` names a bridge the service manager does not run, so it cannot say why it is silent.
-    let service = service_status_probe(true)();
+    let (bridge, _) = resolve_bridge(Some(test_socket_path("external")));
+    let service = bridge.service_state().await.unwrap();
     assert_eq!(service, ServiceState::Unmanaged);
     assert_eq!(
         BridgeState::Unanswered(NoAnswer::Unreachable(service)).status_text(),
@@ -4315,9 +4339,10 @@ fn a_bridge_that_is_no_service_and_does_not_answer_is_not_responding() {
 }
 
 #[skuld::test]
-fn a_bridge_the_app_supervises_is_looked_up_in_the_service_manager() {
+async fn a_bridge_the_app_supervises_is_looked_up_in_the_service_manager() {
     // Reads this machine's service manager, as `hole bridge status` does; the state it holds does not matter here.
-    assert!(matches!(service_status_probe(false)(), ServiceState::Managed(_)));
+    let (bridge, _) = resolve_bridge(None);
+    assert!(matches!(bridge.service_state().await, Some(ServiceState::Managed(_))));
 }
 
 // A pooled connection the bridge closed ===============================================================================
@@ -4502,11 +4527,16 @@ async fn a_status_written_to_a_pooled_connection_the_bridge_closed_is_sent_again
 
 // The service-manager probe and the client lock =======================================================================
 
-/// A link to `path` whose service probe reports "running" once the test releases it. `entered` fires each time the
-/// probe is asked; each send on the returned sender releases one read.
+/// The look at the service that follows an exchange without the bridge. The two before it find out what the failed connect
+/// meant.
+const AFTER_THE_EXCHANGE: usize = 2;
+
+/// A link to `path` whose service runs. `entered` fires when the probe is asked for the time that `held` counts from 0, and
+/// it then answers once the test releases it.
 fn link_with_held_probe(
     path: PathBuf,
     marker_dir: &std::path::Path,
+    held: usize,
 ) -> (
     BridgeLink,
     tokio::sync::mpsc::UnboundedReceiver<()>,
@@ -4515,17 +4545,22 @@ fn link_with_held_probe(
     let (entered_tx, entered_rx) = tokio::sync::mpsc::unbounded_channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let release_rx = Mutex::new(release_rx);
+    let asked = AtomicUsize::new(0);
     // A cutover driver reads alive, so a marker the test writes masks the exchanges after it.
     let link = BridgeLink::with_service_log_dir_and_liveness(
-        path,
+        at(
+            path,
+            service_answering(move || {
+                if asked.fetch_add(1, Ordering::SeqCst) == held {
+                    entered_tx.send(()).unwrap();
+                    release_rx.lock().unwrap().recv().unwrap();
+                }
+                ServiceState::Managed(BridgeInstallStatus::Running)
+            }),
+        ),
         marker_dir.to_path_buf(),
         noop_hook(),
         liveness_stub(cosca::identity::Liveness::Alive),
-        std::sync::Arc::new(move || {
-            entered_tx.send(()).unwrap();
-            release_rx.lock().unwrap().recv().unwrap();
-            ServiceState::Managed(BridgeInstallStatus::Running)
-        }),
         nothing_published(),
     );
     (link, entered_rx, release_tx)
@@ -4533,25 +4568,53 @@ fn link_with_held_probe(
 
 #[skuld::test]
 async fn other_requests_do_not_wait_for_the_service_manager() {
-    let path = test_socket_path("probe-unlocked");
-    let _ = std::fs::remove_file(&path);
+    for held in 0..=AFTER_THE_EXCHANGE {
+        let path = test_socket_path("probe-unlocked");
+        let marker_dir = tempfile::tempdir().unwrap();
+        let (link, mut entered, release) = link_with_held_probe(path, marker_dir.path(), held);
+        let first = link.send(PlainRequest::Status);
+        let while_asked = async {
+            entered.recv().await.unwrap();
+            let free = link.client.try_lock().is_ok();
+            release.send(()).unwrap();
+            free
+        };
+        let (first, free) = tokio::join!(first, while_asked);
+        assert!(first.is_err(), "{first:?}");
+        assert!(
+            free,
+            "the client lock is held while the service manager is asked, look {held}"
+        );
+        assert_eq!(
+            link.cell().snapshot().bridge,
+            BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(
+                BridgeInstallStatus::Running
+            )))
+        );
+    }
+}
+
+/// A bridge that comes up while the service manager is asked about it is asked again.
+#[skuld::test]
+async fn a_request_goes_to_a_bridge_that_comes_up_while_the_service_manager_is_asked() {
+    let path = test_socket_path("probe-comes-up");
     let marker_dir = tempfile::tempdir().unwrap();
-    let (link, mut entered, release) = link_with_held_probe(path, marker_dir.path());
-    let first = link.send(PlainRequest::Status);
-    let while_asked = async {
+    let (link, mut entered, release) = link_with_held_probe(path.clone(), marker_dir.path(), 0);
+    let meanwhile = async {
         entered.recv().await.unwrap();
-        let free = link.client.try_lock().is_ok();
+        let router = axum::Router::new().route(
+            ROUTE_STATUS,
+            get(|| async { Json(status_response(ConnectionState::Connected)) }),
+        );
+        let mock = serve_router(&path, router).await;
         release.send(()).unwrap();
-        free
+        ((), mock)
     };
-    let (first, free) = tokio::join!(first, while_asked);
-    assert!(first.is_err(), "{first:?}");
-    assert!(free, "the client lock is held while the service manager is asked");
+    let (answer, ((), _mock)) = tokio::join!(link.send(PlainRequest::Status), meanwhile);
+    assert!(answer.is_ok(), "{answer:?}");
     assert_eq!(
         link.cell().snapshot().bridge,
-        BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(
-            BridgeInstallStatus::Running
-        )))
+        BridgeState::Answered(ConnectionState::Connected)
     );
 }
 
@@ -4560,7 +4623,7 @@ async fn an_answer_that_arrives_while_the_service_manager_is_asked_is_not_overwr
     let path = test_socket_path("probe-superseded");
     let _ = std::fs::remove_file(&path);
     let marker_dir = tempfile::tempdir().unwrap();
-    let (link, mut entered, release) = link_with_held_probe(path.clone(), marker_dir.path());
+    let (link, mut entered, release) = link_with_held_probe(path.clone(), marker_dir.path(), AFTER_THE_EXCHANGE);
     let first = link.send(PlainRequest::Status);
     let meanwhile = async {
         entered.recv().await.unwrap();
@@ -4603,7 +4666,7 @@ async fn an_exchange_that_shows_nothing_does_not_discard_the_service_managers_an
     let path = test_socket_path("probe-not-superseded");
     let _ = std::fs::remove_file(&path);
     let marker_dir = tempfile::tempdir().unwrap();
-    let (link, mut entered, release) = link_with_held_probe(path, marker_dir.path());
+    let (link, mut entered, release) = link_with_held_probe(path, marker_dir.path(), AFTER_THE_EXCHANGE);
     link.cell().commit(ConnectionState::Connected); // believed Connected before the bridge died
     let first = link.send(PlainRequest::Status);
     let meanwhile = async {
@@ -4629,7 +4692,7 @@ async fn a_reply_that_shows_nothing_still_discards_the_service_managers_older_an
     let path = test_socket_path("probe-metrics-superseded");
     let _ = std::fs::remove_file(&path);
     let marker_dir = tempfile::tempdir().unwrap();
-    let (link, mut entered, release) = link_with_held_probe(path.clone(), marker_dir.path());
+    let (link, mut entered, release) = link_with_held_probe(path.clone(), marker_dir.path(), AFTER_THE_EXCHANGE);
     link.cell().commit(ConnectionState::Connected);
     let first = link.send(PlainRequest::Status);
     let meanwhile = async {
@@ -4667,7 +4730,7 @@ async fn an_exchange_under_the_cutover_mask_discards_the_service_managers_older_
     let path = test_socket_path("probe-masked-superseded");
     let _ = std::fs::remove_file(&path);
     let marker_dir = tempfile::tempdir().unwrap();
-    let (link, mut entered, release) = link_with_held_probe(path, marker_dir.path());
+    let (link, mut entered, release) = link_with_held_probe(path, marker_dir.path(), AFTER_THE_EXCHANGE);
     link.cell().commit(ConnectionState::Connected);
     let first = link.send(PlainRequest::Status);
     let meanwhile = async {

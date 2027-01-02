@@ -481,7 +481,7 @@ async fn an_elevated_connect_that_a_disconnect_overtook_is_not_shown_as_connecte
     let asked = link.asks().ask(crate::asked::Ask::Connect);
     let began = link.begin_elevated_run();
     let _disconnect = link.asks().ask_disconnect();
-    let stopped = link.stop(&[]).await;
+    let stopped = link.stop(&[], Start::IfStopped).await;
     assert!(matches!(stopped, Ok(BridgeResponse::Ack)), "{stopped:?}");
 
     let _ = settle_elevated_start(&link, began, &asked, StartReply::Started, &|| {});
@@ -538,7 +538,7 @@ async fn a_disconnect_withdraws_the_ways_out_only_from_a_block_the_bridge_could_
             let case = format!("{presence:?}, step {step} ({request:?})");
             let answer = match request {
                 Status => link.send(PlainRequest::Status).await,
-                Stop => link.stop(&[]).await,
+                Stop => link.stop(&[], Start::IfStopped).await,
             };
             answer.expect(&case);
             let snap = link.cell().snapshot();
@@ -1105,7 +1105,7 @@ async fn exit_during(request: &str, reply: fn() -> axum::response::Response) -> 
     let exit = async {
         arrived.recv().await.unwrap();
         let let_out = link.asks().begin_exit(|| {}).unwrap();
-        link.stop(&let_out).await.unwrap();
+        link.stop(&let_out, Start::Never).await.unwrap();
         answer.notify_one();
         link.asks().exit_ended(|| "given up", || "goes").await.0
     };
@@ -1755,6 +1755,8 @@ mod public_status_tests;
 mod report_order_tests;
 #[path = "tray_tests/silent_bridge_tests.rs"]
 mod silent_bridge_tests;
+#[path = "tray_tests/stopped_service_tests.rs"]
+mod stopped_service_tests;
 #[path = "tray_tests/told_first_tests.rs"]
 mod told_first_tests;
 #[path = "tray_tests/unblock_advice_tests.rs"]

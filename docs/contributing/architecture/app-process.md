@@ -60,6 +60,43 @@ Two things follow from where the claim runs.
 On macOS, opening the bundle again while the app runs (from Finder, Launchpad or Spotlight) launches no new process, so
 no claim runs; the app handles the `Reopen` run event instead and reveals the dashboard.
 
+## Connecting to the bridge
+
+The app and the `hole` commands reach the bridge through one function, `Endpoint::open`
+({src}`crates/hole/src/bridge_connection.rs`). A connection that fails says little by itself: the socket's file outlives the
+service, and the file of a stopped bridge can refuse an account that a running one admits. On Windows `open` therefore
+connects first, and asks the service manager what a failure means. Its caller says whether a stopped service is started
+(`Start`):
+
+| The service, after a failed connect      | `Start::IfStopped`                                        | `Start::Never`                  |
+| ---------------------------------------- | --------------------------------------------------------- | ------------------------------- |
+| stopped                                  | starts it, and connects again                             | fails: the service does not run |
+| stopping                                 | waits until it has stopped, starts it, and connects again | fails: the service does not run |
+| starting                                 | waits for that start, asks for none, and connects again   | fails: the service does not run |
+| running                                  | looks again (below)                                       | looks again (below)             |
+| disabled, being changed or not installed | fails: the service does not run                           | fails: the service does not run |
+
+A bridge settles its socket's access list before its service is running. So a refusal counts as "this account is not
+admitted" once it fell between two looks that found the same process running. If the process changed in between, `open`
+goes round again. Only such a refusal makes the app ask for an administrator. Every wait here ends with the service manager's
+answer and has no time limit.
+
+The app's `BridgeLink` takes the steps of `open` one by one (`Opening`). It lets go of the connection that its requests share
+while the service manager is asked, and that time does not count as a silence of the bridge.
+
+Members of the `hole` group [may start the service](overview.md). For an account that may not, `open` fails with an error of its
+own (`OpenError::StartRefused`).
+
+- **`IfStopped`** goes with what a person waits for: a Connect, a Disconnect, an Unblock, a change of Lockdown or of the
+  settings, a server test, an update, and each `hole` command that sends a request.
+- **`Never`** goes with what the app sends by itself: the Status, the metrics, the diagnostics and the settings it reads, the
+  Stop of an Exit, and what the elevated helper sends. `hole bridge grant-access` starts no service either.
+
+On macOS launchd holds the socket, and a connect to it starts the service. `IfStopped` only connects, and a refusal is the
+bridge's. `Never` asks launchd first and does not connect to a service that is stopped.
+
+A bridge named by `HOLE_BRIDGE_SOCKET` is no service: `open` connects to it once, and starts nothing.
+
 ## The tray menu has one commit point
 
 Every tray menu update goes through `tray::rebuild_tray_menu` ({src}`crates/hole/src/tray.rs`), which dispatches the whole
@@ -87,7 +124,7 @@ The menu renders the runtime truth, never persisted config:
   there. The state is a `BridgeState` ({src}`crates/hole/src/bridge_state.rs`): the bridge answered with the
   [state of its connection](overview.md#what-status-answers-from); it refused this account's
   connection; what it does is for the next Status to tell (`NoAnswer::NotYet`), since the app has just started or what the bridge told of its connection [is old](#what-makes-a-report-old); or it could not be
-  reached, and the service manager is asked at that moment what state the service is in. A service manager that cannot be
+  reached, and the service manager is asked what state the service is in. A service manager that cannot be
   read names nothing, and the bridge reads as not responding. That question is asked after the shared connection is released, so other requests do not wait for it, and its answer is committed only if
   no later exchange has sighted the bridge meanwhile: one it answered, one that showed something, or one during an
   update. Or the bridge is silent: the Status of the app's poll has waited `ANSWER_BOUND` (10 seconds) for the bridge,
@@ -252,10 +289,13 @@ The Stop of a Disconnect or an Exit carries the ids of the Connects it took back
 ends at a Stop what it is connecting, but would still carry out a Start that it reads after that, so it refuses each
 Start that the Stop named. A Disconnect clicked while another is under way joins it, and ends as that one does.
 
-If the bridge refuses this account, a Disconnect asks for an administrator, and if the bridge cannot be reached, it fails.
+If the bridge refuses this account, a Disconnect asks for an administrator. It starts a stopped service, which may have a block
+to lift, and fails if the bridge cannot be reached.
 There is one exception to both: it took back a Connect, all that it took back had not left the app, and the app knows of
 nothing else that a Stop would end. Then the person has what they asked for, and the Disconnect ends without the bridge
-(`OpenDisconnect::is_done_after`, {src}`crates/hole/src/asked.rs`). For this the app keeps, over a refusal, the connection
+(`OpenDisconnect::is_done_after`, {src}`crates/hole/src/asked.rs`). Before the first Status the app does not know whether
+the bridge is connecting, as it does by itself at system startup. The Disconnect then ends so only if the service does not
+run. For this the app keeps, over a refusal, the connection
 and the block that the bridge last told of (`ProxySnapshot::told`). It does not show that connection, which may have ended
 since. A tunnel that the app was never told of, another account's or one from before the app started, is not ended by such
 a click, and Hole does not say that it is. What the service

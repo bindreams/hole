@@ -4,13 +4,15 @@
 use std::future::Future;
 
 use hole::single_instance::{LaunchIntake, LaunchKind};
+use hole_common::attempt_id::AttemptId;
 use hole_common::protocol::BridgeResponse;
 use tauri::{AppHandle, Manager};
 use tracing::{error, info};
 
 use crate::asked::{Asks, Untold};
 use crate::bridge_client::ClientError;
-use crate::state::AppState;
+use crate::bridge_connection::Start;
+use crate::state::{AppState, BridgeLink};
 
 /// How an Exit ended. Each holds what launches and reopens asked for during it.
 #[derive(Debug, PartialEq, Eq)]
@@ -39,7 +41,7 @@ pub(crate) fn begin(app: &AppHandle) {
         // A task of its own: a panic in it must not keep the app from exiting.
         let stop = tauri::async_runtime::spawn(async move {
             let state = sender.state::<AppState>();
-            state.link.stop(&let_out).await
+            stop_connection(&state.link, &let_out).await
         });
         match stop.await {
             Ok(answer) => log_stop(&answer),
@@ -66,6 +68,11 @@ pub(crate) fn begin(app: &AppHandle) {
             }
         }
     });
+}
+
+/// The Stop of an Exit. It starts no service: one that does not run has no connection to end.
+pub(crate) async fn stop_connection(link: &BridgeLink, let_out: &[AttemptId]) -> Result<BridgeResponse, ClientError> {
+    link.stop(let_out, Start::Never).await
 }
 
 /// The rest of an Exit that has begun: `stop`, and the end of everything it waits for.

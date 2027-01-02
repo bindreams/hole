@@ -74,6 +74,14 @@ fn failure_after(outcome: Outcome) -> Option<(ChangeFailure, &'static str)> {
             NotAdmitted,
             "Your account does not have permission to change Hole's settings. The change was not saved.",
         )),
+        Outcome::Unavailable => Some((
+            NotRunning("Hole's service is not running".into()),
+            "Hole's service is not running. The change was not saved.",
+        )),
+        Outcome::StartRefused => Some((
+            NotRunning("Hole's service is not running, and your account may not start it".into()),
+            "Hole's service is not running, and your account may not start it. The change was not saved.",
+        )),
         Outcome::Connection => Some((NotReached, not_reached)),
         Outcome::Closed => Some((NotReached, not_reached)),
         Outcome::Transport => Some((Unconfirmed, unconfirmed)),
@@ -112,6 +120,9 @@ async fn an_elevated_change_fails_as_one_sent_by_the_app_does() {
         // An administrator who is refused is not asked for administrator permission.
         let expected = match outcome {
             Outcome::PermissionDenied => Some(ChangeFailure::NotReached),
+            // The report says how far the request came, and no more.
+            Outcome::Unavailable => Some(ChangeFailure::NotReached),
+            Outcome::StartRefused => Some(ChangeFailure::NotReached),
             outcome => failure_after(outcome).map(|(failure, _)| failure),
         };
         let Some(expected) = expected else { continue };

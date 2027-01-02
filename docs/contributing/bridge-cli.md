@@ -68,7 +68,9 @@ send's code when that is not 0, and it still runs the send first.
 
 `ipc-send` and the `hole proxy` commands below connect to the installed bridge's default socket. Only the GUI reads
 `HOLE_BRIDGE_SOCKET` to find another, which is how a dev app finds a dev bridge ([Development](development.md)), so a
-bridge started with `--socket-path` cannot be driven from them.
+bridge started with `--socket-path` cannot be driven from them. They start the service if it is stopped, which needs an
+administrator or a member of the `hole` group on Windows. With `--result-file`, which the app uses, `ipc-send` does not, and
+neither does `grant-access`.
 
 ```{dropdown} Internal subcommands
 `hole bridge cutover --payload DIR --target-version V` swaps the staged binaries during an update and restarts the
