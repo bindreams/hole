@@ -21,7 +21,7 @@
 //! Locks are taken in this order: `BridgeLink::seen`, the registry, the cell.
 
 use hole_common::attempt_id::AttemptId;
-use hole_common::protocol::{BridgeRequest, BridgeResponse, SessionSource};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, SessionSource, UnblockRequest};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{watch, Notify};
@@ -1279,8 +1279,8 @@ impl Asked {
 
 impl AskedUnblock {
     /// The request to send. `None` if the app was going when the person asked.
-    pub fn request(&self) -> Option<BridgeRequest> {
-        self.taken.then(|| BridgeRequest::Unblock {
+    pub fn request(&self) -> Option<UnblockRequest> {
+        self.taken.then(|| UnblockRequest {
             supersedes: self.supersedes.clone(),
         })
     }

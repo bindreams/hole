@@ -23,7 +23,7 @@ pub enum Report<R> {
     Answered {
         /// The bridge's answer to the request.
         reply: R,
-        /// See [`BridgeClient::superseded`](crate::bridge_client::BridgeClient::superseded).
+        /// See [`BridgeReply::superseded`](crate::bridge_client::BridgeReply::superseded).
         superseded: Vec<Edition>,
     },
     /// There is no answer that can be used.

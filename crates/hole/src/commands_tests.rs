@@ -123,7 +123,6 @@ fn status_snap(seq: u64, state: ConnectionState, reason: Option<&str>) -> crate:
         blocked_until_connected: false,
         own: None,
         failed: None,
-        is_refused: false,
     }
 }
 

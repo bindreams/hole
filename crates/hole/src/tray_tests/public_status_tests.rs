@@ -3,9 +3,11 @@
 
 use super::not_admitted_tests::{click, prompt_of, App, Click, Prompt};
 use super::*;
+use crate::bridge_client::SendFailureKind;
 use crate::bridge_state::{NoAnswer, ServiceState, PERMISSION_REQUIRED};
 use crate::elevation::elevation_tests::with_reply;
 use crate::elevation::report::SendFailure;
+use crate::elevation::ElevationRequest;
 use crate::setup::BridgeInstallStatus;
 use crate::state::state_tests::{
     noop_hook, poll_once, serve_router, standing, status_response, test_link, test_link_reading, test_socket_path,
@@ -99,7 +101,8 @@ fn no_access_table() {
     }
 }
 
-/// A connection that is tried again is published as one that is being made.
+/// Each publication is shown at the next refused Status, and none of them is a breakdown. A connection that is tried
+/// again is published as `connecting`.
 #[skuld::test]
 async fn a_refused_account_sees_what_another_account_does() {
     use PublicConnection::{Connected, Connecting, Disconnected, Disconnecting};
@@ -219,8 +222,8 @@ impl Action {
     }
 }
 
-/// The Status after an elevated Connect or Disconnect is refused. The result stays, whether the next publication comes
-/// at once, late or never.
+/// The Status after an elevated action is refused. The action's result stays, whether the next publication comes at
+/// once, late or never.
 #[skuld::test]
 async fn an_own_action_is_not_covered_by_what_came_before_it() {
     let run = async {
@@ -389,7 +392,7 @@ async fn an_answer_to_the_account_itself_is_not_covered_by_what_came_before_it()
     let table = [
         (Own::Connect, PublicConnection::Disconnected, "Connected"),
         (Own::Disconnect, PublicConnection::Connected, "Disconnected"),
-        // These say nothing of the connection.
+        // These say nothing of the connection, so they leave nothing to keep.
         (Own::Unblock, PublicConnection::Connected, "Checking status..."),
         (Own::LockdownOff, PublicConnection::Connected, "Checking status..."),
     ];
@@ -415,7 +418,7 @@ async fn an_answer_to_the_account_itself_is_not_covered_by_what_came_before_it()
                 answer
             }
             Own::Disconnect => link.stop(&[]).await,
-            Own::Unblock => link.unblock(&link.asks().ask_unblock()).await,
+            Own::Unblock => link.unblock(&link.asks().ask_unblock().request().unwrap()).await,
             Own::LockdownOff => link.send_asked(&mut link.asks().ask(Ask::LockdownOff)).await,
         };
         assert!(matches!(answer, Ok(BridgeResponse::Ack)), "{own:?}: {answer:?}");
@@ -427,7 +430,11 @@ async fn an_answer_to_the_account_itself_is_not_covered_by_what_came_before_it()
                 matches!(refused, Err(ClientError::PermissionDenied)),
                 "{own:?}: {refused:?}"
             );
-            assert_eq!(shown(&link).0, answered, "{own:?}, poll {poll}");
+            let kept = match answered {
+                "Checking status..." => "No access to the bridge",
+                told => told,
+            };
+            assert_eq!(shown(&link).0, kept, "{own:?}, poll {poll}");
         }
 
         place.publish("next", before);
@@ -437,7 +444,8 @@ async fn an_answer_to_the_account_itself_is_not_covered_by_what_came_before_it()
     }
 }
 
-/// The figures and the dots of a dashboard are the bridge's answers to this account, which an administrator's are not.
+/// The figures, the dots and the settings of a dashboard are the bridge's answers to this account, which an
+/// administrator's are not.
 #[skuld::test]
 async fn the_answer_to_a_helper_is_no_answer_to_this_account() {
     let run = async {
@@ -445,8 +453,14 @@ async fn the_answer_to_a_helper_is_no_answer_to_this_account() {
             let (app, mut prompts, _bridge) = App::refused().await;
             action.carry_out(&app, &mut prompts).await;
             action.assert_answer_is_shown(&app.link, "with the answer");
-            let dashboard = serde_json::to_value(app.link.cell().snapshot()).unwrap();
-            assert_eq!(dashboard["bridge_answers"], false, "{:?}", action.click);
+            for when in ["with the answer", "at the Status after it"] {
+                let snap = app.link.cell().snapshot();
+                let settings = snap.bridge.missing_settings_notice();
+                assert_eq!(settings, PERMISSION_REQUIRED, "{:?}, {when}", action.click);
+                let dashboard = serde_json::to_value(snap).unwrap();
+                assert_eq!(dashboard["bridge_answers"], false, "{:?}, {when}", action.click);
+                app.poll().await;
+            }
         }
     };
     LocalSet::new().run_until(run).await;
@@ -462,10 +476,10 @@ async fn the_bridge_answers_an_account_from_its_answer_to_the_next_refusal() {
     let link = test_link(path, noop_hook());
     for kind in [ReqKind::Status, ReqKind::Other] {
         link.send(PlainRequest::Status).await.unwrap();
-        assert!(link.cell().snapshot().bridge_answers(), "before {kind:?}");
+        assert!(link.cell().snapshot().bridge.answers_this_account(), "before {kind:?}");
         let refused = Err(ClientError::PermissionDenied);
         crate::state::state_tests::record_all(&link, None, vec![(kind, refused)]).await;
-        assert!(!link.cell().snapshot().bridge_answers(), "after {kind:?}");
+        assert!(!link.cell().snapshot().bridge.answers_this_account(), "after {kind:?}");
     }
 }
 
@@ -518,15 +532,17 @@ async fn a_reading_begun_before_an_elevated_answer_is_dropped() {
             begun = begun.recv() => begun.unwrap(),
             refused = status_sent.as_mut() => panic!("nothing was read: {refused:?}"),
         }
+        let began = link.begin_elevated_run();
         let superseded: Vec<Edition> = vec!["named".parse().unwrap()];
         match is_settled {
-            false => link.supersede(superseded),
+            false => link.supersede(began, superseded),
             true => {
                 let run = ElevationResult::Answered {
                     reply: StopReply::Stopped,
                     superseded,
                 };
-                let settled = settle_elevated_run(&link, run, |reply| settle_elevated_stop(&link, reply, &|| {}));
+                let settle = |reply| settle_elevated_stop(&link, reply, &|| {});
+                let settled = settle_elevated_run(&link, began, run, settle);
                 assert_eq!(settled, Ok(ToggleOutcome::Stopped));
             }
         }
@@ -559,12 +575,13 @@ fn an_elevated_request_that_fails_leaves_what_is_published() {
             let began = link.begin_elevated_run();
             let run = with_reply(StartReply::Concurrent);
             let settle = |reply| settle_elevated_start(link, began, &asked, reply, &|| {});
-            assert!(settle_elevated_run(link, run, settle).is_err());
+            assert!(settle_elevated_run(link, began, run, settle).is_err());
         }),
         ("disconnect", |link| {
             let message = "m".to_owned();
             let run = with_reply(StopReply::Error(StopError::Failed { message }));
-            assert!(settle_elevated_run(link, run, |reply| settle_elevated_stop(link, reply, &|| {})).is_err());
+            let settle = |reply| settle_elevated_stop(link, reply, &|| {});
+            assert!(settle_elevated_run(link, link.begin_elevated_run(), run, settle).is_err());
         }),
         ("unblock", |link| {
             link.unblock_answered_to_elevated_run(BridgeResponse::Error { message: "m".into() });
@@ -614,71 +631,132 @@ async fn each_action_of_a_refused_account_asks_again() {
 type Ends = fn() -> ElevationResult<UnblockReply>;
 
 /// An Unblock that the bridge refuses. What the person is told of it, and whether the block is still shown.
-async fn refused_unblock(externally_supervised: bool, ends: Ends) -> (Vec<String>, bool) {
+/// `is_advised`: the bound is over while the helper runs.
+async fn refused_unblock(externally_supervised: bool, is_advised: bool, ends: Ends) -> (Vec<String>, bool) {
     let (app, _prompts, _bridge) = App::refused().await;
     app.place
         .publish("first", status(PublicConnection::Disconnected, PublicBlock::On));
     app.poll().await;
     assert!(offers_unblock(&app.link));
     let told = Mutex::new(Vec::new());
+    let helper_runs = Cell::new(false);
     let elevate = async |unblock: ElevatedUnblock<'_>| {
         assert!(!externally_supervised, "{unblock:?}");
+        if is_advised {
+            helper_runs.set(true);
+            unblock.waits_for_the_person(false);
+            tokio::task::yield_now().await;
+        }
         ends()
+    };
+    let bound = || {
+        let is_over = helper_runs.get();
+        async move {
+            if !is_over {
+                std::future::pending::<()>().await;
+            }
+        }
     };
     let tell = |text, _told| told.lock().unwrap().push(text);
     let asked = app.link.asks().ask_unblock();
-    unblock_telling(
-        &app.link,
-        asked,
-        externally_supervised,
-        std::future::pending::<()>,
-        elevate,
-        tell,
-    )
-    .await;
+    unblock_telling(&app.link, asked, externally_supervised, bound, elevate, tell).await;
     (told.into_inner().unwrap(), offers_unblock(&app.link))
+}
+
+/// What the person is told when `why` is the reason that the block was not lifted.
+fn still_blocked(why: &str) -> String {
+    unblock_text(&format!("{why}\n\nThe network may still be blocked."))
+}
+
+fn not_reached() -> ElevationResult<UnblockReply> {
+    ElevationResult::Failed(SendFailure {
+        kind: SendFailureKind::NotReached,
+        detail: "m".into(),
+    })
+}
+
+/// How the run ends, what the person is told then, and whether they are told it too if they have been told before that no
+/// answer had come.
+fn every_end() -> [(Ends, Option<String>, bool); 7] {
+    use crate::elevation::{GRANT_FAILED_MESSAGE, LAUNCH_FAILURE_MESSAGE, SILENT_MESSAGE};
+    let blocked = |why| Some(still_blocked(why));
+    [
+        (|| with_reply(UnblockReply::Unblocked), None, false),
+        (
+            || with_reply(UnblockReply::Failed("its words".into())),
+            Some("its words".into()),
+            true,
+        ),
+        (|| ElevationResult::Cancelled, blocked("Elevation was cancelled."), true),
+        (|| ElevationResult::LaunchFailure, blocked(LAUNCH_FAILURE_MESSAGE), true),
+        (|| ElevationResult::GrantFailed, blocked(GRANT_FAILED_MESSAGE), true),
+        (|| ElevationResult::Silent, blocked(SILENT_MESSAGE), false),
+        (not_reached, blocked("Failed to connect to bridge: m"), false),
+    ]
 }
 
 #[skuld::test]
 async fn a_refused_unblock_goes_through_the_prompt() {
-    const NO_REPORT: &str =
-        "Hole's elevated helper did not report that it was done, so the network may still be blocked.";
-    let failed = || {
-        ElevationResult::Failed(SendFailure {
-            kind: crate::bridge_client::SendFailureKind::NotReached,
-            detail: "m".into(),
-        })
-    };
-    let declined = || vec!["Elevation was cancelled.".to_owned()];
-    let table: [(&str, Ends, Vec<String>); 7] = [
-        ("unblocked", || with_reply(UnblockReply::Unblocked), vec![]),
-        (
-            "the bridge failed",
-            || with_reply(UnblockReply::Failed("its words".into())),
-            vec!["its words".into()],
-        ),
-        ("declined", || ElevationResult::Cancelled, declined()),
-        ("not reached", failed, vec![unblock_text(UNREACHABLE)]),
-        ("silent", || ElevationResult::Silent, vec![unblock_text(NO_REPORT)]),
-        (
-            "no grant",
-            || ElevationResult::GrantFailed,
-            vec![unblock_text(NO_REPORT)],
-        ),
-        (
-            "not started",
-            || ElevationResult::LaunchFailure,
-            vec![unblock_text(NO_REPORT)],
-        ),
-    ];
-    for (name, ends, expected) in table {
-        let (told, is_blocked) = refused_unblock(false, ends).await;
-        assert_eq!(told, expected, "{name}");
-        assert_eq!(is_blocked, name != "unblocked", "{name}");
+    let mut wrong = Vec::new();
+    for is_advised in [false, true] {
+        for (ends, text, is_news) in every_end() {
+            let is_lifted = text.is_none();
+            let text = text.filter(|_| is_news || !is_advised);
+            let advice = is_advised.then(|| unblock_text(NO_ANSWER_YET));
+            let expected: Vec<_> = advice.into_iter().chain(text).collect();
+            let (told, is_blocked) = refused_unblock(false, is_advised, ends).await;
+            if told != expected || is_blocked == is_lifted {
+                wrong.push(format!(
+                    "{:?}, advised: {is_advised}, blocked: {is_blocked}: {told:#?}",
+                    ends()
+                ));
+            }
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 
-    let (told, is_blocked) = refused_unblock(true, || unreachable!()).await;
-    assert_eq!((told, is_blocked), (vec![external_bridge_denied_toast()], true));
+    let (told, is_blocked) = refused_unblock(true, false, || unreachable!()).await;
+    let expected = vec![still_blocked(&external_bridge_denied_toast())];
+    assert_eq!((told, is_blocked), (expected, true));
+}
+
+/// The bound of the app's own Unblock can end before the bridge refuses it. The advice is not given again once the helper
+/// runs. Windows only: on a Mac a connect is refused at once.
+#[cfg(windows)]
+#[skuld::test]
+fn the_advice_given_before_the_refusal_is_not_given_again() {
+    // A connect runs on a blocking thread, and the only one is taken.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        for (ends, text, is_news) in every_end() {
+            let (app, _prompts, _bridge) = App::refused().await;
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let taken = tokio::task::spawn_blocking(move || held.recv());
+            let elevate = async |unblock: ElevatedUnblock<'_>| {
+                unblock.waits_for_the_person(false);
+                tokio::task::yield_now().await;
+                ends()
+            };
+            let tell = |text, _told| app.told.borrow_mut().push(text);
+            let asked = app.link.asks().ask_unblock();
+            let bound = || std::future::ready(());
+            let mut unblock = Box::pin(unblock_telling(&app.link, asked, false, bound, elevate, tell));
+            assert!(poll_once(unblock.as_mut()).is_pending());
+            let before = app.told.take();
+            release.send(()).unwrap();
+            taken.await.unwrap().unwrap();
+
+            unblock.await;
+
+            assert_eq!(before, [unblock_text(NO_ANSWER_YET)]);
+            let expected: Vec<_> = text.filter(|_| is_news).into_iter().collect();
+            assert_eq!(app.told.take(), expected, "{:?}", ends());
+        }
+    });
 }
 
 /// The person may leave the prompt open for long. That is no silence of the bridge.
@@ -723,7 +801,6 @@ async fn the_advice_waits_for_the_helper() {
     assert!(app.told.borrow().is_empty(), "a late answer that it is done is no news");
 }
 
-/// As [`PublicPlace`], for a link whose bridge tells it what becomes of the block.
 #[skuld::test]
 fn the_answer_to_an_elevated_unblock_lifts_the_published_block() {
     let place = Arc::new(PublicPlace::default());

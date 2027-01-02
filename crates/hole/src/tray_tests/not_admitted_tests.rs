@@ -202,7 +202,8 @@ pub(super) fn click(app: &Rc<App>, click: Click) -> JoinHandle<String> {
                 app.unblock(asked, UnblockReply::Unblocked, std::future::pending::<()>)
                     .await;
                 match app.told.take().pop() {
-                    Some(text) => text,
+                    // The steps come after its first line.
+                    Some(text) => text.lines().next().unwrap().to_owned(),
                     None => "Unblocked".to_owned(),
                 }
             })

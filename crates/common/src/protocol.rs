@@ -861,6 +861,12 @@ pub struct UnblockRequest {
     pub supersedes: Vec<AttemptId>,
 }
 
+impl From<UnblockRequest> for BridgeRequest {
+    fn from(UnblockRequest { supersedes }: UnblockRequest) -> Self {
+        Self::Unblock { supersedes }
+    }
+}
+
 /// Wire body for `POST /v1/update-apply`. Hand-written (the openapi schema is
 /// doc-only). `payload_path` is the GUI's already-downloaded+verified MSI/DMG;
 /// the bridge re-verifies it offline against the supplied manifest + signature.

@@ -42,7 +42,7 @@ pub enum PublicConnection {
     Disconnected,
 }
 
-/// The state that is published so. Two states have one word, `connecting`, which is read as the first connecting.
+/// `connecting` is published for both `Connecting` and `Reconnecting`, and is read back as `Connecting`.
 impl From<PublicConnection> for ConnectionState {
     fn from(connection: PublicConnection) -> Self {
         match connection {

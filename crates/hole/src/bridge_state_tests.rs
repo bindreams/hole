@@ -6,6 +6,11 @@ fn each_state_names_itself() {
     let table: Vec<(BridgeState, bool, Option<&str>)> = vec![
         (BridgeState::Answered(ConnectionState::Connected), true, None),
         (BridgeState::Answered(ConnectionState::Stopped), false, None),
+        (
+            BridgeState::AnsweredWhileRefused(ConnectionState::Connected),
+            true,
+            None,
+        ),
         (BridgeState::Answered(ConnectionState::Connecting), false, None),
         (BridgeState::Answered(ConnectionState::Disconnecting), false, None),
         (

@@ -3,6 +3,7 @@ use crate::asked::asked_tests::{ask_as, names, taken_back};
 use crate::asked::Ask;
 use crate::bridge_client::ClientError;
 use crate::setup::BridgeInstallStatus;
+use hole_bridge::public_status::{PublicBlock, PublicConnection};
 use hole_common::protocol::{BridgeResponse, FailedStart, SessionSource, StartError};
 use hole_common::update_marker::{Marker, MarkerInfo};
 
@@ -119,7 +120,6 @@ fn cell_bumps_seq_only_on_change() {
             blocked_until_connected: false,
             own: None,
             failed: None,
-            is_refused: false,
         }
     );
     cell.commit(ConnectionState::Stopped);
@@ -140,7 +140,6 @@ fn cell_bumps_seq_only_on_change() {
             blocked_until_connected: false,
             own: None,
             failed: None,
-            is_refused: false,
         }
     );
     cell.commit(ConnectionState::Stopped);
@@ -157,7 +156,6 @@ fn cell_bumps_seq_only_on_change() {
             blocked_until_connected: false,
             own: None,
             failed: None,
-            is_refused: false,
         }
     );
 }
@@ -184,7 +182,6 @@ async fn cell_wakes_watchers_only_on_change() {
             blocked_until_connected: false,
             own: None,
             failed: None,
-            is_refused: false,
         }
     );
 }
@@ -341,7 +338,6 @@ fn proxy_snapshot_serializes_a_breakdown() {
         blocked_until_connected: false,
         own: None,
         failed: None,
-        is_refused: false,
     })
     .unwrap();
     assert_eq!(some["breakdown"], serde_json::json!({ "seq": 1, "reason": "boom" }));
@@ -356,7 +352,6 @@ fn proxy_snapshot_serializes_a_breakdown() {
         blocked_until_connected: false,
         own: None,
         failed: None,
-        is_refused: false,
     })
     .unwrap();
     assert!(
@@ -376,7 +371,6 @@ fn proxy_snapshot_serializes_a_breakdown() {
         blocked_until_connected: false,
         own: None,
         failed: None,
-        is_refused: false,
     })
     .unwrap();
     assert_eq!(refused["state"], "stopped");
@@ -486,7 +480,7 @@ pub(crate) fn poll_once<F: std::future::Future + ?Sized>(future: std::pin::Pin<&
 /// An Unblock clicked now.
 fn unblock(link: &BridgeLink) -> impl std::future::Future<Output = Result<BridgeResponse, ClientError>> + '_ {
     let asked = link.asks().ask_unblock();
-    async move { link.unblock(&asked).await }
+    async move { link.unblock(&asked.request().unwrap()).await }
 }
 
 /// An Exit clicked now, to its end, with the bridge's answer to its Stop.
@@ -701,7 +695,6 @@ async fn start_ack_commits_true() {
             blocked_until_connected: false,
             own: None,
             failed: None,
-            is_refused: false,
         }
     );
 }
@@ -783,7 +776,6 @@ async fn transport_error_names_the_service_state() {
                 blocked_until_connected: false,
                 own: None,
                 failed: None,
-                is_refused: false,
             },
             "{status:?}"
         );
@@ -1047,7 +1039,6 @@ async fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
             blocked_until_connected: true,
             own: None,
             failed: None,
-            is_refused: true,
         }
     );
 }
@@ -1077,7 +1068,6 @@ async fn transport_error_holds_snapshot_while_marker_present() {
             blocked_until_connected: false,
             own: None,
             failed: None,
-            is_refused: false,
         },
         "marker present => transport error holds the last snapshot"
     );
@@ -2120,7 +2110,7 @@ async fn an_unblock_that_reaches_nobody_holds_nothing_up() {
     let later = link.asks().ask(Ask::Connect);
     assert!(poll_once(Box::pin(later.earlier_over()).as_mut()).is_pending());
 
-    let answer = link.unblock(&unblock).await;
+    let answer = link.unblock(&unblock.request().unwrap()).await;
     drop(unblock);
 
     assert!(matches!(answer, Err(ClientError::Connection(_))), "{answer:?}");
@@ -2165,7 +2155,7 @@ async fn an_unblock_commits_only_its_success() {
                 Outcome::PermissionDenied => ProxySnapshot {
                     seq: 2,
                     lockdown: LockdownSetting::Open,
-                    is_refused: true,
+                    bridge: BridgeState::AnsweredWhileRefused(ConnectionState::Connected),
                     ..s0
                 },
                 _ if outcome.is_not_carried_out() => s0,
@@ -2228,7 +2218,7 @@ async fn a_change_of_lockdown_commits_only_its_success() {
                     },
                     (Outcome::PermissionDenied, _) => ProxySnapshot {
                         lockdown: LockdownSetting::Open,
-                        is_refused: true,
+                        bridge: BridgeState::AnsweredWhileRefused(ConnectionState::Connected),
                         ..s0
                     },
                     _ if outcome.is_not_carried_out() => s0,
@@ -2269,17 +2259,47 @@ fn an_answer_to_a_request_from_before_a_refusal_brings_back_nothing_that_it_ende
         assert!(link.record(kind, sent, &answer, None).is_none(), "{kind:?}");
 
         let snap = link.cell().snapshot();
-        assert_eq!((snap.is_refused, snap.lockdown.shown()), (true, None), "{kind:?}");
+        assert_eq!(
+            (snap.bridge.answers_this_account(), snap.lockdown.shown()),
+            (false, None),
+            "{kind:?}"
+        );
 
         // A request from after it does.
         record_status(&link, Ok(status()));
         let snap = link.cell().snapshot();
         assert_eq!(
-            (snap.is_refused, snap.lockdown.shown()),
-            (false, Some(false)),
+            (snap.bridge.answers_this_account(), snap.lockdown.shown()),
+            (true, Some(false)),
             "{kind:?}"
         );
     }
+}
+
+/// The service publishes a line for each Disconnect, and names on the answer the one before it and the one it is making.
+/// This account is never refused, so none is ever read.
+#[skuld::test]
+async fn the_app_forgets_the_editions_that_can_no_longer_be_read() {
+    use hole_common::protocol::{EmptyResponse, ROUTE_STOP, SUPERSEDED_HEADER};
+    let path = test_socket_path("editions");
+    let count = Arc::new(AtomicUsize::new(0));
+    let stop = move || {
+        let now = count.fetch_add(1, Ordering::SeqCst);
+        async move {
+            (
+                [(SUPERSEDED_HEADER, format!("e{now},e{}", now + 1))],
+                Json(EmptyResponse {}),
+            )
+        }
+    };
+    let router = axum::Router::new().route(ROUTE_STOP, axum::routing::post(stop));
+    let _bridge = serve_router(&path, router).await;
+    let link = test_link(path, noop_hook());
+    for _ in 0..5 {
+        link.stop(&[]).await.unwrap();
+    }
+    let kept = link.seen.lock().unwrap().superseded.len();
+    assert_eq!(kept, 2);
 }
 
 /// The bridge reads its state for a Status, and answers a change of the kill switch before that Status arrives. The Status
@@ -2578,7 +2598,6 @@ async fn untracked_requests_never_commit() {
             blocked_until_connected: false,
             own: None,
             failed: None,
-            is_refused: false,
         }
     );
 }
@@ -4094,7 +4113,6 @@ fn before() -> ProxySnapshot {
         blocked_until_connected: true,
         own: None,
         failed: None,
-        is_refused: false,
     }
 }
 
@@ -4247,8 +4265,11 @@ async fn every_exchange_outcome_commits_only_what_the_bridge_said() {
                 let expected = match result {
                     Err(ClientError::PermissionDenied) => ProxySnapshot {
                         seq: expected.seq + 1,
+                        bridge: match expected.bridge {
+                            BridgeState::Answered(told) => BridgeState::AnsweredWhileRefused(told),
+                            other => other,
+                        },
                         lockdown: LockdownSetting::Open,
-                        is_refused: true,
                         ..expected
                     },
                     _ => expected,
@@ -4333,6 +4354,48 @@ async fn a_reply_the_app_cannot_read_says_nothing_of_the_host() {
         );
         assert_eq!(link.cell().snapshot(), expected, "{name}");
         assert_eq!(asked.load(Ordering::SeqCst), 0, "{name}");
+    }
+}
+
+fn published(edition: &str) -> Publication {
+    Publication {
+        status: PublicStatus {
+            connection: PublicConnection::Connected,
+            block: PublicBlock::On,
+        },
+        edition: edition.parse().unwrap(),
+    }
+}
+
+/// The answers of two Disconnects come back in the other order. The one that was sent before the other was taken note of
+/// does not name what the other does.
+#[skuld::test]
+fn an_older_answer_does_not_make_the_app_forget_what_a_newer_one_names() {
+    let link = test_link(test_socket_path("answers-crossed"), noop_hook());
+    let older = link.begin(ReqKind::Stop);
+    let newer = link.begin(ReqKind::Stop);
+    let named = |names: [&str; 2]| names.map(|name| name.parse().unwrap()).to_vec();
+    link.supersede(newer, named(["middle", "new"]));
+    link.supersede(older, named(["old", "middle"]));
+    link.record(ReqKind::Stop, older, &Ok(BridgeResponse::Ack), None);
+
+    let refused = link.record(
+        ReqKind::Status,
+        link.begin(ReqKind::Status),
+        &Err(ClientError::PermissionDenied),
+        None,
+    );
+    link.finish_refused(refused.unwrap().exchange, Some(published("new")));
+
+    assert_eq!(link.cell().snapshot().bridge.status_text(), "Disconnected");
+}
+
+/// What the installed service publishes says nothing of a bridge that is started by hand.
+#[skuld::test]
+fn the_public_status_is_read_only_for_the_installed_service() {
+    for (externally_supervised, expected) in [(false, Some(published("e"))), (true, None)] {
+        let read = public_status_reader(externally_supervised, Arc::new(|| Some(published("e"))));
+        assert_eq!(read(), expected, "externally supervised: {externally_supervised}");
     }
 }
 

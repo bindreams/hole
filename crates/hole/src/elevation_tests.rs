@@ -217,11 +217,18 @@ fn failure(kind: SendFailureKind) -> SendFailure {
 #[skuld::test]
 fn a_run_ends_as_its_helper_reports() {
     use HelperEnd::{Declined, Failed, NotStarted, Succeeded, Unknown};
+    fn named() -> Vec<hole_common::edition::Edition> {
+        vec!["a".parse().unwrap(), "b".parse().unwrap()]
+    }
     let answered = || {
         Ok(Report::Answered {
             reply: StopReply::Stopped,
-            superseded: Vec::new(),
+            superseded: named(),
         })
+    };
+    let stopped = || ElevationResult::Answered {
+        reply: StopReply::Stopped,
+        superseded: named(),
     };
     let failed = || Ok(Report::Failed(failure(SendFailureKind::Unanswered)));
     let withdrawn = || Ok(Report::Withdrawn);
@@ -229,15 +236,15 @@ fn a_run_ends_as_its_helper_reports() {
     let told = ElevationResult::Failed(failure(SendFailureKind::Unanswered));
     type Left = fn() -> io::Result<Report<StopReply>>;
     let cases: [(_, Left, _); 14] = [
-        (Succeeded, answered, with_reply(StopReply::Stopped)),
-        (Failed, answered, with_reply(StopReply::Stopped)),
+        (Succeeded, answered, stopped()),
+        (Failed, answered, stopped()),
         (Succeeded, failed, told.clone()),
         (Failed, failed, told),
         (Succeeded, withdrawn, ElevationResult::Withdrawn),
         (Failed, withdrawn, ElevationResult::GrantFailed),
         (Succeeded, unreadable, ElevationResult::Silent),
         (Failed, unreadable, ElevationResult::Silent),
-        (Unknown, answered, with_reply(StopReply::Stopped)),
+        (Unknown, answered, stopped()),
         (
             Unknown,
             failed,

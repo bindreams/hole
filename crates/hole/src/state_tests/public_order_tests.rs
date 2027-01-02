@@ -1,6 +1,6 @@
 //! Every order of what an account without access hears of the bridge: the refusals of its own requests, what the
-//! service publishes for every account, and the answers that an elevated run of Hole brings back. Each ends with a
-//! bridge that is gone or silent.
+//! service publishes for every account, and the answers that an elevated run of Hole brings back. After each the bridge
+//! is gone or silent, and then refuses the account again.
 //!
 //! The rule is the order in which things became so at the bridge. Nothing that was so before an answer that the app has
 //! is shown after it, and a whole reading after everything else shows the newest.
@@ -13,7 +13,7 @@ const CHECKING: &str = "Checking status...";
 const NO_ACCESS: &str = "No access to the bridge";
 const LOCKDOWN_UNKNOWN: &str = "Lockdown: Unknown";
 
-/// What the service publishes: this, or no more.
+/// A published status, or `None` once nothing current is published.
 type Line = Option<PublicStatus>;
 
 const LINES: [Line; 4] = [
@@ -126,7 +126,7 @@ impl Elevated {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Step {
-    /// The service begins to read what it publishes as the second line.
+    /// The service begins to make the second line: it reads the state that it will publish.
     Made,
     /// The service publishes this one of the lines.
     Published(usize),
@@ -209,7 +209,7 @@ impl Case<'_> {
         };
         let mut place: Option<Publication> = None;
         let mut being_made: Option<Publication> = None;
-        let (mut unreached, mut read, mut connect) = (None, None, None);
+        let (mut unreached, mut read, mut sent, mut connect) = (None, None, None, None);
         // Once the answer is there, what may be shown.
         let mut allowed: Option<(Vec<&'static str>, Vec<bool>)> = None;
         // What the answer names.
@@ -237,21 +237,25 @@ impl Case<'_> {
                     let read = read.take().unwrap();
                     let is_empty = read.is_none();
                     link.finish_refused(exchange, read);
-                    if is_empty && kept.is_some() && shown().0 == NO_ACCESS {
+                    let is_nothing_kept = kept.is_some_and(|(text, _)| text == CHECKING);
+                    if (is_empty || is_nothing_kept) && kept.is_some() && shown().0 == NO_ACCESS {
                         kept = Some(shown());
                     }
                 }
                 Step::Sent if self.elevated.is_connect() => {
                     let mut asked = link.asks().ask(Ask::Connect);
                     asked.let_out().unwrap();
-                    connect = Some((asked, link.begin_elevated_run()));
+                    let began = link.begin_elevated_run();
+                    sent = Some(began);
+                    connect = Some((asked, began));
                 }
-                Step::Sent => {}
+                Step::Sent => sent = Some(link.begin_elevated_run()),
                 Step::Answered => {
                     // Beside what its own Connect shows.
                     let before = link.cell().snapshot().bridge;
                     named.extend(place.iter().chain(&being_made).cloned());
-                    link.supersede(named.iter().map(|named| named.edition.clone()).collect());
+                    let editions = named.iter().map(|named| named.edition.clone()).collect();
+                    link.supersede(sent.take().unwrap(), editions);
                     match connect.take() {
                         Some((mut asked, began)) => {
                             let answer = self.elevated.start_answer();
@@ -271,9 +275,9 @@ impl Case<'_> {
                         (_, Some(text)) => (vec![text], vec![false, true]),
                         (_, None) => (stays, vec![false, true]),
                     };
-                    // Nothing is published from before it.
+                    // Nothing is published from before it, or it tells nothing that a refusal could leave.
                     let mut now = (text, unblock);
-                    if place.is_none() {
+                    if place.is_none() || shown().0 == CHECKING {
                         now.0.push(NO_ACCESS);
                         now.1.push(false);
                     }
@@ -324,7 +328,26 @@ impl Case<'_> {
             }
         }
         let menu = (tray.menu)(&link.cell().snapshot());
-        (!menu.offers_unblock() || menu.lockdown.0 != LOCKDOWN_UNKNOWN).then(|| format!("once it is gone, {menu:?}"))
+        if !menu.offers_unblock() || menu.lockdown.0 != LOCKDOWN_UNKNOWN {
+            return Some(format!("once it is gone, {menu:?}"));
+        }
+
+        // The bridge is back. That ends what was shown of it, and the answer before that is no longer there to be kept.
+        let back = match is_named {
+            true => NO_ACCESS,
+            false => shown_of(place.as_ref().map(|published| published.status)).0,
+        };
+        for poll in ["first", "second"] {
+            let refused = link.record(ReqKind::Status, begin(ReqKind::Status), &refused(), None);
+            link.finish_refused(refused.unwrap().exchange, place.clone());
+            if shown().0 != back {
+                return Some(format!(
+                    "{:?} is shown at the {poll} refusal after that, not {back:?}",
+                    shown()
+                ));
+            }
+        }
+        None
     }
 }
 
@@ -350,14 +373,14 @@ pub(crate) fn a_refused_account(tray: &Tray) {
     };
     for told in [None, Some(ConnectionState::Connected)] {
         for first in LINES {
-            for second in LINES {
+            for (shift, second) in LINES.into_iter().enumerate() {
                 for elevated in Elevated::EVERY {
                     // Before its answer, only a Connect shows.
                     let orders = orders
                         .iter()
                         .filter(|steps| elevated.is_connect() || is_sent_late(steps));
-                    // Each fate comes after many of the orders.
-                    for (steps, fate) in orders.zip(FATES.iter().copied().cycle()) {
+                    // With the second lines, each order meets every fate.
+                    for (steps, fate) in orders.zip(FATES.into_iter().cycle().skip(shift)) {
                         let case = Case {
                             told,
                             lines: [first, second],

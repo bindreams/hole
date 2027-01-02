@@ -32,7 +32,7 @@ vi.mock("./toast", () => ({ showToast }));
 const snapshot = (seq: number, state: ConnectionState, rest: Partial<Snapshot> = {}): Snapshot => {
   const common = {
     seq,
-    bridge_answers: true,
+    bridge_answers: state !== "silent" && state !== "checking",
     breakdown: null,
     disconnect_lifts_block: false,
     may_still_run: false,
@@ -116,10 +116,11 @@ describe("what is shown", () => {
     ["stopped", null, "Disconnected", "start_proxy", true],
     ["stopped", "No access to the bridge", "No access to the bridge", "start_proxy", false],
   ] as const)("to an account without access: %s, %s", async (state, bridge_notice, text, command, offersDisconnect) => {
-    const says = await dashboard(snapshot(1, state, { bridge_notice }));
+    const refused = { bridge_answers: false, bridge_notice };
+    const says = await dashboard(snapshot(1, state, refused));
     expect([word(), el("disconnect-btn").hidden]).toEqual([text, true]);
     // The app tells of no block while nothing is published.
-    says(snapshot(2, state, { bridge_notice, disconnect_lifts_block: bridge_notice === null }));
+    says(snapshot(2, state, { ...refused, disconnect_lifts_block: bridge_notice === null }));
     expect([word(), el("disconnect-btn").hidden]).toEqual([text, !offersDisconnect]);
     power();
     await idle();

@@ -277,10 +277,9 @@ enum UnblockProblem {
     NoAnswerYet,
     /// The bridge could not be reached, or its answer could not be used.
     Unreachable,
-    /// An administrator was asked, and Hole does not know that the elevated helper has done it.
-    NotReported,
-    /// This account may not connect to the bridge, and no administrator has allowed it. Holds what the person is told.
-    NotAllowed(String),
+    /// The bridge refuses this account, and no answer has come through an administrator, as `why` says. `is_news`: see
+    /// [`is_news_after_the_advice`](Self::is_news_after_the_advice).
+    NotElevated { why: String, is_news: bool },
     /// The bridge's own words for what it could not do.
     Failed(String),
 }
@@ -288,10 +287,11 @@ enum UnblockProblem {
 impl UnblockProblem {
     fn message(&self) -> String {
         match self {
-            Self::NoAnswerYet => unblock_advice("Hole has not answered"),
-            Self::Unreachable => unblock_advice("Hole's background service could not be reached"),
-            Self::NotReported => unblock_advice("Hole's elevated helper did not report that it was done"),
-            Self::NotAllowed(message) => message.clone(),
+            Self::NoAnswerYet => unblock_advice("Hole has not answered, so the network may still be blocked."),
+            Self::Unreachable => {
+                unblock_advice("Hole's background service could not be reached, so the network may still be blocked.")
+            }
+            Self::NotElevated { why, .. } => unblock_advice(&format!("{why}\n\nThe network may still be blocked.")),
             Self::Failed(message) => message.clone(),
         }
     }
@@ -301,8 +301,7 @@ impl UnblockProblem {
         match self {
             Self::NoAnswerYet => false,
             Self::Unreachable => false,
-            Self::NotReported => false,
-            Self::NotAllowed(_) => true,
+            Self::NotElevated { is_news, .. } => *is_news,
             Self::Failed(_) => true,
         }
     }
@@ -316,7 +315,7 @@ impl UnblockProblem {
 fn unblock_advice(what: &str) -> String {
     let by_hand = crate::platform::unlock_by_hand();
     format!(
-        "{what}, so the network may still be blocked.\n\n\
+        "{what}\n\n\
          1. If an uninstall, a repair or an update of Hole is in progress, let it finish. Then choose Unblock Network \
          again.\n\
          2. If none is in progress, or it does not finish, write down the commands of step 3, because a restart closes \
@@ -338,6 +337,10 @@ async fn unblock_telling<F: std::future::Future<Output = ()>>(
     elevate: impl AsyncFnOnce(ElevatedUnblock<'_>) -> ElevationResult<UnblockReply>,
     tell: impl Fn(String, Message),
 ) {
+    let Some(request) = asked.request() else {
+        info!("tray: unblock was clicked as the app went");
+        return;
+    };
     let advised = std::sync::atomic::AtomicBool::new(false);
     let advise = async || {
         if advised.load(std::sync::atomic::Ordering::Relaxed) {
@@ -348,12 +351,13 @@ async fn unblock_telling<F: std::future::Future<Output = ()>>(
         tell(UnblockProblem::NoAnswerYet.message(), asked.unanswered());
         advised.store(true, std::sync::atomic::Ordering::Relaxed);
     };
-    let outcome = match crate::state::tell_while_unanswered(link.unblock(&asked), advise()).await {
+    let outcome = match crate::state::tell_while_unanswered(link.unblock(&request), advise()).await {
         Err(ClientError::PermissionDenied) => match decide_elevation(externally_supervised, Prompts::Allowed, true) {
             ElevationDecision::Elevate => {
+                let began = link.begin_elevated_run();
                 let helper_runs = tokio::sync::Notify::new();
                 let unblock = ElevatedUnblock {
-                    asked: &asked,
+                    request: &request,
                     helper_runs: &helper_runs,
                 };
                 let advise = async {
@@ -362,10 +366,11 @@ async fn unblock_telling<F: std::future::Future<Output = ()>>(
                 };
                 settle_elevated_unblock(
                     link,
+                    began,
                     crate::state::tell_while_unanswered(elevate(unblock), advise).await,
                 )
             }
-            ElevationDecision::Decline(text) => Err(UnblockProblem::NotAllowed(text)),
+            ElevationDecision::Decline(why) => Err(UnblockProblem::NotElevated { why, is_news: true }),
         },
         answer => unblock_outcome(&answer),
     };
@@ -381,26 +386,18 @@ async fn unblock_telling<F: std::future::Future<Output = ()>>(
 }
 
 /// The outcome of an Unblock that an elevated run has sent, as [`settle_elevated_run`] has that of the others.
-fn settle_elevated_unblock(link: &BridgeLink, run: ElevationResult<UnblockReply>) -> Result<(), UnblockProblem> {
-    match run {
-        ElevationResult::Answered { reply, superseded } => {
-            link.supersede(superseded);
+fn settle_elevated_unblock(
+    link: &BridgeLink,
+    began: ExchangeStart,
+    run: ElevationResult<UnblockReply>,
+) -> Result<(), UnblockProblem> {
+    match reply_of_elevated_run(link, began, run) {
+        Ok(reply) => {
             link.unblock_answered_to_elevated_run(reply.clone().into_response());
             unblock_outcome(&Ok(reply.into_response()))
         }
-        ElevationResult::Failed(failure) => {
-            error!(
-                ?failure,
-                "tray: the bridge gave the elevated helper no answer to an unblock"
-            );
-            Err(UnblockProblem::Unreachable)
-        }
-        ElevationResult::Cancelled => Err(UnblockProblem::NotAllowed(ELEVATION_CANCELLED.to_owned())),
-        ElevationResult::Silent => Err(UnblockProblem::NotReported),
-        ElevationResult::GrantFailed => Err(UnblockProblem::NotReported),
-        ElevationResult::LaunchFailure => Err(UnblockProblem::NotReported),
-        // Nothing takes an Unblock back, so this would be a helper that did not do it.
-        ElevationResult::Withdrawn => Err(UnblockProblem::NotReported),
+        Err(NoReply::Failed { why, is_news }) => Err(UnblockProblem::NotElevated { why, is_news }),
+        Err(NoReply::TakenBack) => unreachable!("nothing takes an Unblock back"),
     }
 }
 
@@ -437,10 +434,6 @@ fn unblock_outcome(response: &Result<BridgeResponse, ClientError>) -> Result<(),
         Ok(BridgeResponse::Error { message }) => {
             error!(%message, "tray: unblock reported a failure");
             Err(UnblockProblem::Failed(message.clone()))
-        }
-        Err(ClientError::WithdrawnUnsent) => {
-            info!("tray: unblock was clicked as the app went");
-            Ok(())
         }
         Err(e) => {
             error!(
@@ -882,30 +875,51 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
     }
 }
 
-/// What the person is told after an [`ElevationResult::Cancelled`].
-const ELEVATION_CANCELLED: &str = "Elevation was cancelled.";
+/// Why an elevated run of Hole brought no reply of the bridge.
+enum NoReply {
+    /// The request was taken back.
+    TakenBack,
+    Failed {
+        /// What the person is told.
+        why: String,
+        /// Whether it says more than that no answer has come.
+        is_news: bool,
+    },
+}
 
-/// The outcome of an elevated run. This app's own connections saw none of it, so `settle` commits what the bridge
-/// answered. Each failure is told as what it was: only a run that the person declined was cancelled.
+/// The bridge's reply that an elevated `run` brought, or why there is none: each failure is told as what it was. `began`:
+/// see [`BridgeLink::begin_elevated_run`]. The caller commits the reply, since this app's own connections saw none of it.
+fn reply_of_elevated_run<R>(link: &BridgeLink, began: ExchangeStart, run: ElevationResult<R>) -> Result<R, NoReply> {
+    let (why, is_news) = match run {
+        ElevationResult::Answered { reply, superseded } => {
+            link.supersede(began, superseded);
+            return Ok(reply);
+        }
+        ElevationResult::Withdrawn => return Err(NoReply::TakenBack),
+        ElevationResult::Failed(failure) => {
+            error!(?failure, "the bridge gave the elevated helper no answer");
+            (send_failed_text(failure.detail), false)
+        }
+        ElevationResult::Silent => (crate::elevation::SILENT_MESSAGE.into(), false),
+        ElevationResult::Cancelled => ("Elevation was cancelled.".into(), true),
+        ElevationResult::GrantFailed => (crate::elevation::GRANT_FAILED_MESSAGE.into(), true),
+        ElevationResult::LaunchFailure => (crate::elevation::LAUNCH_FAILURE_MESSAGE.into(), true),
+    };
+    Err(NoReply::Failed { why, is_news })
+}
+
+/// The outcome of the elevated run of a Connect or a Disconnect. `settle` commits the reply. See
+/// [`reply_of_elevated_run`].
 fn settle_elevated_run<R>(
     link: &BridgeLink,
+    began: ExchangeStart,
     run: ElevationResult<R>,
     settle: impl FnOnce(R) -> ToggleResult,
 ) -> ToggleResult {
-    match run {
-        ElevationResult::Answered { reply, superseded } => {
-            link.supersede(superseded);
-            settle(reply)
-        }
-        ElevationResult::Failed(failure) => {
-            error!(?failure, "the bridge gave the elevated helper no answer");
-            Err(send_failed_text(failure.detail))
-        }
-        ElevationResult::Silent => Err(crate::elevation::SILENT_MESSAGE.into()),
-        ElevationResult::Cancelled => Err(ELEVATION_CANCELLED.into()),
-        ElevationResult::Withdrawn => Ok(ToggleOutcome::Cancelled),
-        ElevationResult::GrantFailed => Err(crate::elevation::GRANT_FAILED_MESSAGE.into()),
-        ElevationResult::LaunchFailure => Err(crate::elevation::LAUNCH_FAILURE_MESSAGE.into()),
+    match reply_of_elevated_run(link, began, run) {
+        Ok(reply) => settle(reply),
+        Err(NoReply::TakenBack) => Ok(ToggleOutcome::Cancelled),
+        Err(NoReply::Failed { why, .. }) => Err(why),
     }
 }
 
@@ -1123,7 +1137,7 @@ async fn carry_out_connect(
             ElevationDecision::Elevate => {
                 let began = link.begin_elevated_run();
                 let run = elevate(ElevatedStart(asked)).await;
-                settle_elevated_run(link, run, |reply| {
+                settle_elevated_run(link, began, run, |reply| {
                     settle_elevated_start(link, began, asked, reply, recheck)
                 })
             }
@@ -1168,8 +1182,9 @@ async fn carry_out_disconnect(
         }
         StartDecision::NeedsElevation => match decide_elevation(externally_supervised, prompts, true) {
             ElevationDecision::Elevate => {
+                let began = link.begin_elevated_run();
                 let run = elevate(ElevatedStop(open)).await;
-                settle_elevated_run(link, run, |reply| settle_elevated_stop(link, reply, recheck))
+                settle_elevated_run(link, began, run, |reply| settle_elevated_stop(link, reply, recheck))
             }
             ElevationDecision::Decline(msg) => Err(msg),
         },

@@ -21,7 +21,7 @@
 
 pub mod report;
 
-use crate::asked::{Asked, AskedChange, AskedUnblock, OpenDisconnect, SendEnd, Ticket, Withdrawn};
+use crate::asked::{Asked, AskedChange, OpenDisconnect, SendEnd, Ticket, Withdrawn};
 use crate::bridge_client::SendFailureKind;
 use crate::bridge_state::PERMISSION_REQUIRED;
 use crate::handover::Handover;
@@ -29,7 +29,7 @@ use crate::questions::{Panicked, QuestionTurn, Questions};
 use crate::setup;
 use crate::state::AppState;
 use hole_common::edition::Edition;
-use hole_common::protocol::{BridgeRequest, PlainRequest};
+use hole_common::protocol::{BridgeRequest, PlainRequest, UnblockRequest};
 use hole_common::settings::SettingsChange;
 use report::{ChangeReply, Reply, Report, SendFailure, StartReply, StopReply, UnblockReply};
 use std::future::Future;
@@ -131,7 +131,8 @@ impl ElevationRequest for ElevatedChange {
 /// The Unblock asked for. It is the way out, so nothing takes it back.
 #[derive(Debug)]
 pub struct ElevatedUnblock<'a> {
-    pub asked: &'a AskedUnblock,
+    /// The one that the bridge refused.
+    pub request: &'a UnblockRequest,
     /// Notified once the request no longer waits for the person.
     pub helper_runs: &'a Notify,
 }
@@ -140,7 +141,7 @@ impl ElevationRequest for ElevatedUnblock<'_> {
     type Reply = UnblockReply;
 
     fn request(&self) -> BridgeRequest {
-        self.asked.request().expect("the bridge has refused it, so it was sent")
+        self.request.clone().into()
     }
 
     fn ticket(&self) -> Option<&Ticket> {

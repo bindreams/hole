@@ -110,7 +110,7 @@ fn send_status_request_receives_response() {
         let _mock = spawn_mock_bridge(&path).await;
 
         let mut client = BridgeClient::connect(&path).await.unwrap();
-        let resp = client.send(BridgeRequest::Status).await.unwrap();
+        let resp = client.send(BridgeRequest::Status).await.answer.unwrap();
 
         assert_eq!(
             resp,
@@ -161,7 +161,7 @@ fn the_status_carries_the_revision_the_bridge_sent() {
         let _bridge = serve_one(listener, stamp_version(router));
 
         let mut client = BridgeClient::connect(&path).await.unwrap();
-        let got = client.send(BridgeRequest::Status).await.unwrap();
+        let got = client.send(BridgeRequest::Status).await.answer.unwrap();
 
         assert!(
             matches!(&got, BridgeResponse::Status { settings_revision, .. } if *settings_revision == sent),
@@ -206,6 +206,7 @@ fn send_start_receives_ack() {
                 })),
             })
             .await
+            .answer
             .unwrap();
         assert_eq!(resp, BridgeResponse::Ack);
     });
@@ -219,12 +220,13 @@ fn multiple_requests_on_same_client() {
 
         let mut client = BridgeClient::connect(&path).await.unwrap();
 
-        let r1 = client.send(BridgeRequest::Status).await.unwrap();
+        let r1 = client.send(BridgeRequest::Status).await.answer.unwrap();
         assert!(matches!(r1, BridgeResponse::Status { .. }));
 
         let r2 = client
             .send(BridgeRequest::Stop { supersedes: Vec::new() })
             .await
+            .answer
             .unwrap();
         assert_eq!(r2, BridgeResponse::Ack);
     });
@@ -286,7 +288,7 @@ fn a_connection_closed_before_the_answer_is_a_transport_error() {
             drop(stream);
         });
         let mut client = BridgeClient::connect(&path).await.unwrap();
-        let result = client.send(BridgeRequest::Status).await;
+        let result = client.send(BridgeRequest::Status).await.answer;
         assert!(matches!(result, Err(ClientError::Transport(_))), "got {result:?}");
     });
 }
@@ -308,7 +310,7 @@ fn a_request_on_a_connection_the_bridge_closed_is_not_sent() {
         let mut client = BridgeClient::connect(&path).await.unwrap();
         // The client's end has closed too: nothing it sends from now on can reach the bridge.
         assert_eq!(closed_rx.await.unwrap(), b"");
-        let result = client.send(BridgeRequest::Status).await;
+        let result = client.send(BridgeRequest::Status).await.answer;
         assert!(matches!(result, Err(ClientError::Closed(_))), "got {result:?}");
     });
 }
@@ -325,7 +327,7 @@ fn a_status_body_over_the_limit_is_an_unusable_reply() {
         ));
         let _m = serve_one(listener, router);
         let mut client = BridgeClient::connect(&path).await.unwrap();
-        let result = client.send(BridgeRequest::Status).await;
+        let result = client.send(BridgeRequest::Status).await.answer;
         assert!(
             matches!(result, Err(ClientError::UnusableReply(ReplyError::OverLimit(_)))),
             "got {result:?}"
@@ -350,7 +352,7 @@ fn a_status_body_cut_off_by_a_closed_connection_is_a_transport_error() {
             drop(stream);
         });
         let mut client = BridgeClient::connect(&path).await.unwrap();
-        let result = client.send(BridgeRequest::Status).await;
+        let result = client.send(BridgeRequest::Status).await.answer;
         assert!(matches!(result, Err(ClientError::Transport(_))), "got {result:?}");
     });
 }
@@ -415,12 +417,14 @@ fn start_and_set_lockdown_send_attempt_id_header() {
                 attempt_id: "id-123".parse().unwrap(),
             })
             .await
+            .answer
             .unwrap();
         client
             .send(BridgeRequest::LockdownOn {
                 attempt_id: "id-456".parse().unwrap(),
             })
             .await
+            .answer
             .unwrap();
 
         drop(client);
@@ -452,7 +456,8 @@ fn lockdown_on_that_the_bridge_refuses_after_an_unblock_is_withdrawn() {
             .send(BridgeRequest::LockdownOn {
                 attempt_id: "a".parse().unwrap(),
             })
-            .await;
+            .await
+            .answer;
 
         assert!(matches!(answer, Err(ClientError::Withdrawn)), "{answer:?}");
     });
@@ -561,6 +566,7 @@ fn start_500_maps_to_typed_start_failed() {
                 })),
             })
             .await
+            .answer
             .unwrap();
         match resp {
             BridgeResponse::StartFailed(FailedStart {
@@ -584,7 +590,7 @@ fn send_metrics_returns_response() {
         let _mock = spawn_mock_bridge(&path).await;
 
         let mut client = BridgeClient::connect(&path).await.unwrap();
-        let resp = client.send(BridgeRequest::Metrics).await.unwrap();
+        let resp = client.send(BridgeRequest::Metrics).await.answer.unwrap();
 
         assert_eq!(
             resp,
@@ -666,7 +672,7 @@ fn matching_version_is_ok() {
         let _m = spawn_status_mock(&path, Some("7.0.0")).await;
         let mut c = BridgeClient::connect_with_version(&path, "7.0.0").await.unwrap();
         assert!(matches!(
-            c.send(BridgeRequest::Status).await,
+            c.send(BridgeRequest::Status).await.answer,
             Ok(BridgeResponse::Status { .. })
         ));
     });
@@ -679,7 +685,7 @@ fn mismatching_version_is_version_mismatch() {
         let _m = spawn_status_mock(&path, Some("6.0.0")).await;
         let mut c = BridgeClient::connect_with_version(&path, "7.0.0").await.unwrap();
         assert!(matches!(
-            c.send(BridgeRequest::Status).await,
+            c.send(BridgeRequest::Status).await.answer,
             Err(ClientError::VersionMismatch { .. })
         ));
     });
@@ -692,7 +698,7 @@ fn absent_version_header_is_version_mismatch() {
         let _m = spawn_status_mock(&path, None).await; // old bridge: no header
         let mut c = BridgeClient::connect_with_version(&path, "7.0.0").await.unwrap();
         assert!(matches!(
-            c.send(BridgeRequest::Status).await,
+            c.send(BridgeRequest::Status).await.answer,
             Err(ClientError::VersionMismatch { .. })
         ));
     });
@@ -726,7 +732,7 @@ fn a_version_skewed_response_is_rejected_before_its_body_is_parsed() {
         let mut c = BridgeClient::connect_with_version(&path, "7.0.0").await.unwrap();
         assert!(
             matches!(
-                c.send(BridgeRequest::Status).await,
+                c.send(BridgeRequest::Status).await.answer,
                 Err(ClientError::VersionMismatch { .. })
             ),
             "a version-mismatched reply must be rejected before its body is decoded, even when the body is \
@@ -738,7 +744,7 @@ fn a_version_skewed_response_is_rejected_before_its_body_is_parsed() {
 // The editions of the public status ===================================================================================
 
 #[skuld::test]
-fn the_last_answer_names_what_it_supersedes() {
+fn an_answer_names_what_it_supersedes() {
     // (the header, the editions, how many warnings)
     let table: [(Option<&'static str>, &[&str], usize); 5] = [
         (Some("a,b"), &["a", "b"], 0),
@@ -765,12 +771,14 @@ fn the_last_answer_names_what_it_supersedes() {
                 let mut client = BridgeClient::connect(&path).await.unwrap();
 
                 let stop = BridgeRequest::Stop { supersedes: Vec::new() };
-                client.send(stop).await.unwrap();
-                assert_eq!(client.superseded(), expected, "{header:?}");
+                let reply = client.send(stop).await;
+                reply.answer.unwrap();
+                assert_eq!(reply.superseded, expected, "{header:?}");
 
                 let unblock = BridgeRequest::Unblock { supersedes: Vec::new() };
-                client.send(unblock).await.unwrap();
-                assert_eq!(client.superseded(), [], "the answer after {header:?}");
+                let reply = client.send(unblock).await;
+                reply.answer.unwrap();
+                assert_eq!(reply.superseded, [], "the answer after {header:?}");
             })
         });
         assert_eq!(log.matches("WARN").count(), warnings, "{header:?}: {log}");
@@ -832,7 +840,7 @@ async fn update_against_status(
 ) -> Result<BridgeResponse, ClientError> {
     let _mock = spawn_route_error_bridge(path, hole_common::protocol::ROUTE_UPDATE_APPLY, status, message).await;
     let mut client = BridgeClient::connect(path).await.unwrap();
-    client.send(an_update()).await
+    client.send(an_update()).await.answer
 }
 
 fn an_update() -> BridgeRequest {
@@ -855,7 +863,7 @@ async fn stop_against_status(
 ) -> Result<BridgeResponse, ClientError> {
     let _mock = spawn_route_error_bridge(path, hole_common::protocol::ROUTE_STOP, status, message).await;
     let mut client = BridgeClient::connect(path).await.unwrap();
-    client.send(BridgeRequest::Stop { supersedes: Vec::new() }).await
+    client.send(BridgeRequest::Stop { supersedes: Vec::new() }).await.answer
 }
 
 /// Drive POST /v1/unblock against a mock — `Unblock` has no bespoke error
@@ -868,7 +876,10 @@ async fn unblock_against_status(
 ) -> Result<BridgeResponse, ClientError> {
     let _mock = spawn_route_error_bridge(path, hole_common::protocol::ROUTE_UNBLOCK, status, message).await;
     let mut client = BridgeClient::connect(path).await.unwrap();
-    client.send(BridgeRequest::Unblock { supersedes: Vec::new() }).await
+    client
+        .send(BridgeRequest::Unblock { supersedes: Vec::new() })
+        .await
+        .answer
 }
 
 #[skuld::test]
@@ -950,7 +961,7 @@ async fn answered_412(path: &std::path::Path, body: &'static str) -> Result<Brid
     let router = axum::Router::new().route(hole_common::protocol::ROUTE_UPDATE_APPLY, route);
     let _mock = serve_one(listener, stamp_version(router));
     let mut client = BridgeClient::connect(path).await.unwrap();
-    client.send(an_update()).await
+    client.send(an_update()).await.answer
 }
 
 #[skuld::test]
@@ -1063,6 +1074,7 @@ fn a_stop_that_left_something_answers_with_what_it_left() {
             client
                 .send(BridgeRequest::Stop { supersedes: Vec::new() })
                 .await
+                .answer
                 .unwrap(),
             BridgeResponse::StopFailed(StopError::Incomplete {
                 left: vec![Leftover::Routes, Leftover::Cover]
@@ -1175,7 +1187,7 @@ async fn settings_against(
     };
     let router = stamp_version(axum::Router::new().route(hole_common::protocol::ROUTE_SETTINGS, method));
     let _bridge = serve_one(listener, router);
-    BridgeClient::connect(path).await.unwrap().send(request).await
+    BridgeClient::connect(path).await.unwrap().send(request).await.answer
 }
 
 fn a_change() -> BridgeRequest {
@@ -1237,7 +1249,7 @@ async fn refresh_access_against_status(
 ) -> Result<BridgeResponse, ClientError> {
     let _mock = spawn_route_error_bridge(path, hole_common::protocol::ROUTE_REFRESH_ACCESS, status, message).await;
     let mut client = BridgeClient::connect(path).await.unwrap();
-    client.send(BridgeRequest::RefreshAccess).await
+    client.send(BridgeRequest::RefreshAccess).await.answer
 }
 
 #[skuld::test]
@@ -1294,6 +1306,7 @@ async fn start_raw(
         attempt_id: "a".parse().unwrap(),
     })
     .await
+    .answer
 }
 
 #[skuld::test]
@@ -1402,7 +1415,7 @@ fn send_diagnostics_returns_response() {
         let _mock = spawn_mock_bridge(&path).await;
 
         let mut client = BridgeClient::connect(&path).await.unwrap();
-        let resp = client.send(BridgeRequest::Diagnostics).await.unwrap();
+        let resp = client.send(BridgeRequest::Diagnostics).await.answer.unwrap();
 
         assert_eq!(
             resp,

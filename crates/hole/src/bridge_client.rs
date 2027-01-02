@@ -158,6 +158,15 @@ pub enum ReplyError {
 
 // Client ==============================================================================================================
 
+/// What came of a request.
+#[derive(Debug)]
+pub struct BridgeReply {
+    pub answer: Result<BridgeResponse, ClientError>,
+    /// The editions of the public status that the answer names ([`SUPERSEDED_HEADER`]). One of them may still be read after
+    /// that answer, and is from before it.
+    pub superseded: Vec<Edition>,
+}
+
 /// IPC client that connects to the bridge's local socket and speaks HTTP/1.1.
 pub struct BridgeClient {
     sender: http1::SendRequest<Full<Bytes>>,
@@ -166,6 +175,7 @@ pub struct BridgeClient {
     /// Our own build version, compared against the bridge's
     /// `X-Hole-Bridge-Version` on every response.
     own_version: String,
+    /// See [`BridgeReply::superseded`].
     superseded: Vec<Edition>,
 }
 
@@ -213,17 +223,18 @@ impl BridgeClient {
         })
     }
 
-    /// The editions of the public status that the last answer names ([`SUPERSEDED_HEADER`]). One of them may still be
-    /// read after that answer, and is from before it.
-    pub fn superseded(&self) -> &[Edition] {
-        &self.superseded
+    /// Send a request and wait for the response.
+    pub async fn send(&mut self, req: BridgeRequest) -> BridgeReply {
+        let answer = self.ask(req).await;
+        BridgeReply {
+            answer,
+            superseded: std::mem::take(&mut self.superseded),
+        }
     }
 
-    /// Send a request and wait for the response.
-    ///
     /// Maps `BridgeRequest` variants to HTTP endpoints, and HTTP responses
     /// back to `BridgeResponse`.
-    pub async fn send(&mut self, req: BridgeRequest) -> Result<BridgeResponse, ClientError> {
+    async fn ask(&mut self, req: BridgeRequest) -> Result<BridgeResponse, ClientError> {
         match req {
             BridgeRequest::Status => {
                 let resp = self.http_get(ROUTE_STATUS).await?;

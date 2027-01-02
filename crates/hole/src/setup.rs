@@ -1019,7 +1019,7 @@ async fn poll_bridge_ipc() -> bool {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
         if let Ok(mut client) = BridgeClient::connect(&socket_path).await {
-            if client.send(BridgeRequest::Status).await.is_ok() {
+            if client.send(BridgeRequest::Status).await.answer.is_ok() {
                 return true;
             }
         }

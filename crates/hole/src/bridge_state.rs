@@ -13,6 +13,9 @@ pub const PERMISSION_REQUIRED: &str = "Hole requires administrator permissions t
 pub enum BridgeState {
     /// The bridge answered with this state of its connection.
     Answered(ConnectionState),
+    /// The bridge answered with this state of its connection, and refuses this account: it answered an administrator, or
+    /// a request from before the refusal.
+    AnsweredWhileRefused(ConnectionState),
     /// The bridge did not answer this account.
     Unanswered(NoAnswer),
 }
@@ -50,6 +53,7 @@ impl BridgeState {
     pub fn known_connection(self) -> Option<ConnectionState> {
         match self {
             BridgeState::Answered(connection) => Some(connection),
+            BridgeState::AnsweredWhileRefused(connection) => Some(connection),
             BridgeState::Unanswered(NoAnswer::NotYet(_)) => None,
             BridgeState::Unanswered(NoAnswer::NoAccess(published)) => published.map(|now| now.connection.into()),
             BridgeState::Unanswered(NoAnswer::Unreachable(_)) => None,
@@ -61,6 +65,7 @@ impl BridgeState {
     pub fn published_block(self) -> Option<PublicBlock> {
         match self {
             BridgeState::Answered(_) => None,
+            BridgeState::AnsweredWhileRefused(_) => None,
             BridgeState::Unanswered(NoAnswer::NotYet(_)) => None,
             BridgeState::Unanswered(NoAnswer::NoAccess(published)) => published.map(|now| now.block),
             BridgeState::Unanswered(NoAnswer::Unreachable(_)) => None,
@@ -92,6 +97,7 @@ impl BridgeState {
     pub fn untold_end(self) -> ConnectionState {
         match self {
             BridgeState::Answered(connection) => connection,
+            BridgeState::AnsweredWhileRefused(connection) => connection,
             BridgeState::Unanswered(NoAnswer::NotYet(before)) => before,
             BridgeState::Unanswered(NoAnswer::NoAccess(_)) => ConnectionState::Stopped,
             BridgeState::Unanswered(NoAnswer::Unreachable(_)) => ConnectionState::Stopped,
@@ -108,6 +114,7 @@ impl BridgeState {
             (BridgeState::Unanswered(NoAnswer::NoAccess(Some(_))), _) if !to_a_status => self,
             _ if !is_told_current => BridgeState::Unanswered(NoAnswer::NotYet(self.untold_end())),
             (BridgeState::Answered(_), _) => self,
+            (BridgeState::AnsweredWhileRefused(_), _) => self,
             (BridgeState::Unanswered(_), Some(connection)) => BridgeState::Answered(connection),
             (BridgeState::Unanswered(_), None) if to_a_status => BridgeState::Answered(ConnectionState::Stopped),
             // The answer to the Status is still to come.
@@ -115,9 +122,43 @@ impl BridgeState {
         }
     }
 
+    /// This state, now that it is known whether the bridge refuses this account.
+    pub fn for_an_account(self, is_refused: bool) -> Self {
+        match self {
+            BridgeState::Answered(connection) if is_refused => BridgeState::AnsweredWhileRefused(connection),
+            BridgeState::Answered(_) => self,
+            BridgeState::AnsweredWhileRefused(_) if is_refused => self,
+            BridgeState::AnsweredWhileRefused(connection) => BridgeState::Answered(connection),
+            BridgeState::Unanswered(_) => self,
+        }
+    }
+
+    /// Whether the bridge answers this account.
+    pub fn answers_this_account(self) -> bool {
+        match self {
+            BridgeState::Answered(_) => true,
+            BridgeState::AnsweredWhileRefused(_) => false,
+            BridgeState::Unanswered(_) => false,
+        }
+    }
+
+    /// Whether this is an answer of the bridge, or what it published, and stays when this account is refused again and
+    /// only something older can be read.
+    pub fn stays_over_an_old_publication(self) -> bool {
+        match self {
+            BridgeState::Answered(_) => true,
+            BridgeState::AnsweredWhileRefused(_) => true,
+            BridgeState::Unanswered(NoAnswer::NotYet(_)) => false,
+            BridgeState::Unanswered(NoAnswer::NoAccess(published)) => published.is_some(),
+            BridgeState::Unanswered(NoAnswer::Unreachable(_)) => false,
+            BridgeState::Unanswered(NoAnswer::Silent(_)) => false,
+        }
+    }
+
     pub fn is_silent(self) -> bool {
         match self {
             BridgeState::Answered(_) => false,
+            BridgeState::AnsweredWhileRefused(_) => false,
             BridgeState::Unanswered(NoAnswer::NotYet(_)) => false,
             BridgeState::Unanswered(NoAnswer::NoAccess(_)) => false,
             BridgeState::Unanswered(NoAnswer::Unreachable(_)) => false,
@@ -134,6 +175,7 @@ impl BridgeState {
     pub fn status_text(self) -> &'static str {
         match self {
             BridgeState::Answered(connection) => connection_text(connection),
+            BridgeState::AnsweredWhileRefused(connection) => connection_text(connection),
             BridgeState::Unanswered(why) => why.status_text(),
         }
     }
@@ -143,6 +185,7 @@ impl BridgeState {
         match self {
             // What it has answered so far said nothing of a block.
             BridgeState::Answered(_) => true,
+            BridgeState::AnsweredWhileRefused(_) => true,
             BridgeState::Unanswered(why) => why.may_keep_a_block(),
         }
     }
@@ -151,6 +194,7 @@ impl BridgeState {
     pub fn may_keep_a_connection(self) -> bool {
         match self {
             BridgeState::Answered(connection) => connection == ConnectionState::Stopped,
+            BridgeState::AnsweredWhileRefused(connection) => connection == ConnectionState::Stopped,
             BridgeState::Unanswered(NoAnswer::NotYet(_)) => true,
             BridgeState::Unanswered(NoAnswer::NoAccess(_)) => false,
             BridgeState::Unanswered(NoAnswer::Unreachable(_)) => false,
@@ -162,6 +206,7 @@ impl BridgeState {
     pub fn is_named_over_a_failed_connect(self) -> bool {
         match self {
             BridgeState::Answered(_) => false,
+            BridgeState::AnsweredWhileRefused(_) => false,
             BridgeState::Unanswered(why) => why.is_named_over_a_failed_connect(),
         }
     }
@@ -170,6 +215,7 @@ impl BridgeState {
     pub fn fell_silent_while_disconnecting(self) -> bool {
         match self {
             BridgeState::Answered(_) => false,
+            BridgeState::AnsweredWhileRefused(_) => false,
             BridgeState::Unanswered(why) => why.fell_silent_while_disconnecting(),
         }
     }
@@ -179,6 +225,7 @@ impl BridgeState {
     pub fn notice(self) -> Option<&'static str> {
         match self {
             BridgeState::Answered(_) => None,
+            BridgeState::AnsweredWhileRefused(_) => None,
             BridgeState::Unanswered(NoAnswer::NoAccess(Some(_))) => None,
             BridgeState::Unanswered(why) => Some(why.status_text()),
         }
@@ -190,6 +237,7 @@ impl BridgeState {
         match self {
             // The settings are asked for right after this.
             BridgeState::Answered { .. } => NO_ANSWER,
+            BridgeState::AnsweredWhileRefused(_) => PERMISSION_REQUIRED,
             BridgeState::Unanswered(why @ NoAnswer::NotYet(_)) => why.status_text(),
             BridgeState::Unanswered(NoAnswer::NoAccess(_)) => PERMISSION_REQUIRED,
             BridgeState::Unanswered(NoAnswer::Unreachable(_)) => NO_ANSWER,

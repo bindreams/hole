@@ -494,7 +494,7 @@ impl Act {
         let answer = match self {
             Self::Connect => link.send_asked(&mut link.asks().ask(Ask::Connect)).await,
             Self::Disconnect => link.stop(&[]).await,
-            Self::Unblock => link.unblock(&link.asks().ask_unblock()).await,
+            Self::Unblock => link.unblock(&link.asks().ask_unblock().request().unwrap()).await,
         };
         assert!(matches!(answer, Ok(BridgeResponse::Ack)), "{self:?}: {answer:?}");
     }

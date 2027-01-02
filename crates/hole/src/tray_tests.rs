@@ -381,7 +381,7 @@ async fn a_failed_connect_is_not_shown_over_an_unblock_after_it() {
         _ = status_arrived.recv() => {}
     }
 
-    let unblocked = link.unblock(&link.asks().ask_unblock()).await;
+    let unblocked = link.unblock(&link.asks().ask_unblock().request().unwrap()).await;
 
     assert!(matches!(unblocked, Ok(BridgeResponse::Ack)), "{unblocked:?}");
     answer.notify_one();

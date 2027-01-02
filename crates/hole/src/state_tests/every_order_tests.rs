@@ -1306,9 +1306,12 @@ impl Case<'_> {
         if *connected_icon != (text == "Connected") {
             broken.push(format!("the icon says connected={connected_icon} at {text:?}"));
         }
+        let is_connection_known = !is_stopped || text == text_of(ConnectionState::Stopped);
+        let is_refused = self.is_refused_at(self.steps.len());
         let missing_settings = match text {
             CHECKING => CHECKING,
             NO_ACCESS => crate::bridge_state::PERMISSION_REQUIRED,
+            _ if is_connection_known && is_refused => crate::bridge_state::PERMISSION_REQUIRED,
             _ => "Hole's service isn't answering.",
         };
         if dashboard.missing_settings != missing_settings {
@@ -1317,8 +1320,7 @@ impl Case<'_> {
                 dashboard.missing_settings
             ));
         }
-        let is_connection_known = !is_stopped || text == text_of(ConnectionState::Stopped);
-        let has_figures = is_connection_known && !self.is_refused_at(self.steps.len());
+        let has_figures = is_connection_known && !is_refused;
         if dashboard.has_figures != has_figures {
             broken.push(format!(
                 "the dashboard shows figures={} at {text:?}",
