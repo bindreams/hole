@@ -86,7 +86,7 @@ class AppClient:
 
     def hand_over(self, request: dict, person: TempFiles, helper: Helper = Helper.SEND) -> HandedOver:
         """Run `helper` as this client, with the request and the report in the temp folder of `person`. Only a start, a
-        stop and a change of the settings have a report."""
+        stop, an unblock and a change of the settings have a report."""
         # The app makes both: the helper finds the report's file empty.
         request_file, report_file = person.make(json.dumps(request)), person.make("")
         command = self.hole.run("bridge", *helper.value, str(request_file), "--result-file", str(report_file))
