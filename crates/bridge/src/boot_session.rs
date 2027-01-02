@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
+use tun_engine::routing::state::BootId;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -98,6 +99,26 @@ pub(crate) fn log_unrecorded_command(error: &(dyn std::error::Error + 'static)) 
         error,
         "could not record a command; a later process may apply the startup choice over it"
     );
+}
+
+fn boot_id(id: &str) -> io::Result<BootId> {
+    BootId::new(id).ok_or_else(|| io::Error::other("the system's id of a start of the computer has an unknown form"))
+}
+
+/// This start of the computer's kernel. None, once logged, if the system does not tell.
+pub(crate) fn this_boot() -> Option<BootId> {
+    #[cfg(target_os = "macos")]
+    use macos::current_boot;
+    #[cfg(target_os = "windows")]
+    use windows::current_boot;
+    current_boot()
+        .inspect_err(|error| {
+            tracing::warn!(
+                error = error as &dyn std::error::Error,
+                "the system does not tell which start of the computer this is"
+            );
+        })
+        .ok()
 }
 
 /// For a bridge that a person runs: each of its starts applies "On system startup", unless it was given a command first.

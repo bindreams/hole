@@ -16,6 +16,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
+use tun_engine::routing::state::BootId;
 use tun_engine::routing::{CoverRecovery, Recovery, Routing};
 
 use crate::dns::system::Dns;
@@ -25,8 +26,8 @@ use crate::proxy_manager::{admit, ProxyManager};
 
 /// The bridge's route and standing-cover recovery: the one call to
 /// `tun_engine::routing::recover_routes`.
-pub(crate) fn recover_bridge_routes(state_dir: &Path, owner: Option<(u32, u32)>) -> Recovery {
-    tun_engine::routing::recover_routes(state_dir, owner)
+pub(crate) fn recover_bridge_routes(state_dir: &Path, owner: Option<(u32, u32)>, boot: Option<&BootId>) -> Recovery {
+    tun_engine::routing::recover_routes(state_dir, owner, boot)
 }
 
 /// Run crash recovery for routes and the standing lockdown cover through
@@ -45,13 +46,11 @@ where
     P: Proxy,
     R: Routing,
     D: Dns,
-    F: FnOnce(&Path, Option<(u32, u32)>) -> Recovery + Send + 'static,
+    F: FnOnce(&Path, Option<(u32, u32)>, Option<&BootId>) -> Recovery + Send + 'static,
 {
-    let (dir, owner) = {
-        let routing = proxy.lock().await.routing_handle();
-        (routing.state_dir().to_path_buf(), routing.owner())
-    };
-    let outcome = tokio::task::spawn_blocking(move || recover(&dir, owner)).await;
+    let routing = proxy.lock().await.routing_handle();
+    let outcome =
+        tokio::task::spawn_blocking(move || recover(routing.state_dir(), routing.owner(), routing.boot())).await;
     record_recovery_outcome(outcome, proxy).await;
 
     let (routing, own_group) = {

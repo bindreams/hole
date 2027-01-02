@@ -81,7 +81,7 @@ fn ipv6_comes_late(is_before_the_routes: bool) {
     if is_before_the_routes {
         comes();
     }
-    let routes = SystemRouting::new(state_dir.path().to_path_buf(), None)
+    let routes = SystemRouting::new(state_dir.path().to_path_buf(), None, None)
         .install(
             &device.identity_while_open(),
             SERVER,

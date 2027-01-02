@@ -1,5 +1,7 @@
+use tun_engine::routing::state::BootId;
 use tun_engine::routing::{CoverPresence, CoverRecovery, Recovery};
 
+use crate::boot_session::this_boot;
 use crate::known_lockdown::KnownLockdown;
 use crate::proxy::ShadowsocksProxy;
 use crate::proxy_manager::ProxyManager;
@@ -13,9 +15,13 @@ use tun_engine::routing::SystemRouting;
 /// Production types are used directly rather than a mock: nothing here needs
 /// mocking.
 fn fresh_manager(dir: &std::path::Path) -> ProxyManager<ShadowsocksProxy, SystemRouting> {
+    manager_in(dir, None)
+}
+
+fn manager_in(dir: &std::path::Path, boot: Option<BootId>) -> ProxyManager<ShadowsocksProxy, SystemRouting> {
     ProxyManager::new(
         ShadowsocksProxy::new(),
-        SystemRouting::new(dir.to_path_buf(), None),
+        SystemRouting::new(dir.to_path_buf(), None, boot),
         MockTun::new(),
         crate::own_group::OwnGroup::unneeded(),
     )
@@ -94,11 +100,13 @@ async fn record_recovery_outcome_leaves_the_claim_false_when_the_task_panics() {
 #[skuld::test]
 async fn recover_and_record_records_what_the_recovery_of_the_managers_folder_found() {
     let dir = tempfile::tempdir().unwrap();
-    let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(fresh_manager(dir.path())));
+    let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(manager_in(dir.path(), this_boot())));
     let folder = dir.path().to_path_buf();
 
-    crate::route_recovery::recover_and_record(&proxy, move |state_dir, _| {
+    crate::route_recovery::recover_and_record(&proxy, move |state_dir, _, boot| {
         assert_eq!(state_dir, folder);
+        assert!(boot.is_some(), "the system tells");
+        assert_eq!(boot, this_boot().as_ref());
         recovery(CoverRecovery::Adopt, CoverPresence::Live)
     })
     .await;

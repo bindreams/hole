@@ -441,6 +441,10 @@ impl Routing for MockRouting {
         None
     }
 
+    fn boot(&self) -> Option<&route_state::BootId> {
+        None
+    }
+
     fn release_all_covers(&self, lock: &tun_engine::routing::failclosed::CoverLock) -> Result<(), ReleaseError> {
         self.release_all_calls.fetch_add(1, Ordering::SeqCst);
         *self.released_under.lock().unwrap() = Some(lock.state_dir().to_path_buf());

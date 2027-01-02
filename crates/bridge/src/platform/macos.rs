@@ -661,7 +661,11 @@ pub fn run(
             crate::proxy_manager::ProxyManager::new(
                 crate::proxy::ShadowsocksProxy::new(),
                 // No owner: the launchd daemon runs as root and its dirs are root-owned by design.
-                tun_engine::routing::SystemRouting::new(state_dir.to_path_buf(), None),
+                tun_engine::routing::SystemRouting::new(
+                    state_dir.to_path_buf(),
+                    None,
+                    crate::boot_session::this_boot(),
+                ),
                 crate::dispatcher::SystemTun,
                 own_group,
             )

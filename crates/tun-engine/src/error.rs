@@ -1,12 +1,12 @@
 //! Error types for tun-engine submodules.
 
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
 use crate::gateway::GatewayError;
-use crate::routing::RouteId;
+use crate::routing::{state, RouteId};
 
 /// Errors surfaced by the `routing` module: gateway discovery and route
 /// table manipulation.
@@ -21,7 +21,7 @@ pub enum RoutingError {
     /// It may name routes an earlier run left behind, so nothing is installed
     /// over it and it is left as it is. `Display` names the path: it is for
     /// the log, not a toast; use [`RoutingError::redacted`] for a toast.
-    #[error("{}", state_unreadable(&path.display()))]
+    #[error("{}", state_unreadable(path, &path.display()))]
     StateUnreadable { path: PathBuf },
     /// macOS: another program replaced the pf rules while Hole read them. The same call may succeed when it is made
     /// again; the caller that can be cancelled is the one that repeats it.
@@ -54,10 +54,23 @@ pub enum RoutingError {
 #[error("routes an earlier session left could not be confirmed deleted: {routes:?}")]
 pub struct LeftoverRoutes {
     pub routes: Vec<RouteId>,
+    /// The record that names no start of the computer, if it cannot be read either. A person has to delete it before a
+    /// restart, so they are told of both at once.
+    pub unreadable_record: Option<Box<Path>>,
 }
 
-fn state_unreadable(record: &dyn std::fmt::Display) -> String {
-    format!("the route record {record} cannot be read; it is left as it is, and no route is installed over it")
+/// `shown`: what the text calls the record at `path`. Its advice clears the record in one go: a restart removes one that
+/// names a start of the computer, and a person has to remove the other, first, because Hole can rename it when it starts.
+fn state_unreadable(path: &Path, shown: &dyn std::fmt::Display) -> String {
+    let advice = match state::start_named_by(record_name(path)) {
+        Some(_) => "Restart the computer, then connect again",
+        None => "Delete that file in Hole's state folder, restart the computer, then connect again",
+    };
+    format!("the route record {shown} cannot be read, so no route is added over it. {advice}")
+}
+
+fn record_name(path: &Path) -> &std::ffi::OsStr {
+    path.file_name().expect("the path of a route record ends in its name")
 }
 
 impl RoutingError {
@@ -78,7 +91,7 @@ impl RoutingError {
             RoutingError::ServerNeedsIpv6 => self.to_string(),
             RoutingError::Ipv6NotBlocked(_) => self.to_string(),
             RoutingError::RecordNotWritten(_) => self.to_string(),
-            RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),
+            RoutingError::StateUnreadable { path } => state_unreadable(path, &record_name(path).to_string_lossy()),
         }
     }
 }

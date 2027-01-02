@@ -155,7 +155,7 @@ fn the_boot_reconcile_sees_the_cover_route_recovery_adopted() {
         );
 
         let left_plugins = end_left_plugins(dir.path()).await;
-        let recovered = |_: &Path, _| Recovery {
+        let recovered = |_: &Path, _, _: Option<&BootId>| Recovery {
             action: CoverRecovery::Adopt,
             record_intent_on: false,
             presence: CoverPresence::Live,

@@ -786,7 +786,7 @@ fn release_covers_disarms_the_kill_switch_on_a_confirmed_release() {
 
 /// The release writes records; it deletes none. `scripts/network-reset.py` —
 /// the out-of-band escape, whose whole reason to exist is a host with no
-/// working bridge — reads `bridge-routes.json` and `bridge-dns{,.superseded}
+/// working bridge — reads the route record and `bridge-dns{,.superseded}
 /// .json` straight out of `service_state_dir()`, and `plugin_recovery`'s record
 /// may be deleted only by something that has accounted for every plugin in it.
 /// An uninstall is the one moment the in-band escapes are already gone:
@@ -795,8 +795,9 @@ fn release_covers_disarms_the_kill_switch_on_a_confirmed_release() {
 /// undo them destroyed by the uninstall itself.
 #[skuld::test]
 fn release_covers_deletes_no_crash_recovery_record() {
-    const ESCAPE_RECORDS: [&str; 4] = [
+    const ESCAPE_RECORDS: [&str; 5] = [
         "bridge-routes.json",
+        "bridge-routes.1.json",
         "bridge-dns.json",
         "bridge-dns.superseded.json",
         "bridge-plugins.json",
