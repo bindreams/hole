@@ -1,6 +1,5 @@
-//! NetBIOS over TCP/IP, kept off Hole's adapter. When an adapter gets an IPv4 address, Windows registers the computer's
-//! NetBIOS names on it for about 3 seconds. It cannot remove the adapter until then, and the next one cannot be created
-//! before the removal.
+//! NetBIOS over TCP/IP, kept off Hole's adapter: while Windows registers names on an adapter (about 3 s) it cannot
+//! remove it, which delays the next Connect.
 
 use std::io;
 
@@ -11,14 +10,11 @@ use crate::device::identity::luid_guid;
 
 const INTERFACES: &str = r"SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces";
 
-/// The value of `NetbiosOptions` that turns NetBIOS off for an adapter.
-const OFF: u32 = 2;
+const NETBIOS_OFF: u32 = 2;
 
-/// Call it between the appearance of the adapter's IPv4 interface and its IPv4 address. Windows reads the value when the
-/// address comes. The key needs no wait: the Network Setup Service makes it and writes its first value, 0, before Windows
-/// can bind IPv4 to a new adapter, also where the computer has no NetBIOS. Microsoft does not document this;
-/// `docs/contributing/architecture/tun-device.md` has what was measured. Windows deletes the key with the adapter.
-pub(super) fn turn_off(luid: u64) {
+/// Call after the adapter's IPv4 interface appears and before its IPv4 address is set: Windows reads the value when the
+/// address comes. The key is there by then (undocumented, measured: see tun-device.md).
+pub(in crate::device) fn turn_off(luid: u64) {
     if let Err(e) = write_off(luid) {
         warn!(
             error = &e as &dyn std::error::Error,
@@ -27,12 +23,27 @@ pub(super) fn turn_off(luid: u64) {
     }
 }
 
-fn write_off(luid: u64) -> io::Result<()> {
-    let guid = luid_guid(luid)?.ok_or(io::ErrorKind::NotFound)?;
+/// Why NetBIOS stays on.
+#[derive(Debug, thiserror::Error)]
+enum TurnOffError {
+    #[error("no interface has the LUID {luid:#x}")]
+    NoInterface { luid: u64 },
+    #[error("cannot read the adapter's GUID")]
+    Guid(#[source] io::Error),
+    #[error("cannot set NetbiosOptions in HKLM\\{key}")]
+    Key { key: String, source: io::Error },
+}
+
+fn write_off(luid: u64) -> Result<(), TurnOffError> {
+    let guid = luid_guid(luid)
+        .map_err(TurnOffError::Guid)?
+        .ok_or(TurnOffError::NoInterface { luid })?;
+    let key = format!(r"{INTERFACES}\Tcpip_{{{guid:?}}}");
     // Opened, not created: a key that Windows did not make would outlive the adapter.
-    let key = LOCAL_MACHINE
+    LOCAL_MACHINE
         .options()
         .write()
-        .open(format!(r"{INTERFACES}\Tcpip_{{{guid:?}}}"))?;
-    Ok(key.set_u32("NetbiosOptions", OFF)?)
+        .open(&key)
+        .and_then(|opened| opened.set_u32("NetbiosOptions", NETBIOS_OFF))
+        .map_err(|e| TurnOffError::Key { key, source: e.into() })
 }

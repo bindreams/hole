@@ -3,7 +3,7 @@
 
 mod interface;
 mod ipv6_binding;
-mod netbios;
+pub(super) mod netbios;
 mod network;
 mod packet_io;
 

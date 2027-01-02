@@ -5,23 +5,28 @@
 
 #![allow(clippy::disallowed_methods)] // an open here is never cancelled; see clippy.toml
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::io::Write;
+use std::net::Ipv4Addr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
+use garter::test_utils::WaitableWriter;
 use hole_test_observability::panic_dump::{self, PanicDumpSource};
 use smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
 use tokio_util::sync::CancellationToken;
+use windows::core::GUID;
 use windows::Win32::Foundation::NO_ERROR;
 use windows::Win32::NetworkManagement::IpHelper::{GetIfEntry2, MIB_IF_ROW2};
 use windows::Win32::NetworkManagement::Ndis::{MediaConnectStateConnected, NET_LUID_LH};
+use windows_registry::LOCAL_MACHINE;
 use wintun_bindings::Adapter;
 
-use super::windows::{hold_own_adapter, OpenAdapter, OwnAdapter};
+use super::windows::{hold_own_adapter, netbios, OpenAdapter, OwnAdapter};
 use super::{wintun, Assigned, Device, MutDeviceConfig, PacketIo, TunIdentity};
-use crate::device::identity::{alias_luid, luid_alias};
+use crate::device::identity::{alias_luid, luid_alias, HOLE_ADAPTER_GUID};
 use crate::error::{AddressConflict, DeviceError};
 use crate::net::metric::{interface_row, Family};
 use crate::routing::failclosed::platform::{boottime_probe, LOCKDOWN_TUN_GUID_INDICES};
@@ -584,38 +589,143 @@ fn packet_there(adapter: &PacketIo, buf: &mut [u8]) -> Option<usize> {
     }
 }
 
-fn is_netbios(packet: &[u8]) -> bool {
+/// The source and the message of `packet`, if it is for NetBIOS's name service.
+fn name_service(packet: &[u8]) -> Option<(Ipv4Addr, &[u8])> {
     const NAME_SERVICE: u16 = 137;
-    let Ok(ip) = Ipv4Packet::new_checked(packet) else {
-        return false;
-    };
-    ip.next_header() == IpProtocol::Udp
-        && UdpPacket::new_checked(ip.payload()).is_ok_and(|udp| udp.dst_port() == NAME_SERVICE)
+    let ip = Ipv4Packet::new_checked(packet).ok()?;
+    if ip.next_header() != IpProtocol::Udp {
+        return None;
+    }
+    let udp = UdpPacket::new_checked(ip.payload()).ok()?;
+    (udp.dst_port() == NAME_SERVICE).then(|| (ip.src_addr(), udp.payload()))
 }
 
-/// Windows cannot remove an adapter on which it registers the computer's NetBIOS names, and the next Connect waits for
-/// the removal. Another adapter, opened later, shows that Windows has registered them by then. Waits without end where
-/// NetBIOS is off for every adapter.
+/// A message with which Windows registers a name, by the transaction ID that the four of one name share.
+enum Registration {
+    Request(u16),
+    /// The overwrite demand, the last of the four (RFC 1002, 4.2.3).
+    Demand(u16),
+}
+
+fn registration(message: &[u8]) -> Option<Registration> {
+    const REGISTRATION: u8 = 5;
+    let [id_high, id_low, flags, ..] = *message else {
+        return None;
+    };
+    // The response bit, which is clear, and the opcode.
+    if flags >> 3 != REGISTRATION {
+        return None;
+    }
+    let id = u16::from_be_bytes([id_high, id_low]);
+    // "Recursion desired" is what a demand lacks.
+    Some(if flags & 1 == 1 {
+        Registration::Request(id)
+    } else {
+        Registration::Demand(id)
+    })
+}
+
+/// The test reads another adapter, which gets its address after Hole's, until Windows has registered all its names on
+/// it: for each name three requests and then a demand. It assumes that Windows registers on an adapter when the adapter
+/// gets its address, at the same pace on each, so that by then Hole's adapter has what it gets of a registration. Waits
+/// without end where NetBIOS is off for every adapter.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn tun_identity_global_net_state_windows_registers_no_netbios_names_on_holes_adapter() {
-    for time in ["first", "second"] {
-        let device = build("tun-id-netbios", "10.255.216.1/24").expect("HARNESS: open Hole's adapter");
-        let other = open_adapter("tun-id-netbios-other", "10.255.215.1", "255.255.255.0");
+    const NAME: &str = "tun-id-netbios";
+    const OTHER: Ipv4Addr = Ipv4Addr::new(10, 255, 215, 1);
+    for (case, is_adopted) in [("new", false), ("the next", false), ("adopted", true)] {
+        let held = is_adopted.then(|| own_adapter(NAME).expect("HARNESS: create Hole's adapter"));
+        let device = build(NAME, "10.255.216.1/24").expect("HARNESS: open Hole's adapter");
+        let luid = device.identity().luid();
+        if let Some(held) = &held {
+            assert_eq!(luid, wintun::luid(&held.adapter), "HARNESS: the open adopted it");
+        }
+        let other = open_adapter("tun-id-netbios-other", &OTHER.to_string(), "255.255.255.0");
         let mut packet = [0; 1500];
+        // The names that the other adapter has requested and not yet demanded.
+        let mut owing = HashSet::new();
         loop {
             let size = runtime()
                 .block_on(other.recv(&mut packet))
                 .expect("HARNESS: read the other adapter");
-            if is_netbios(&packet[..size]) {
-                break;
+            let message = name_service(&packet[..size]).filter(|(from, _)| *from == OTHER);
+            match message.and_then(|(_, message)| registration(message)) {
+                Some(Registration::Request(id)) => {
+                    owing.insert(id);
+                }
+                Some(Registration::Demand(id)) => {
+                    owing.remove(&id);
+                    if owing.is_empty() {
+                        break;
+                    }
+                }
+                None => {}
             }
         }
 
-        let mut registrations = 0;
+        let mut sent = 0;
         while let Some(size) = packet_there(&device.tun, &mut packet) {
-            registrations += usize::from(is_netbios(&packet[..size]));
+            sent += usize::from(name_service(&packet[..size]).is_some());
         }
 
-        assert_eq!(registrations, 0, "the {time} time");
+        assert_eq!(sent, 0, "the adapter that is {case}");
+        drop((device, held));
+        wait_until_removed(luid);
     }
+}
+
+/// An open goes on where NetBIOS cannot be turned off, with a warning that says why. It makes no key: one that Windows did
+/// not make would outlive the adapter.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn tun_identity_global_net_state_netbios_that_cannot_be_turned_off_is_a_warning() {
+    use tracing_subscriber::layer::{Layer, SubscriberExt};
+    const NAME: &str = "tun-id-netbios-key";
+    // The interface type of a wintun adapter, and an index that no interface has.
+    const NO_INTERFACE: u64 = (53 << 48) | (0xff_ffff << 24);
+
+    let writer = WaitableWriter::new();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .with_filter(tracing_subscriber::filter::LevelFilter::WARN),
+    );
+    let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
+
+    netbios::turn_off(NO_INTERFACE);
+    let log = writer.snapshot();
+    assert!(
+        log.contains(&format!("no interface has the LUID {NO_INTERFACE:#x}")),
+        "{log}"
+    );
+
+    let held = own_adapter(NAME).expect("HARNESS: create Hole's adapter");
+    let mut adapter = OpenAdapter::over(held.adapter.clone(), None).expect("HARNESS: start its session");
+    // Windows has made the key once the IPv4 interface is there.
+    runtime()
+        .block_on(adapter.wait_for_ipv4())
+        .expect("HARNESS: its IPv4 interface");
+    drop(adapter);
+    let guid = GUID::from_u128(HOLE_ADAPTER_GUID);
+    let key = format!(r"SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcpip_{{{guid:?}}}");
+    LOCAL_MACHINE
+        .remove_tree(&key)
+        .expect("HARNESS: delete the key of the test's adapter");
+
+    // On this thread, where the warnings are captured; `build` opens on its own.
+    let device = Device::build(&CancellationToken::new(), |c| {
+        c.tun_name = NAME.into();
+        c.mtu = 1400;
+        c.ipv4 = Some("10.255.214.1/24".parse().expect("literal"));
+    });
+
+    let opened = device.as_ref().map(|_| ()).map_err(ToString::to_string);
+    let is_there = LOCAL_MACHINE.open(&key).is_ok();
+    assert_eq!(
+        (opened, is_there),
+        (Ok(()), false),
+        "(the open, whether the key is there)"
+    );
+    let log = writer.snapshot();
+    assert!(log.contains(&key), "{log}");
 }
