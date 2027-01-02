@@ -607,20 +607,20 @@ fn the_engage_arms_the_record_at_the_commit_and_nowhere_downstream_of_it() {
     // on passing over a body that had inlined the commit and kept only the
     // sentence about it.
     assert_eq!(
-        engage.matches("commit_and_record(engine, lock, owner)?").count(),
+        engage.matches("commit_and_record(transaction, lock, owner)?").count(),
         1,
         "engage_lockdown must commit through commit_and_record, exactly once:\n{engage}"
     );
     assert_eq!(
-        engage.matches("FwpmTransactionCommit0").count(),
+        engage.matches(".commit()").count(),
         0,
         "engage_lockdown must reach its commit only through commit_and_record — inlining it for \
          readability is what separates the commit from the record it has to carry:\n{engage}"
     );
 
-    let commit = item_body(src, "unsafe fn commit_and_record(");
+    let commit = item_body(src, "fn commit_and_record(");
     let commit_at = commit
-        .find("FwpmTransactionCommit0")
+        .find("transaction.commit()?")
         .unwrap_or_else(|| panic!("commit_and_record must be the site that commits:\n{commit}"));
     let record_at = commit
         .find("record_armed(")

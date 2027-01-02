@@ -16,6 +16,19 @@ fn service_description_is_set() {
     assert!(!SERVICE_DESCRIPTION.is_empty());
 }
 
+/// galoshes unpacks into the folder this names, and the kill switch lets out what is there.
+#[skuld::test]
+fn the_service_source_is_beside_the_bridge_with_the_accounts_own_local_app_data() {
+    use crate::proxy::{BridgeExe, PluginSource};
+    match service_plugin_source() {
+        PluginSource::InstallDir {
+            exe: BridgeExe::Running,
+            runtime_dir: Some(dir),
+        } => assert_eq!(dir, PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())),
+        other => panic!("{other:?}"),
+    }
+}
+
 #[skuld::test]
 fn stop_pending_status_carries_the_phase_checkpoint_and_hint() {
     use crate::service_stop::StopPhase;

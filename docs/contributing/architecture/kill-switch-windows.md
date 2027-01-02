@@ -10,21 +10,35 @@ terms are defined in [the kill switch](kill-switch.md#vocabulary).
 `build_lockdown_spec` is a pure builder of the data that `engage_lockdown` installs, in one FWPM transaction, under a
 provider and a sublayer with fixed GUIDs:
 
-| Filter                            | Layer                            | Condition                                    | Lifetime   |
-| --------------------------------- | -------------------------------- | -------------------------------------------- | ---------- |
-| Loopback permit (flag)            | `ALE_AUTH_CONNECT_V4`, `_V6`     | `IS_LOOPBACK`                                | persistent |
-| Loopback permit (range)           | `ALE_AUTH_CONNECT_V4`, `_V6`     | remote address in `127.0.0.0/8`, `::1/128`   | persistent |
-| Loopback permit (accept)          | `ALE_AUTH_RECV_ACCEPT_V4`, `_V6` | remote address in `127.0.0.0/8`, `::1/128`   | persistent |
-| TUN permit                        | `ALE_AUTH_CONNECT_V4`, `_V6`     | local interface LUID                         | persistent |
-| App-ID permits, one pair per path | `ALE_AUTH_CONNECT_V4`, `_V6`     | the plugin binary, and the bridge executable | persistent |
-| Server permit                     | the server address's own family  | remote address is the server                 | persistent |
-| Block-all                         | `ALE_AUTH_CONNECT_V4`, `_V6`     | none                                         | persistent |
-| Block-all boot-time twins         | `ALE_AUTH_CONNECT_V4`, `_V6`     | none                                         | boot-time  |
+| Filter                        | Layer                            | Condition                                                  | Lifetime   |
+| ----------------------------- | -------------------------------- | ---------------------------------------------------------- | ---------- |
+| Loopback permit (flag)        | `ALE_AUTH_CONNECT_V4`, `_V6`     | `IS_LOOPBACK`                                              | persistent |
+| Loopback permit (range)       | `ALE_AUTH_CONNECT_V4`, `_V6`     | remote address in `127.0.0.0/8`, `::1/128`                 | persistent |
+| Loopback permit (groups)      | `ALE_AUTH_CONNECT_V4`, `_V6`     | a group, interface type is software loopback               | persistent |
+| Loopback permit (accept)      | `ALE_AUTH_RECV_ACCEPT_V4`, `_V6` | remote address in `127.0.0.0/8`, `::1/128`                 | persistent |
+| TUN permit                    | `ALE_AUTH_CONNECT_V4`, `_V6`     | local interface LUID                                       | persistent |
+| App-ID permit                 | `ALE_AUTH_CONNECT_V4`, `_V6`     | any of [Hole's programs](#programs-that-the-cover-permits) | persistent |
+| Server permit                 | the server address's own family  | remote address is the server                               | persistent |
+| Link permits, one per message | the message's own family         | [the message](#messages-of-the-local-network)              | persistent |
+| Block-all                     | `ALE_AUTH_CONNECT_V4`, `_V6`     | none                                                       | persistent |
+| Loopback permit (packets)     | `OUTBOUND_TRANSPORT_V4`, `_V6`   | a group, interface type is software loopback               | persistent |
+| Link permits (packets)        | `OUTBOUND_TRANSPORT_V4`, `_V6`   | [the message](#messages-of-the-local-network)              | persistent |
+| Multicast and broadcast block | `OUTBOUND_TRANSPORT_V4`, `_V6`   | destination is a multicast or broadcast address            | persistent |
+| Block-all boot-time twins     | `ALE_AUTH_CONNECT_V4`, `_V6`     | none                                                       | boot-time  |
 
 **Why the loopback permits are matched by address range.** `IS_LOOPBACK` is not reliably set at either ALE layer under an
 elevated token, so a permit that relied on the flag alone left a loopback connect blocked and its accept side dropped.
 The range matches deterministically. The flag permit is kept at CONNECT as a harmless second match, and loopback needs the
 accept side because a loopback connect is authorised in both directions.
+
+**Why multicast and broadcast over loopback have permits of their own.** Multicast and `255.255.255.255` carry no
+`IS_LOOPBACK` when they are sent, and their remote address is the group's, so they match neither the flag nor the range.
+These permits match the type of the interface, and hold for groups only. At the connect layer they name `224.0.0.0/4`,
+`ff00::/8`, `255.255.255.255` and `127.255.255.255`, since a permit by the broadcast type did not match `255.255.255.255`
+there. For each packet they match by type, as the block there does, so a broadcast address of any network on the loopback
+interface is included. The copy that a computer hears of its own multicast on another adapter has that
+adapter's type, and stays blocked. Programs of the computer that talk by multicast or broadcast over loopback therefore do
+so under the block too, which 0.7.2 stopped for all but `127.255.255.255`.
 
 **One sublayer, arbitrated by weight.** The permits sit at `PERMIT_WEIGHT` and the block-all at `BLOCK_WEIGHT`, so within
 the sublayer the higher-weight permit wins. No persistent filter sets `CLEAR_ACTION_RIGHT`, which makes every persistent
@@ -42,13 +56,104 @@ process-scoped session that dies with the bridge, because a DNS block that outli
 bridge left to release it. The two lifetimes are not to be unified. FWPM calls are disallowed methods in
 {src}`clippy.toml` outside the two modules that are allowed to make them.
 
-**Every engage pre-deletes.** Inside the same transaction, `engage_lockdown` deletes the filters whose condition holds a
-runtime value (the TUN LUID, the server address, the App-ID paths) and the boot-time twins, then adds the whole set.
-Without it, an add over a leftover would short-circuit on `FWP_E_ALREADY_EXISTS` and keep the previous engage's value: the
-pre-update `hole.exe` path after a cutover, or a twin spent by the boot it covered. `add_filter` also refuses a duplicate
-on such a filter. The persistent block-all is never in the pre-delete set; it stays live through the transaction. A
-pre-delete that returns a code other than success or not-found aborts the engage, which means "cannot connect" and never
-"leaks".
+**Every engage pre-deletes.** Inside the same transaction, `engage_lockdown` deletes every filter of the set but the
+persistent block-all and the loopback permits by flag and by address, then adds the whole set, so what stands afterwards is
+what the running build means. Without it, an add over a leftover would short-circuit on `FWP_E_ALREADY_EXISTS` and keep
+the previous filter: the program paths of another install, a twin spent by the boot it covered, or a link permit
+as another release had it. `add_filter` also refuses a duplicate on such a filter. The persistent block-all stays live
+through the transaction. A pre-delete that returns a code other than success or not-found
+aborts the engage, which means "cannot connect" and never "leaks".
+
+## Programs that the cover permits
+
+One filter per IP version names all of Hole's programs, each as an `ALE_APP_ID` condition of its own. WFP joins
+consecutive conditions on one field with OR, so any of the programs matches. A filter without a condition would match
+every program, so a cover for no programs has no App-ID filter.
+
+An App-ID is the path of the file from the volume's device on, with its ASCII letters in lower case. Hole opens the folder
+of the program, reads the device path from the handle, which has the long names of the path, and adds the file's name.
+`FwpmGetAppIdFromFileName0` keeps short names, such as `PROGRA~1`, and the firewall knows a running program by the long
+ones, so a permit made from a short path does not match. That function also needs the file to be there. galoshes may unpack
+its ex-ray for the first time under a block that stands, and a reinstall can put a missing plugin back. The bridge makes
+the folder of the unpacked ex-ray if it is not there. A program whose folder is missing is left out, with a warning in the
+log. The file's name is taken as given, so the bridge follows the links first: it may be registered by one, and so may a
+plugin in the folder of `--plugin-dir` (`real_file` in {src}`crates/bridge/src/proxy/plugin_source.rs`).
+
+**A refresh between engages.** `failclosed::admit_own_traffic` updates a cover that stands, before a start's first lookup
+and after a restart of the bridge. In one transaction it deletes and adds the filters whose whole content it knows: the
+App-ID permit, the link permits, the loopback permits for multicast, and the multicast and broadcast block. A cover of an
+older release gets the ones it lacks. The table of key kinds says which filters these are
+(`AtEngage::ReplaceAndRefresh`). The persistent block-all, the boot-time twins and the permits for the server and the TUN
+stay as they are. For an IP version whose block-all does not stand, nothing is loaded.
+
+The permits are those of the bridge that connected or started last. A second bridge, run by hand from another folder,
+therefore replaces the program list of the first when it starts and finds the cover, or when it connects.
+
+## Messages of the local network
+
+Windows sends its own network messages through the firewall too, so a block of everything would stop the ones that keep a
+computer on its network. `LINK_MESSAGES` ({src}`crates/tun-engine/src/link.rs`) lists those the cover lets out. The
+[IPv6 block of a session](route-failure-policy.md) lets out the IPv6 ones.
+
+| Message                                                                    | Only to                                                                                         |
+| -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| ICMPv6 types 133 (router solicitation) and 143 (multicast listener report) | Link-local unicast and multicast: `fe80::/10`, `ff02::/16`                                      |
+| ICMPv6 types 135 and 136 (neighbor solicitation and advertisement)         | Link-local unicast and multicast, and global and unique local addresses: `2000::/3`, `fc00::/7` |
+| DHCPv6 from a client, UDP port 546 to 547                                  | `ff02::1:2`                                                                                     |
+| DHCPv4 from a client, UDP port 68 to 67                                    | `255.255.255.255`                                                                               |
+
+Without the permits, under the kill switch:
+
+- a computer whose DHCPv4 lease runs out, or that releases it, is left without an address;
+- a computer that restarts gets neither an address nor a router;
+- after the network cable was out, the IPv6 router and addresses are gone, and a server on the local network is out of
+  reach once its neighbor entry is gone.
+
+With them, a computer that restarts under the cover has its address and its router within 20 seconds of the start of Windows.
+
+ARP needs no permit: the filters see IP traffic only. A DHCPv4 renewal goes to the DHCP server's own address first, which
+stays blocked. A client that gets no answer broadcasts it before the lease ends
+([RFC 2131, section 4.4.5](https://www.rfc-editor.org/rfc/rfc2131#section-4.4.5)).
+
+The filter matches the destination because the firewall does not see the hop limit, which is what keeps most of the IPv6
+messages on the link. A router can have a global address set by hand, and Windows asks for it at that address, so types 135
+and 136 cannot be held to the link's own addresses.
+
+**Multicast and broadcast are filtered a second time, packet by packet.** Where connections are filtered
+(`ALE_AUTH_CONNECT`), Windows answers once for all that a port [sends to multicast and broadcast addresses within a few
+seconds](https://learn.microsoft.com/en-us/windows/win32/fwp/ale-multicast-broadcast-traffic), so behind one permitted
+message another would leave. The block also holds in the tunnel, where Hole
+[drops such packets](datapath.md#udp-is-dropped-never-bypassed) anyway.
+
+**A cover that an older Hole loaded has none of these filters.** A start of the bridge adopts a cover as it is. The next
+connect adds them, inside the transaction of `engage_lockdown`.
+
+## Keys of the filters
+
+Each filter key has a kind, `KeyKind` in {src}`crates/tun-engine/src/routing/failclosed/windows/keys.rs`. One table says
+for each kind what diagnostics call the key, which lifetime the filter has, whether an engage replaces it, and whether a
+filter found under the key proves that the cover stands. The sweep and its order, the pre-delete and the presence probe
+all follow from that table.
+
+## Filters that an older release does not know
+
+A release deletes the persistent filters whose keys it has in its own source, and no others. Each release from 0.3.0 to
+0.7.2 has the same 20 keys for the standing cover: the 12 of `LOCKDOWN_FILTER_GUIDS`, and the keys of four slots
+for App-ID permits, an IPv4 and an IPv6 one each. It deletes all four slots when it lifts the cover, also those it never
+filled.
+
+| Filters                                                      | Keys                 | Deleted by 0.7.2 and older |
+| ------------------------------------------------------------ | -------------------- | -------------------------- |
+| Multicast and broadcast block                                | the last App-ID slot | yes                        |
+| Link permits and loopback permits for groups, at both layers | 16 of their own      | no                         |
+
+So after a return to an older release, lifting the cover leaves nothing that blocks. The 16 permits stay
+([the stated limit](../maintainers/ship-blockers.md#windows-permits-that-stay-after-going-back-to-an-older-release)).
+Alone they are no cover: the presence probe does not ask for them, and a start of the bridge that finds no cover deletes
+them (`failclosed::delete_leftover_permits`).
+The App-ID permit has the first slot. Releases up to 0.7.2 have a permit for each program, in the first slots, so the
+second and the third are deleted by every engage and refresh, and nothing is added there. The block cannot have one of the
+first two: 0.6.0 and older add their own permits there without deleting the keys first.
 
 ## The boot window
 
@@ -68,8 +173,8 @@ one filter, so the twins are two more filters, and WFP documents the hand-off be
   would install once and silently stop. Deleting the key first is correct under both readings of what BFE does.
 - **The flag and the sweep's classification are one value.** `FilterLifetime` is a newtype over `KeyLifetime` with a
   private field. `filter_flags`, the crate's only producer of the filter's flag word, and the lifetime a sweep records for
-  the key both read it, and the twins' key, layer, label and lifetime all come out of one `LOCKDOWN_BOOTTIME_TWINS` entry.
-  Installing a boot-time filter whose key a sweep calls persistent is not expressible.
+  the key both read it, and both take it from the key's [kind](#keys-of-the-filters). Installing a
+  boot-time filter whose key a sweep calls persistent is not expressible.
 - **They reference the same provider and sublayer as the persistent filters.** That is a measured choice, not a
   documented one: WFP accepts it and stores the record with our provider and sublayer.
 
@@ -197,7 +302,7 @@ one possible, and otherwise only keeps a set record from being cleared. A persis
 installed under a key this build never learned survives unlock, `release-covers` and uninstall ([#1242](https://github.com/bindreams/hole/issues/1242)).
 
 What the sweep does not reach: `recover_cover`, the transient sweep, stays by key, because a boot-time filter under the
-provider may be the standing cover's. The presence probe reads the fixed keys, so a stranger alone on a host reads
+provider may be the standing cover's. The presence probe reads fixed keys, so a stranger alone on a host reads
 `Absent` and no start-time recovery sweeps for it; the escapes (`hole bridge unlock`, Unblock Network, the uninstall
 gate) are what reach it. A build older than this sweep cannot enumerate at all.
 ```

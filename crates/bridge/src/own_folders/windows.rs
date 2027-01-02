@@ -2,6 +2,7 @@
 
 use std::cell::OnceCell;
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
 use std::io;
 
 use ::windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
@@ -172,20 +173,24 @@ pub(super) fn mismatch(folder: &Dir, kind: FolderKind, _owner: Owner) -> io::Res
 /// Whether `folder` is right as a state folder: a trusted account owns it and has full control, and no other account has
 /// any access.
 pub(crate) fn lets_no_one_else_in(folder: &Dir) -> io::Result<bool> {
+    Ok(judged_as_private(folder.file())?.right)
+}
+
+/// Whether an account that is not trusted can change `file`, a file or a folder, or what is in the folder.
+pub(crate) fn others_can_change(file: &File) -> io::Result<bool> {
+    Ok(judged_as_private(file)?.others_can_change)
+}
+
+fn judged_as_private(file: &File) -> io::Result<Verdict> {
     let me = current_user_sid()?;
-    let verdict = as_made(
-        &Access::of(folder.file())?,
-        FolderKind::State,
-        &me,
-        group::administrators,
-    );
+    let verdict = as_made(&Access::of(file)?, FolderKind::State, &me, group::administrators);
     if let Some(e) = &verdict.administrators_unlisted {
         tracing::warn!(
             error = e as &dyn std::error::Error,
-            "could not list the administrators; a folder one of them can use counts as open to others"
+            "could not list the administrators; what one of them can use counts as open to others"
         );
     }
-    Ok(verdict.right)
+    Ok(verdict)
 }
 
 /// The access list of a state folder and of the files Hole keeps in it: full control for SYSTEM, Administrators and

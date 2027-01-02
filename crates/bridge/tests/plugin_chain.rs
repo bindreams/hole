@@ -110,30 +110,6 @@ async fn the_merged_options_reach_the_child_and_its_output_reaches_the_ring() {
     drop(chain);
 }
 
-/// The Windows lockdown permit is read off the chain, so the chain must report
-/// the file it ran, not the file it was configured with by name.
-#[skuld::test]
-async fn the_chain_reports_the_file_it_was_spawned_from() {
-    let install = installed_stub();
-    let cancel = CancellationToken::new();
-    let chain = start_plugin_chain(
-        &install.admit("host=example.com"),
-        "127.0.0.1",
-        9,
-        None,
-        None,
-        false,
-        &cancel,
-        None,
-    )
-    .await
-    .expect("the stub plugin becomes ready");
-
-    assert_eq!(chain.binary(), install.plugin.path());
-
-    drop(chain);
-}
-
 /// A shipped plugin's transports come from its sitrep `ready`, not from a TCP
 /// self-probe, which could only ever say TCP: the UDP-drop policy needs galoshes'
 /// `tcp,udp`.
