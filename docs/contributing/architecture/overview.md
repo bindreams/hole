@@ -27,8 +27,10 @@ On Windows the service's access list lets the `hole` group and each of its membe
 ({src}`crates/bridge/src/platform/windows/service_access.rs`). Each member has an entry because a person who was added to
 the group since they signed in does not carry it in their token. The entries are brought up to date when the service is
 installed, each time it starts, and by `hole bridge grant-access`. An entry that allows an account the start and nothing else
-is taken to be one of these: it goes if the account is not in the group, even if an administrator made it. If Windows does
-not tell who the members are, their entries stay as they are and only the group's own is made sure of.
+is taken to be one of these: it goes if the account is not in the group, even if an administrator made it. An account that
+was removed from the group keeps the right in what it runs from before, until it signs in again. If Windows does
+not tell who the members are, their entries stay as they are and only the group's own is made sure of. Whoever changes the
+list reads the group under [a lock](file-lock.md#cross-process-locks), so that no change is undone by one that read earlier.
 
 The two modes talk HTTP/1.1 with JSON bodies over an AF_UNIX socket on both platforms. The listener is
 {src}`crates/bridge/src/socket.rs` (`tokio::net::UnixListener` on macOS, `socket2` on Windows), the server is axum in

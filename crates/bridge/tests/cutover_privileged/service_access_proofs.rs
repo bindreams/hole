@@ -11,6 +11,7 @@ use hole_bridge::cutover::os::CutoverOs;
 use hole_bridge::platform::os::{let_the_group_start_the_service, SERVICE_NAME};
 use hole_bridge::service_scm::{run_via_notify, OnStopped, SystemScmActor};
 use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+use windows::Win32::Security::RevertToSelf;
 use windows_service::service::{ServiceAccess, ServiceStartType, ServiceState};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
@@ -103,6 +104,10 @@ fn cutover_global_net_state_an_admitted_member_may_start_the_service_and_not_sto
 
     as_a_standard_user(|| {
         let mut scm = SystemScmActor::open(SERVICE_NAME)?;
+        // What the handles may do is decided by now. Windows grants the wait to a process that has the member's token, and
+        // refuses it to a thread that impersonates that token in an elevated process.
+        // SAFETY: plain FFI on this thread.
+        unsafe { RevertToSelf() }.expect("end the impersonation");
         run_via_notify(&mut scm, OnStopped::Start)
     })
     .expect("the member starts the service");

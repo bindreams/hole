@@ -1,7 +1,8 @@
-use std::collections::VecDeque;
+use std::ffi::OsStr;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
+use util::dir::Dir;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::Authorization::SE_KERNEL_OBJECT;
 use windows::Win32::Security::{
@@ -11,6 +12,8 @@ use windows::Win32::Security::{
 use super::super::token::open_own_token;
 use super::{let_start, set_starters, Starters};
 use crate::ipc::GroupAccounts;
+use crate::own_folders::own_folders_tests::let_others_in;
+use crate::own_folders::service::service_tests::Service;
 use crate::test_support::dacl::{object_dacl_sddl, printed_sddl, set_object_dacl};
 
 const GROUP: &str = "S-1-5-21-1234567890-1234567890-1234567890-1093";
@@ -168,64 +171,68 @@ fn group(members: Option<&[&str]>) -> Option<GroupAccounts> {
     })
 }
 
-/// The list is right for the last reading, whatever those before it told.
+/// A member who has left loses the right, unless nobody can say who the members are.
 #[skuld::test]
-fn the_list_is_written_until_the_group_is_read_as_it_was_written() {
+fn the_list_is_written_as_the_group_is_read() {
     let former = format!("{OF_A_NEW_SERVICE}{}", start(MEMBER));
     let with_the_group = format!("{OF_A_NEW_SERVICE}{}", start(GROUP));
-    let with = |sid| format!("{with_the_group}{}", start(sid));
-    // Per row: what is read, whether the members are known in the end, and the list then.
-    let rows: [(&str, Vec<Option<GroupAccounts>>, bool, String); 6] = [
+    // Per row: what is read, whether that is without an error, and the list then.
+    let rows = [
+        (group(None), false, format!("{former}{}", start(GROUP))),
+        (group(Some(&[])), true, with_the_group.clone()),
         (
-            "unread, then none",
-            vec![group(None), group(Some(&[])), group(Some(&[]))],
+            group(Some(&[OTHER_MEMBER])),
             true,
-            with_the_group.clone(),
+            format!("{with_the_group}{}", start(OTHER_MEMBER)),
         ),
-        (
-            "unread, then another",
-            vec![group(None), group(Some(&[OTHER_MEMBER])), group(Some(&[OTHER_MEMBER]))],
-            true,
-            with(OTHER_MEMBER),
-        ),
-        (
-            "unread twice",
-            vec![group(None), group(None)],
-            false,
-            format!("{former}{}", start(GROUP)),
-        ),
-        (
-            "none, then unread",
-            vec![group(Some(&[])), group(None)],
-            false,
-            with_the_group.clone(),
-        ),
-        (
-            "none twice",
-            vec![group(Some(&[])), group(Some(&[]))],
-            true,
-            with_the_group.clone(),
-        ),
-        (
-            "unread, then no group",
-            vec![group(None), None, None],
-            true,
-            OF_A_NEW_SERVICE.to_owned(),
-        ),
+        (None, true, OF_A_NEW_SERVICE.to_owned()),
     ];
-    for (case, reads, is_known, expected) in rows {
+    let service = Service::installed();
+    for (row, (read, is_known, expected)) in rows.into_iter().enumerate() {
         let object = object_with(&former);
-        let mut reads = VecDeque::from(reads);
-        let read = || {
-            Ok(reads
-                .pop_front()
-                .unwrap_or_else(|| panic!("{case}: a reading that is not stated")))
-        };
 
-        let ended = let_start(HANDLE(object.as_raw_handle()), SE_KERNEL_OBJECT, read);
+        let ended = let_start(&service.own, HANDLE(object.as_raw_handle()), SE_KERNEL_OBJECT, || {
+            Ok(read)
+        });
 
-        assert_eq!(ended.is_ok(), is_known, "{case}: {ended:?}");
-        assert_eq!(object_dacl_sddl(&object), printed_sddl(&expected), "{case}");
-        assert!(reads.is_empty(), "{case}: readings that nobody asked for");
+        assert_eq!(ended.is_ok(), is_known, "row {row}: {ended:?}");
+        assert_eq!(object_dacl_sddl(&object), printed_sddl(&expected), "row {row}");
     }
+}
+
+/// Another process that wrote between the reading of the group and the write would be undone by it.
+#[skuld::test]
+fn the_group_is_read_while_no_other_process_can_write_the_list() {
+    let service = Service::installed();
+    let state = Dir::open(&service.own.state, false, None).unwrap();
+    let is_free = || {
+        let locked = file_lock::Exclusive::try_acquire_in(&state, OsStr::new("service-access.lock"));
+        locked.unwrap().is_some()
+    };
+    let object = object_with(OF_A_NEW_SERVICE);
+    assert!(is_free());
+
+    let_start(&service.own, HANDLE(object.as_raw_handle()), SE_KERNEL_OBJECT, || {
+        assert!(!is_free(), "another can write now");
+        Ok(group(Some(&[MEMBER])))
+    })
+    .unwrap();
+
+    assert!(is_free());
+}
+
+/// A lock that others can hold would keep the service from starting.
+#[skuld::test]
+fn in_a_folder_that_others_can_change_nothing_is_locked_or_written() {
+    let service = Service::installed();
+    let_others_in(&service.own.state);
+    let object = object_with(OF_A_NEW_SERVICE);
+
+    let_start(&service.own, HANDLE(object.as_raw_handle()), SE_KERNEL_OBJECT, || {
+        panic!("the group is read without the lock")
+    })
+    .unwrap_err();
+
+    assert!(!service.own.state.join("service-access.lock").exists());
+    assert_eq!(object_dacl_sddl(&object), printed_sddl(OF_A_NEW_SERVICE));
 }

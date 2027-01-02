@@ -14,6 +14,11 @@ folder](privileged-folders.md#the-bridges-own-folders). The error of a lock that
 `NotLocked::path` has it, and only `hole bridge run --service` prints it, and logs it. A state file takes no lock file
 of its own.
 
+On Windows `service-access.lock`, in the installed service's state folder, keeps the changes of the service's access list
+apart (`lock_service_access`, {src}`crates/bridge/src/own_folders/service.rs`). Nobody but SYSTEM and Administrators can open
+it there, so no other account can keep the service's start waiting. If the folder is wrong, `grant-access` and an install change
+nothing in the list, and the next start of the service, which repairs the folder first, does it.
+
 Whatever is at the lock's name is chosen by an attacker, and the name can change between any two calls that take it.
 `Exclusive` therefore decides on what an attacker cannot change once the file is open. The protocol, in the module doc:
 

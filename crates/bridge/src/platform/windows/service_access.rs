@@ -23,6 +23,7 @@ use super::process_access::{change_dacl, LocalMemory};
 use super::{open_error_is_absent, scm_failure, SERVICE_NAME};
 use crate::group::sid_to_string;
 use crate::ipc::{admitted_sids, with_members_or_group_alone, GroupAccounts};
+use crate::own_folders::service::{lock_service_access, ServiceFolders};
 use crate::service_scm::call_error::ScmCall;
 
 /// The rights to read and write a service's access list.
@@ -46,43 +47,37 @@ pub fn let_the_group_start_the_service() -> io::Result<()> {
 }
 
 /// [`let_the_group_start_the_service`] through a handle with [`ACCESS_LIST_RIGHTS`].
-///
-/// Several processes can do this at once, and one that read the group earlier can write later. So each that has written
-/// reads the group again, and goes round if it has changed: the last to write has written the group as it is.
 pub(super) fn let_the_group_start(service: &Service) -> io::Result<()> {
     let object = HANDLE(service.raw_handle().cast());
-    let_start(object, SE_SERVICE, GroupAccounts::read)
+    let_start(&ServiceFolders::installed(), object, SE_SERVICE, GroupAccounts::read)
 }
 
-/// [`let_the_group_start`] for the group that `read` reads, in the access list of `object`.
+/// [`let_the_group_start`] for the group that `read` reads, in the access list of `object`, with the lock in the folders
+/// `own`.
+///
+/// Several processes can do this at once. Each reads the group and the list under the lock, so the last to write has read
+/// both last.
 fn let_start(
+    own: &ServiceFolders,
     object: HANDLE,
     kind: SE_OBJECT_TYPE,
-    mut read: impl FnMut() -> io::Result<Option<GroupAccounts>>,
+    read: impl FnOnce() -> io::Result<Option<GroupAccounts>>,
 ) -> io::Result<()> {
-    let mut accounts = read()?;
-    loop {
-        let written = match &accounts {
-            // A member who has not signed in since joining can start the service by their own entry alone.
-            Some(group) if group.members_unread.is_some() => {
-                set_starters(object, kind, Starters::AtLeast(&group.group_sid))?
-            }
-            Some(group) => with_members_or_group_alone(&group.member_sids, |members| {
-                let admitted = admitted_sids(&group.group_sid, members);
-                set_starters(object, kind, Starters::Exactly(&admitted))
-            })?,
-            None => set_starters(object, kind, Starters::Exactly(&[]))?,
-        };
-        if !written {
-            break;
+    let _one_at_a_time = lock_service_access(own)?;
+    let accounts = read()?;
+    let written = match &accounts {
+        // A member who has not signed in since joining can start the service by their own entry alone.
+        Some(group) if group.members_unread.is_some() => {
+            set_starters(object, kind, Starters::AtLeast(&group.group_sid))?
         }
+        Some(group) => with_members_or_group_alone(&group.member_sids, |members| {
+            let admitted = admitted_sids(&group.group_sid, members);
+            set_starters(object, kind, Starters::Exactly(&admitted))
+        })?,
+        None => set_starters(object, kind, Starters::Exactly(&[]))?,
+    };
+    if written {
         info!("set who may start the service from the hole group");
-        let now = read()?;
-        let is_same = names(&now) == names(&accounts);
-        accounts = now;
-        if is_same {
-            break;
-        }
     }
     accounts.and_then(|group| group.members_unread).map_or(Ok(()), Err)
 }
@@ -96,19 +91,8 @@ enum Starters<'a> {
     AtLeast(&'a str),
 }
 
-/// What an access list is made from: the group, and its members if they could be read.
-fn names(accounts: &Option<GroupAccounts>) -> Option<(&str, Option<&[String]>)> {
-    accounts.as_ref().map(|group| {
-        let members = match group.members_unread {
-            Some(_) => None,
-            None => Some(group.member_sids.as_slice()),
-        };
-        (group.group_sid.as_str(), members)
-    })
-}
-
 /// Gives the `starters` their entries in the access list of `object`. Returns whether it wrote the list, which it does only
-/// to change it.
+/// to change it. It reads the list first, so the caller keeps other writers out.
 fn set_starters(object: HANDLE, kind: SE_OBJECT_TYPE, starters: Starters<'_>) -> io::Result<bool> {
     change_dacl(object, kind, |old| {
         // SAFETY: `change_dacl` hands over a valid list that outlives this closure.

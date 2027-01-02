@@ -510,6 +510,21 @@ pub(crate) fn lock_registration(
     file_lock::Exclusive::acquire_in(&logs, name, None)
 }
 
+/// The lock file of [`lock_service_access`].
+#[cfg(target_os = "windows")]
+pub(super) const SERVICE_ACCESS_LOCK: &str = "service-access.lock";
+
+/// The lock of whoever changes the service's access list. Waits while another holds it. It is in the state folder, where
+/// only administrators can open it and so keep others waiting. An error if that folder is wrong.
+///
+/// The start-type lock is no substitute: an uninstall holds it while it waits for the service to end, which may be waiting
+/// for this one.
+#[cfg(target_os = "windows")]
+pub(crate) fn lock_service_access(own: &ServiceFolders) -> io::Result<file_lock::Exclusive> {
+    let state = open_state(own).map_err(io::Error::other)?;
+    file_lock::Exclusive::acquire_in(&state.folder, OsStr::new(SERVICE_ACCESS_LOCK), None)
+}
+
 /// Why there is no lock in the state folder [`open_state`] returned.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StateNotLocked {
