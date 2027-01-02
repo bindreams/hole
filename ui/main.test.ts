@@ -195,6 +195,7 @@ describe("init ordering", () => {
     ["connected", true],
     ["disconnect_failed", true],
     ["connecting", false],
+    ["reconnecting", false],
     ["disconnecting", false],
     ["stopped", false],
     ["connect_failed", false],

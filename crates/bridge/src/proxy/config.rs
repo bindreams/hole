@@ -184,6 +184,9 @@ pub enum ProxyError {
     NoConfig(#[from] NoConfig),
     #[error("proxy already running")]
     AlreadyRunning,
+    /// The bridge tries to connect again by itself: Disconnect before connecting to something else.
+    #[error("Hole tries to connect again already")]
+    Reconnecting,
     /// The start was cancelled via `CancellationToken` before it could complete.
     /// Not recorded as `last_error` — the user asked for the cancel, so it is not
     /// a diagnostic failure.
@@ -344,6 +347,64 @@ pub enum ProxyError {
     },
 }
 
+/// How a start ended without a session, for what follows from it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartFailure {
+    /// It was taken back.
+    Cancelled,
+    /// There was nothing to connect with.
+    NoConfig,
+    /// None was made: a connection is there, or is being tried.
+    Refused,
+    /// It was tried, and did not connect.
+    Failed,
+}
+
+impl ProxyError {
+    /// The one exhaustive match behind [`StartedBy::is_tried_again`](crate::started_by::StartedBy::is_tried_again).
+    pub(crate) fn start_failure(&self) -> StartFailure {
+        match self {
+            Self::Cancelled => StartFailure::Cancelled,
+            Self::NoConfig(_) => StartFailure::NoConfig,
+            Self::AlreadyRunning => StartFailure::Refused,
+            Self::Reconnecting => StartFailure::Refused,
+            Self::InvalidMethod(_) => StartFailure::Failed,
+            Self::InvalidKeyMaterial { .. } => StartFailure::Failed,
+            Self::Runtime(_) => StartFailure::Failed,
+            Self::Gateway(_) => StartFailure::Failed,
+            Self::DohBootstrap(_) => StartFailure::Failed,
+            Self::RouteSetup(_) => StartFailure::Failed,
+            Self::DeviceLost(_) => StartFailure::Failed,
+            Self::NoIpv4 => StartFailure::Failed,
+            Self::AddressTaken => StartFailure::Failed,
+            Self::AddressConflict(_) => StartFailure::Failed,
+            Self::EngineStopped(_) => StartFailure::Failed,
+            Self::WintunMissing { .. } => StartFailure::Failed,
+            Self::WintunLoad { .. } => StartFailure::Failed,
+            Self::Plugin(_) => StartFailure::Failed,
+            Self::PluginResolve(_) => StartFailure::Failed,
+            Self::MalformedPluginOptions { .. } => StartFailure::Failed,
+            Self::PluginOptionSetsHandoff(_) => StartFailure::Failed,
+            Self::BindRace { .. } => StartFailure::Failed,
+            Self::TunnelRequiresSocks5 => StartFailure::Failed,
+            Self::NoListenersEnabled => StartFailure::Failed,
+            Self::DuplicateListenerPort { .. } => StartFailure::Failed,
+            Self::InvalidListenerPort { .. } => StartFailure::Failed,
+            Self::ForwarderSelfTestFailed { .. } => StartFailure::Failed,
+            Self::TunnelSilent { .. } => StartFailure::Failed,
+            Self::NoTunnelConnection { .. } => StartFailure::Failed,
+            Self::TunnelSetupIncomplete { .. } => StartFailure::Failed,
+            Self::NetworkBlocked => StartFailure::Failed,
+            Self::LeftoverRoutes(_) => StartFailure::Failed,
+            Self::ServerNeedsIpv6 => StartFailure::Failed,
+            Self::TunIpv6(_) => StartFailure::Failed,
+            Self::OnlyIpv6Resolvers => StartFailure::Failed,
+            Self::ForeignAdapter { .. } => StartFailure::Failed,
+            Self::DnsConfinementFailed { .. } => StartFailure::Failed,
+        }
+    }
+}
+
 /// Shown for a machine that is offline as well as for one whose route to the server is blocked: the system answers both
 /// alike.
 const NO_SERVER_ROUTE_MESSAGE: &str = "This computer has no usable network route to the server. Check that it is \
@@ -363,6 +424,7 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
         match e {
             ProxyError::Cancelled => StartError::Cancelled,
             ProxyError::AlreadyRunning => StartError::AlreadyRunning,
+            ProxyError::Reconnecting => StartError::Reconnecting,
             ProxyError::NetworkBlocked => StartError::NetworkBlocked,
             ProxyError::NoConfig(NoConfig::NoServerSelected) => StartError::NoServerSelected,
             ProxyError::NoConfig(NoConfig::SettingsUnreadable) => StartError::SettingsUnreadable,

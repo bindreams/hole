@@ -217,7 +217,13 @@ impl Routing for StubRouting {
         }
     }
     fn upstream(&self) -> Result<tun_engine::gateway::Upstream, RoutingError> {
-        unreachable!("the product does not read it yet")
+        Ok(crate::test_support::upstream::over_ipv4(1))
+    }
+
+    type NetChanges = crate::test_support::net_changes::StatedNetChanges;
+
+    fn net_changes(&self) -> std::io::Result<Self::NetChanges> {
+        Ok(crate::test_support::net_changes::StatedNetChanges::none())
     }
     fn has_default_route(&self) -> Result<bool, RoutingError> {
         unreachable!("only the diagnostics poll reads it")

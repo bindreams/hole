@@ -189,3 +189,64 @@ fn a_start_that_broke_off_is_why_nothing_runs_and_ends_no_session() {
     assert_eq!((report.state, report.death_reason), (ConnectionState::Connected, None));
     assert!(connection.last_failed());
 }
+
+fn next_try(in_secs: u64) -> NextTry {
+    NextTry {
+        mode: TunnelMode::Full,
+        due: tokio::time::Instant::now() + Duration::from_secs(in_secs),
+    }
+}
+
+/// From the first failed try to the connection, and no moment between reads as stopped.
+#[skuld::test]
+fn a_connection_that_is_tried_again_is_reconnecting_until_it_is_made() {
+    let connection = Connection::default();
+    let need = || connection.changes().borrow().need();
+    let first = connection.begin(Change::Connecting);
+    assert_eq!(told(&connection), (ConnectionState::Connecting, false, false));
+    let retry = connection.publish_retry(next_try(5));
+    drop(first);
+    assert_eq!(told(&connection), (ConnectionState::Reconnecting, false, false));
+    assert_eq!(need(), Need::Retry(retry.next()));
+
+    let second = connection.begin(Change::Connecting);
+    assert_eq!(told(&connection), (ConnectionState::Reconnecting, false, false));
+    assert_eq!(need(), Need::Nothing, "a try is under way");
+    retry.set(next_try(10));
+    drop(second);
+    assert_eq!(need(), Need::Retry(retry.next()));
+
+    let third = connection.begin(Change::Connecting);
+    let session = session();
+    let started_at = session.started_at;
+    let live = connection.publish_session(session);
+    drop(retry);
+    drop(third);
+    assert_eq!(told(&connection), (ConnectionState::Connected, true, true));
+    assert_eq!(need(), Need::Watch { started_at });
+    connection.record_death("it died");
+    assert_eq!(need(), Need::Nothing, "whoever found out ends it");
+    drop(live);
+}
+
+#[skuld::test]
+fn a_disconnect_from_a_connection_that_is_tried_again_ends_in_stopped() {
+    let connection = Connection::default();
+    let retry = connection.publish_retry(next_try(5));
+    let disconnecting = connection.begin(Change::Disconnecting);
+    assert_eq!(connection.report().state, ConnectionState::Disconnecting);
+    drop(retry);
+    drop(disconnecting);
+    assert_eq!(connection.report().state, ConnectionState::Stopped);
+}
+
+/// A server can be tested between two tries, and during one the traffic may move.
+#[skuld::test]
+fn it_is_quiet_between_two_tries_and_not_during_one() {
+    let connection = Connection::default();
+    let _retry = connection.publish_retry(next_try(5));
+    let before = connection.quiet().now_or_never().expect("nothing is under way");
+    let _second = connection.begin(Change::Connecting);
+    assert!(!before.lasts());
+    assert!(connection.quiet().now_or_never().is_none());
+}

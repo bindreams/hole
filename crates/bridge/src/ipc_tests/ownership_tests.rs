@@ -88,7 +88,13 @@ async fn a_start_outlives_the_client_that_asked_for_it() {
     let next = start(&state).await;
     assert!(
         saved == connected(sample_config())
-            && matches!(next, Err(StartHandlerError::Failed(StartError::AlreadyRunning))),
+            && matches!(
+                next,
+                Err(StartHandlerError::Failed(FailedStart {
+                    error: StartError::AlreadyRunning,
+                    ..
+                }))
+            ),
         "saved {saved:?}, and the next start is answered {next:?}"
     );
 }

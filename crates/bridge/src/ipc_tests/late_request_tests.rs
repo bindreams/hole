@@ -299,7 +299,13 @@ async fn a_start_that_waits_for_the_proxy_past_an_unblock_that_names_it_connects
     let answer = start.await;
     assert_eq!(manager.lock().await.state(), ProxyState::Stopped);
     assert!(
-        matches!(answer, Err(StartHandlerError::Failed(StartError::Cancelled))),
+        matches!(
+            answer,
+            Err(StartHandlerError::Failed(FailedStart {
+                error: StartError::Cancelled,
+                ..
+            }))
+        ),
         "it is cancelled"
     );
 }
@@ -350,7 +356,10 @@ async fn a_start_that_comes_while_the_unblock_that_names_it_releases_is_refused(
     assert!(
         matches!(
             answer,
-            Poll::Ready(Err(StartHandlerError::Failed(StartError::Cancelled)))
+            Poll::Ready(Err(StartHandlerError::Failed(FailedStart {
+                error: StartError::Cancelled,
+                ..
+            })))
         ),
         "it is refused at once"
     );

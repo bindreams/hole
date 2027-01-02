@@ -12,6 +12,7 @@ export function isSettled(state: ConnectionState): boolean {
     case "silent":
       return true;
     case "connecting":
+    case "reconnecting":
     case "disconnecting":
     case "checking":
       return false;
@@ -28,6 +29,7 @@ export function commandFor(state: ConnectionState): Command {
     case "checking":
       return "start_proxy";
     case "connecting":
+    case "reconnecting":
     case "connected":
     case "disconnecting":
     case "disconnect_failed":
@@ -54,6 +56,8 @@ export function statusTextFor(shown: NamedState): string {
       return shown.bridge_notice ?? "Disconnected";
     case "connecting":
       return "Connecting...";
+    case "reconnecting":
+      return "Reconnecting...";
     case "connected":
       return "Connected";
     case "disconnecting":
@@ -79,6 +83,7 @@ export function statusWordClassFor(state: ConnectionState): string {
     case "silent":
       return "off";
     case "connecting":
+    case "reconnecting":
     case "disconnecting":
     case "checking":
       return "transitioning";
@@ -98,6 +103,7 @@ export function powerBtnClassFor(state: ConnectionState): string {
       return "power-btn on";
     case "stopped":
     case "connecting":
+    case "reconnecting":
     case "connected":
     case "disconnecting":
     case "checking":

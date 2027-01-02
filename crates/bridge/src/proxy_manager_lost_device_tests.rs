@@ -718,7 +718,7 @@ fn a_start_at_boot_hands_the_lost_device_back() {
 
         assert!(matches!(started, Err(ProxyError::DeviceLost(_))), "{started:?}");
         assert_eq!(rig.tun.opens(), 1);
-        assert_eq!(rig.block_releases(), 1, "as of every failed start");
+        assert_eq!(rig.block_releases(), 1, "no connection is on record");
         assert!(rig.pm.last_error().is_some());
     });
 }

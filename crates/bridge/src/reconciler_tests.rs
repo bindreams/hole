@@ -1116,6 +1116,34 @@ fn teardown_keeps_a_cover_only_while_the_intent_and_the_target_authorise_it() {
     }
 }
 
+/// What was put up for a connection on record is settled as at a teardown, and what was put up for any other goes.
+#[skuld::test]
+fn a_failed_start_keeps_its_block_only_for_a_connection_on_record() {
+    use CoverDisposition::{KeepEngaged, ReleaseNow};
+    use CoverPresence::{Absent, Live, Unreachable};
+    let connected = connected();
+    for (intent, presence, target, expected) in [
+        (Intent::On, Live, &connected, KeepEngaged),
+        (Intent::Unreadable, Live, &connected, KeepEngaged),
+        // Lockdown was turned off meanwhile.
+        (Intent::Off, Live, &connected, ReleaseNow),
+        (Intent::Unset, Live, &connected, ReleaseNow),
+        (Intent::Off, Absent, &connected, KeepEngaged),
+        (Intent::Off, Unreachable, &connected, KeepEngaged),
+        (Intent::On, Live, &Target::Off, ReleaseNow),
+        (Intent::On, Absent, &Target::Off, ReleaseNow),
+        (Intent::On, Unreachable, &Target::Off, ReleaseNow),
+        (Intent::On, Live, &Target::Unreadable, ReleaseNow),
+        (Intent::Off, Unreachable, &Target::Unreadable, ReleaseNow),
+    ] {
+        assert_eq!(
+            failed_start_cover_disposition(intent, presence, target),
+            expected,
+            "intent={intent:?} presence={presence:?} target={target:?}"
+        );
+    }
+}
+
 // Contract guards =====================================================================================================
 
 /// Whether `line` DECIDES from a value rather than merely naming or
@@ -1179,7 +1207,7 @@ fn session_event_policy_lives_on_the_type_not_at_call_sites() {
 /// The same rule for [`crate::coverage::Coverage`] and the [`crate::coverage::CoverPlan`] it yields: whether a
 /// start engages, hands over or releases the transient cover is decided once, by `Coverage::plan`, and a call
 /// site that matched a `Coverage` variant would make its own decision. `CoverPlan` has no methods; the one
-/// sanctioned `match` on it is the dispatch in `ProxyManager::start_begun`, each arm exactly once.
+/// sanctioned `match` on it is the dispatch in `ProxyManager::start_once`, each arm exactly once.
 #[skuld::test]
 fn coverage_policy_lives_on_the_type_not_at_call_sites() {
     let offenders = decisions_outside(&["coverage.rs"], "Coverage::");
@@ -1191,12 +1219,12 @@ fn coverage_policy_lives_on_the_type_not_at_call_sites() {
     );
 
     // `proxy_manager.rs` is scanned apart: its `CoverPlan` decisions must be exactly the dispatch arms, each once,
-    // inside `start_begun`. A moved or duplicated arm, or a decision elsewhere in the file, is an offender.
+    // inside `start_once`. A moved or duplicated arm, or a decision elsewhere in the file, is an offender.
     let offenders = decisions_outside(&["coverage.rs", "proxy_manager.rs"], "CoverPlan::");
     assert!(
         offenders.is_empty(),
         "per-variant CoverPlan policy decided outside `coverage.rs` and the one dispatch match in \
-         `start_begun`:\n  {}\n\
+         `start_once`:\n  {}\n\
          Add a method to `CoverPlan` (one exhaustive match) and ask it instead.",
         offenders.join("\n  ")
     );
@@ -1210,13 +1238,13 @@ fn coverage_policy_lives_on_the_type_not_at_call_sites() {
         .collect();
     let mut want: Vec<(String, String)> = DISPATCH_ARMS
         .iter()
-        .map(|arm| ("start_begun".to_string(), (*arm).to_string()))
+        .map(|arm| ("start_once".to_string(), (*arm).to_string()))
         .collect();
     found.sort();
     want.sort();
     assert_eq!(
         found, want,
-        "the `CoverPlan` decisions in `proxy_manager.rs` must be the dispatch arms, once each, in `start_begun`"
+        "the `CoverPlan` decisions in `proxy_manager.rs` must be the dispatch arms, once each, in `start_once`"
     );
 }
 

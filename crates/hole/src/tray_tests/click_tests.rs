@@ -49,7 +49,7 @@ impl Bridge {
                 tokio::select! {
                     () = answer.notified() => Ok(ack()),
                     () = cancelled.notified() => {
-                        Err((StatusCode::INTERNAL_SERVER_ERROR, Json(StartError::Cancelled)))
+                        Err((StatusCode::INTERNAL_SERVER_ERROR, Json(StartError::Cancelled.not_tried_again())))
                     }
                 }
             }

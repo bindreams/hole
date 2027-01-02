@@ -31,6 +31,7 @@ fn public_connection_table() {
     for (state, expected) in [
         (ConnectionState::Connected, Connection::Connected),
         (ConnectionState::Connecting, Connection::Connecting),
+        (ConnectionState::Reconnecting, Connection::Connecting),
         (ConnectionState::Disconnecting, Connection::Disconnecting),
         (ConnectionState::Stopped, Connection::Disconnected),
     ] {

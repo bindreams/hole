@@ -142,6 +142,9 @@ the installed bridge from a shell without the GUI.
 | `hole proxy stop`                           | Stops the proxy.                                           |
 | `hole proxy test-server --config-file PATH` | Runs one connectivity test against the server in the file. |
 
+While Hole is [reconnecting](architecture/crash-recovery.md#trying-a-failed-connection-again), `hole proxy start` says "Hole
+is reconnecting. Disconnect first." and exits with status 1. `hole proxy stop` is that Disconnect.
+
 Ctrl+C on `hole proxy start` ends only the command. The bridge goes on with the start, and `hole proxy stop` ends it.
 
 When `hole proxy stop` ends the proxy and cannot undo everything, it prints what is left (routes, a block, or a target that

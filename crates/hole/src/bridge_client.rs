@@ -251,7 +251,7 @@ impl BridgeClient {
                 } else if resp.status() == http::StatusCode::CONFLICT {
                     Err(ClientError::ConcurrentStart)
                 } else if resp.status().is_server_error() {
-                    let failed = |message| StartError::Failed { message };
+                    let failed = |message| StartError::Failed { message }.not_tried_again();
                     Ok(BridgeResponse::StartFailed(parse_typed_error(resp, failed).await))
                 } else {
                     Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(resp.status())))

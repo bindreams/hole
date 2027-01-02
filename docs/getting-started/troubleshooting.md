@@ -95,6 +95,20 @@ A server with an IPv6 address needs IPv6 on. It can be off for one adapter, in i
 Version 6 (TCP/IPv6)**, or for the computer, in the registry: see Microsoft's
 [Configure IPv6 for advanced users](https://learn.microsoft.com/en-us/troubleshoot/windows-server/networking/configure-ipv6-in-windows).
 
+### A connection that Hole keeps trying
+
+**Reconnecting...** means that a connection Hole should have, such as the one it makes when the computer starts, failed, and
+that Hole tries it again. The first wait is 5 seconds, and each one after it is twice as long, up to 5 minutes. When the
+computer gets a network, or changes to another one, Hole tries at once. In SOCKS-only mode it does not follow the network
+and only waits. When you change the server or another setting, Hole tries at once with the new one.
+
+To stop it, choose **Disconnect**. To connect to something else from the command line, disconnect first: `hole proxy start`
+answers "Hole is reconnecting. Disconnect first."
+
+**Unblock Network** lifts the block and turns **Lockdown** off, and Hole goes on trying. With **Lockdown** off, traffic leaves
+outside the tunnel until the connection is up. If it does not come up, [collect the logs](#collecting-the-logs):
+`bridge.log` holds the reason each try failed.
+
 ### A connect that does not end
 
 Windows can remove Hole's network adapter during a connect. Hole then tries again until it connects, and the app keeps

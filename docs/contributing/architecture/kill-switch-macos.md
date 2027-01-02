@@ -127,8 +127,8 @@ pf disabled" and `Reenable` loads the ruleset into an *enabled* pf. Only a conne
 one of three things:
 
 - **The boot connect reaches the install step** (T1). `Reenable` installs the cover again from the record.
-- **The boot connect fails before the install step** (T3). The host stays open and the record stays, so the next connect
-  that gets that far installs the cover again.
+- **The boot connect fails before the install step** (T3). The host stays open and the record stays, so the next
+  [try](crash-recovery.md#trying-a-failed-connection-again) that gets that far installs the cover again.
 - **There is no boot connect.** At the first start in a boot, the startup preference **Do not connect** makes the target `Off` and T16 releases the
   record, so the host stays open; the intent stays `On`, so a later connect installs a fresh cover. A target that cannot
   be read holds the record and connects nothing, which leaves the host open too.

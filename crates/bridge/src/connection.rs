@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use hole_common::protocol::{ConnectionState, InvalidFilter};
+use hole_common::protocol::{ConnectionState, InvalidFilter, TunnelMode};
 use tokio::sync::watch;
 use tun_engine::routing::failclosed::InstallStamp;
 use tun_engine::routing::BlockedIpv6;
@@ -17,7 +17,7 @@ use crate::traffic::{TrafficMeter, TrafficMetrics};
 #[derive(Clone, Default)]
 pub(crate) struct Connection(watch::Sender<Facts>);
 
-/// Outside this module, only a sign that something changed.
+/// Outside this module, a sign that something changed, and [`Facts::need`].
 #[derive(Default)]
 pub(crate) struct Facts {
     under_way: Option<Change>,
@@ -25,6 +25,8 @@ pub(crate) struct Facts {
     /// How many changes have begun, and how many sessions have died.
     begun: u64,
     session: Option<SessionFacts>,
+    /// The next try of a connection that should exist, whose last one failed. Stays while that try is under way.
+    retry: Option<NextTry>,
     /// The cover that a failed covered start holds.
     held_cover: Option<InstallStamp>,
     /// Why no session runs, if nobody asked for that: the last one ended by itself, or the start that was to make one
@@ -32,6 +34,24 @@ pub(crate) struct Facts {
     death_reason: Option<&'static str>,
     /// What the last operation failed with. It can name a path or a host, so no answer carries it.
     last_error: Option<String>,
+}
+
+/// When a connection that should exist is tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NextTry {
+    pub(crate) mode: TunnelMode,
+    pub(crate) due: tokio::time::Instant,
+}
+
+/// What a connection that nobody is changing wants of the bridge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Need {
+    Nothing,
+    /// The session that began at `started_at` runs.
+    Watch {
+        started_at: Instant,
+    },
+    Retry(NextTry),
 }
 
 /// What the manager is doing to the connection. It moves the machine's traffic into the tunnel or out of it, so what a
@@ -72,6 +92,9 @@ pub(crate) struct SessionFacts {
 /// A session's place in a [`Connection`], until this drops.
 pub(crate) struct PublishedSession(Connection);
 
+/// A [`NextTry`]'s place in a [`Connection`], until this drops.
+pub(crate) struct PublishedRetry(Connection);
+
 /// A held cover's place in a [`Connection`], until this drops.
 pub(crate) struct PublishedCover(Connection);
 
@@ -90,13 +113,27 @@ pub(crate) struct Report {
 
 impl Facts {
     fn state(&self) -> ConnectionState {
-        match (self.under_way, &self.session, self.death_reason) {
-            (Some(Change::Connecting), _, _) => ConnectionState::Connecting,
-            (Some(Change::Disconnecting), _, _) => ConnectionState::Disconnecting,
-            (None, Some(_), None) => ConnectionState::Connected,
+        match (self.under_way, &self.session, self.death_reason, self.retry) {
+            (Some(Change::Connecting), _, _, None) => ConnectionState::Connecting,
+            (Some(Change::Connecting), _, _, Some(_)) => ConnectionState::Reconnecting,
+            (Some(Change::Disconnecting), _, _, _) => ConnectionState::Disconnecting,
+            (None, Some(_), None, _) => ConnectionState::Connected,
             // It died, and whoever found out ends it next.
-            (None, Some(_), Some(_)) => ConnectionState::Disconnecting,
-            (None, None, _) => ConnectionState::Stopped,
+            (None, Some(_), Some(_), _) => ConnectionState::Disconnecting,
+            (None, None, _, None) => ConnectionState::Stopped,
+            (None, None, _, Some(_)) => ConnectionState::Reconnecting,
+        }
+    }
+
+    pub(crate) fn need(&self) -> Need {
+        match (self.under_way, &self.session, self.death_reason, self.retry) {
+            (Some(_), _, _, _) => Need::Nothing,
+            (None, Some(session), None, _) => Need::Watch {
+                started_at: session.started_at,
+            },
+            (None, Some(_), Some(_), _) => Need::Nothing,
+            (None, None, _, Some(next)) => Need::Retry(next),
+            (None, None, _, None) => Need::Nothing,
         }
     }
 
@@ -106,6 +143,7 @@ impl Facts {
             ConnectionState::Connected => true,
             ConnectionState::Stopped => true,
             ConnectionState::Connecting => false,
+            ConnectionState::Reconnecting => self.under_way.is_none(),
             ConnectionState::Disconnecting => false,
         }
     }
@@ -160,6 +198,15 @@ impl Connection {
             facts.session = Some(session);
         });
         PublishedSession(self.clone())
+    }
+
+    /// The state is [`ConnectionState::Reconnecting`] from here on, unless a session runs or a stop is under way.
+    pub(crate) fn publish_retry(&self, next: NextTry) -> PublishedRetry {
+        self.0.send_modify(|facts| {
+            debug_assert!(facts.retry.is_none(), "one connection to try again at a time");
+            facts.retry = Some(next);
+        });
+        PublishedRetry(self.clone())
     }
 
     pub(crate) fn publish_held_cover(&self, cover: InstallStamp) -> PublishedCover {
@@ -246,6 +293,18 @@ impl Connection {
     }
 }
 
+impl PublishedRetry {
+    pub(crate) fn next(&self) -> NextTry {
+        let Self(Connection(facts)) = self;
+        facts.borrow().retry.expect("published until `self` drops")
+    }
+
+    pub(crate) fn set(&self, next: NextTry) {
+        let Self(Connection(facts)) = self;
+        facts.send_modify(|facts| facts.retry = Some(next));
+    }
+}
+
 impl Quiet {
     /// Whether no change has begun and no session has died since.
     pub(crate) fn lasts(&self) -> bool {
@@ -271,6 +330,13 @@ impl Drop for PublishedSession {
     fn drop(&mut self) {
         let Self(Connection(facts)) = self;
         facts.send_modify(|facts| facts.session = None);
+    }
+}
+
+impl Drop for PublishedRetry {
+    fn drop(&mut self) {
+        let Self(Connection(facts)) = self;
+        facts.send_modify(|facts| facts.retry = None);
     }
 }
 

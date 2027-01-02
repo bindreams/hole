@@ -3,6 +3,7 @@
 
 use super::boot_connect_tests::{assert_told_of_a_panic, held_proxy, one_thread, panics_once, Booted, Starting};
 use super::ownership_tests::connected;
+use super::reconnect_tests::Tries;
 use super::settings_connect_tests::one_server;
 use super::*;
 use crate::boot_session::StartupChoice::{self, Commanded, Due, NotDue, Unknown};
@@ -45,7 +46,7 @@ async fn start_over(starting: Starting, answers: impl IntoIterator<Item = Startu
 }
 
 /// Waits until the bridge is done with a start of its own or of the computer. Returns whether it applied the choice.
-async fn settled(booted: &Booted, side: &mut BootSide) -> bool {
+pub(super) async fn settled(booted: &Booted, side: &mut BootSide) -> bool {
     let applied = loop {
         match side.next_call().await {
             BootCall::Settle { applied, .. } => break applied,
@@ -553,6 +554,49 @@ fn a_connect_after_a_late_answer_is_told_and_a_disconnect_ends_it() {
             "the connect was made"
         );
         assert_eq!(booted.target(), Target::Off);
+        booted.stop().await;
+    });
+}
+
+/// The computer starts while the bridge still tries a connection of the time before.
+#[skuld::test]
+fn the_startup_choice_replaces_a_connection_that_is_tried_again() {
+    for (on_startup, state, target) in [
+        (DoNotConnect, ConnectionState::Stopped, Target::Off),
+        (AlwaysConnect, ConnectionState::Connected, FROM_SETTINGS),
+    ] {
+        rt().block_on(async {
+            let starting = Starting::new("startup-retry", ManagerProxy::failing_start());
+            set_up(&starting, FROM_SETTINGS, on_startup);
+            let (booted, mut side) = start_over(starting, [NotDue, Due]).await;
+            let mut client = TestClient::connect(&booted.socket).await;
+            assert_eq!(get_status(&mut client).await.state, ConnectionState::Reconnecting);
+            booted.proxy.fail_start.store(false, Ordering::SeqCst);
+
+            assert!(start_the_computer(&booted, &mut side).await);
+
+            assert_eq!(get_status(&mut client).await.state, state, "{on_startup:?}");
+            assert_eq!(booted.target(), target, "{on_startup:?}");
+            booted.stop().await;
+        });
+    }
+}
+
+/// It is a new connection, so its failures are counted from the first.
+#[skuld::test]
+fn a_startup_connect_that_fails_waits_as_after_a_first_failure() {
+    one_thread().block_on(async {
+        let (proxy, tries) = Tries::of_a_failing_proxy();
+        let starting = Starting::new("startup-pace", proxy);
+        set_up(&starting, FROM_SETTINGS, AlwaysConnect);
+        let (boot, side) = stated_boot([NotDue, Due]);
+        let booted = starting.boot_in_on_a_paused_clock(boot);
+        booted.failed(&tries, 4).await;
+
+        side.report_startup();
+        booted.failed(&tries, 7).await;
+
+        assert_eq!(tries.waits(1), [5, 10, 20, 0, 5, 10]);
         booted.stop().await;
     });
 }

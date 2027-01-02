@@ -335,6 +335,20 @@ fn doh_bootstrap_display_is_pii_free_and_clear() {
 }
 
 #[skuld::test]
+fn the_failure_of_a_start_says_whether_anything_was_tried() {
+    for (error, expected) in [
+        (ProxyError::Cancelled, StartFailure::Cancelled),
+        (ProxyError::NoConfig(NoConfig::NoServerSelected), StartFailure::NoConfig),
+        (ProxyError::AlreadyRunning, StartFailure::Refused),
+        (ProxyError::Reconnecting, StartFailure::Refused),
+        (ProxyError::NetworkBlocked, StartFailure::Failed),
+        (ProxyError::RouteSetup("nope".into()), StartFailure::Failed),
+    ] {
+        assert_eq!(error.start_failure(), expected, "{error:?}");
+    }
+}
+
+#[skuld::test]
 fn proxy_error_converts_to_start_error() {
     use hole_common::protocol::StartError;
     assert_eq!(StartError::from(&ProxyError::Cancelled), StartError::Cancelled);

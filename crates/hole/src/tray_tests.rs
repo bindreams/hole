@@ -140,7 +140,7 @@ const UNRECORDED: &str = "Hole could not record this connection. After a restart
 #[skuld::test]
 fn start_response_outcomes() {
     use StartDecision::*;
-    let sf = |e: StartError| outcome_for_start_response(&Ok(BridgeResponse::StartFailed(e)));
+    let sf = |e: StartError| outcome_for_start_response(&Ok(BridgeResponse::StartFailed(e.not_tried_again())));
     assert!(matches!(
         outcome_for_start_response(&Ok(BridgeResponse::Ack)),
         Outcome(ToggleOutcome::Running)
@@ -184,7 +184,8 @@ fn start_response_outcomes() {
 #[skuld::test]
 fn network_blocked_renders_clean_toast() {
     use StartDecision::*;
-    let Fail(toast) = outcome_for_start_response(&Ok(BridgeResponse::StartFailed(StartError::NetworkBlocked))) else {
+    let blocked = BridgeResponse::StartFailed(StartError::NetworkBlocked.not_tried_again());
+    let Fail(toast) = outcome_for_start_response(&Ok(blocked)) else {
         panic!("expected StartDecision::Fail with the clean message");
     };
     assert_eq!(
@@ -197,6 +198,10 @@ fn network_blocked_renders_clean_toast() {
     // The elevated path takes its texts from here too: NetworkBlocked clean, Failed wrapped.
     let toast = |error| outcome_for_start_error(&error).unwrap_err();
     assert_eq!(toast(StartError::NetworkBlocked), NETWORK_BLOCKED_MESSAGE);
+    assert_eq!(
+        toast(StartError::Reconnecting),
+        hole_common::protocol::RECONNECTING_MESSAGE
+    );
     assert_eq!(
         toast(StartError::NoServerSelected),
         "Import a server first, or select one in the list."
@@ -271,7 +276,7 @@ fn an_elevated_connect_that_was_not_recorded_is_running() {
 
     let asked = link.asks().ask(crate::asked::Ask::Connect);
 
-    let reply = StartReply::Error(StartError::TargetNotRecorded);
+    let reply = StartReply::Error(StartError::TargetNotRecorded.not_tried_again());
     let outcome = settle_elevated_start(&link, link.begin_elevated_run(), &asked, reply, &|| {});
 
     assert_eq!(outcome, Ok(ToggleOutcome::Unrecorded(UNRECORDED.into())));
@@ -342,7 +347,12 @@ async fn a_failed_connect_is_not_shown_over_an_unblock_after_it() {
     let bridge = axum::Router::new()
         .route(
             ROUTE_START,
-            post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, Json(StartError::NoServerSelected)) }),
+            post(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(StartError::NoServerSelected.not_tried_again()),
+                )
+            }),
         )
         .route(ROUTE_UNBLOCK, post(|| async { Json(EmptyResponse {}) }))
         .route(
@@ -855,17 +865,21 @@ fn a_connect_or_disconnect_under_lockdown_offers_unblock_before_the_bridge_repor
     for connection in EVERY_CONNECTION {
         for own in EVERY_OWN_CHANGE {
             let offered = |lockdown| unblock_in_menu(connection, own, lockdown, CoverReport::NONE, false);
-            let under_way =
-                own.is_some() || matches!(connection, ConnectionState::Connecting | ConnectionState::Disconnecting);
+            let under_way = own.is_some()
+                || matches!(
+                    connection,
+                    ConnectionState::Connecting | ConnectionState::Reconnecting | ConnectionState::Disconnecting
+                );
             assert_eq!(offered(true), under_way, "{connection:?} {own:?}");
             assert!(!offered(false), "{connection:?} {own:?}");
         }
     }
 }
 
-const EVERY_CONNECTION: [ConnectionState; 4] = [
+const EVERY_CONNECTION: [ConnectionState; 5] = [
     ConnectionState::Stopped,
     ConnectionState::Connecting,
+    ConnectionState::Reconnecting,
     ConnectionState::Connected,
     ConnectionState::Disconnecting,
 ];
@@ -879,6 +893,11 @@ fn a_connect_or_disconnect_of_the_bridges_own_is_named_and_can_be_countered() {
             (
                 ConnectionState::Connecting,
                 "Connecting...",
+                (ID_DISCONNECT, "Disconnect"),
+            ),
+            (
+                ConnectionState::Reconnecting,
+                "Reconnecting...",
                 (ID_DISCONNECT, "Disconnect"),
             ),
             (

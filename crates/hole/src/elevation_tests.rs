@@ -617,7 +617,7 @@ async fn an_unblock_names_a_connect_the_helper_may_still_deliver() {
     let cases = [
         (ElevationResult::Answered(StartReply::Started), false),
         (
-            ElevationResult::Answered(StartReply::Error(StartError::NetworkBlocked)),
+            ElevationResult::Answered(StartReply::Error(StartError::NetworkBlocked.not_tried_again())),
             false,
         ),
         (ElevationResult::Answered(StartReply::Concurrent), false),

@@ -40,12 +40,13 @@ const fn connect_failed(mut report: Report) -> Report {
     report
 }
 
-/// The reports where the order is what varies: a connection and none, Lockdown on and off, no block, which is what an
+/// The reports where the order is what varies: a connection, one that is tried again and none, Lockdown on and off, no block, which is what an
 /// event can make old, a block that is measured, one that is not, and that of a connect that failed.
-const FEW_REPORTS: [Report; 5] = [
+const FEW_REPORTS: [Report; 6] = [
     report(ConnectionState::Stopped, true, CoverPresence::Absent),
     report(ConnectionState::Connected, false, CoverPresence::Absent),
     report(ConnectionState::Stopped, true, CoverPresence::Live),
+    report(ConnectionState::Reconnecting, true, CoverPresence::Live),
     unconfirmed(report(ConnectionState::Connected, true, CoverPresence::Absent)),
     connect_failed(report(ConnectionState::Stopped, false, CoverPresence::Absent)),
 ];
@@ -84,15 +85,15 @@ impl Report {
     /// those is sent at all.) All else goes together: the covers and Lockdown are measured and read for themselves, and a
     /// cover can be left over with Lockdown off.
     fn every() -> Vec<Self> {
-        use ConnectionState::{Connected, Connecting, Disconnecting, Stopped};
+        use ConnectionState::{Connected, Connecting, Disconnecting, Reconnecting, Stopped};
         use CoverPresence::{Absent, Indeterminate, Live, Recorded, Unreachable};
         let mut every = Vec::new();
-        for connection in [Stopped, Connecting, Connected, Disconnecting] {
+        for connection in [Stopped, Connecting, Reconnecting, Connected, Disconnecting] {
             for lockdown in [false, true] {
                 for standing in [Absent, Live, Recorded, Indeterminate, Unreachable] {
                     let plain = report(connection, lockdown, standing);
                     every.extend([plain, unconfirmed(plain)]);
-                    if matches!(connection, Stopped | Connecting) {
+                    if matches!(connection, Stopped | Connecting | Reconnecting) {
                         every.extend([connect_failed(plain), connect_failed(unconfirmed(plain))]);
                     }
                 }
@@ -153,6 +154,8 @@ enum End {
     Told(Report),
     /// The Connect has made a connection, or found one.
     Runs,
+    /// The Connect has made none, and the bridge tries to make one again.
+    TriedAgain,
     /// Nothing runs: the Connect has failed, or the Disconnect was carried out.
     Stopped,
     /// The Disconnect has ended the connection and may have left a block.
@@ -190,11 +193,14 @@ impl End {
             Outcome::StatusRunning => told(ConnectionState::Connected),
             Outcome::StatusStopped => told(ConnectionState::Stopped),
             Outcome::StatusConnecting => told(ConnectionState::Connecting),
+            Outcome::StatusReconnecting => told(ConnectionState::Reconnecting),
             Outcome::StatusDisconnecting => told(ConnectionState::Disconnecting),
             Outcome::BridgeError => only(&[Status, Unblock, LockdownOn, LockdownOff, Other], Self::Unclear),
             Outcome::StopIncomplete => only(&[Stop], Self::StoppedWithRest),
             Outcome::StopFailed => only(&[Stop], Self::Unclear),
             Outcome::StartCancelled => only(&[Start], Self::Stopped),
+            Outcome::StartReconnecting => only(&[Start], Self::TriedAgain),
+            Outcome::StartTriedAgain => only(&[Start], Self::TriedAgain),
             Outcome::StartNetworkBlocked => only(&[Start], Self::Stopped),
             Outcome::StartExiting => only(&[Start], Self::Stopped),
             Outcome::StartNoServerSelected => only(&[Start], Self::Stopped),
@@ -233,6 +239,7 @@ impl End {
         match self {
             Self::Told(_) => true,
             Self::Runs => true,
+            Self::TriedAgain => true,
             Self::Stopped => true,
             Self::StoppedWithRest => true,
             Self::Done => true,
@@ -460,6 +467,7 @@ impl Dashboard {
             ShownConnection::ConnectFailed => ("Connection failed", false),
             ShownConnection::Checking => (named(), false),
             ShownConnection::Connecting => ("Connecting...", true),
+            ShownConnection::Reconnecting => ("Reconnecting...", true),
             ShownConnection::Connected => ("Connected", true),
             ShownConnection::Disconnecting => ("Disconnecting...", true),
             ShownConnection::DisconnectFailed => ("Disconnect failed", true),
@@ -826,6 +834,7 @@ impl Case<'_> {
                     continue;
                 }
                 End::Runs => Some(ConnectionState::Connected),
+                End::TriedAgain => Some(ConnectionState::Reconnecting),
                 End::Stopped | End::StoppedWithRest => Some(ConnectionState::Stopped),
                 End::Unclear if is_connect_or_disconnect(kind) => None,
                 _ => continue,
@@ -968,9 +977,10 @@ impl Case<'_> {
                         && matches!(self.lockdown_at(at), Some((true, _)));
                     return is_turned_on.then(|| (self.sent(i), at));
                 }
-                (ReqKind::Start, End::Stopped | End::Runs) => {
+                (ReqKind::Start, End::Stopped | End::TriedAgain | End::Runs) => {
                     let known = match end {
                         End::Runs => ConnectionState::Connected,
+                        End::TriedAgain => ConnectionState::Reconnecting,
                         _ => ConnectionState::Stopped,
                     };
                     !self.is_disconnected(i, at) || self.connection_at(at - 1).0 != Some(known)
@@ -1158,11 +1168,14 @@ impl Case<'_> {
 
     /// For each connection that the bridge told of or may have made, whether it may still run: nothing has told of its end.
     fn connections(&self) -> Vec<bool> {
-        let runs = |connection| matches!(connection, ConnectionState::Connecting | ConnectionState::Connected);
+        let runs = |connection| match connection {
+            ConnectionState::Connecting | ConnectionState::Reconnecting | ConnectionState::Connected => true,
+            ConnectionState::Stopped | ConnectionState::Disconnecting => false,
+        };
         let told = self.told.filter(|told| runs(told.connection));
         let made = self.ends().filter(|(_, _, kind, end)| match (kind, end) {
             (ReqKind::Status, End::Told(report)) => runs(report.connection) && self.is_news(*report),
-            (ReqKind::Start, End::Runs | End::Unclear | End::Broken) => true,
+            (ReqKind::Start, End::Runs | End::TriedAgain | End::Unclear | End::Broken) => true,
             _ => false,
         });
         let made = made.map(|(i, at, ..)| (Some(self.sent(i)), Some(at)));
@@ -1211,7 +1224,10 @@ impl Case<'_> {
 
         // The connection.
         let (own, text) = (self.own(), self.expected_text());
-        let is_stopped = !matches!(text, "Connecting..." | "Connected" | "Disconnecting...");
+        let is_stopped = !matches!(
+            text,
+            "Connecting..." | "Reconnecting..." | "Connected" | "Disconnecting..."
+        );
         let blocks = self.blocks();
         let connect_failed = || blocks.iter().filter(|(.., block)| *block == Block::ConnectFailed);
         let is_connect_failed = connect_failed().any(|block| !self.may_be_over(*block));
@@ -1229,7 +1245,7 @@ impl Case<'_> {
             broken.push(format!("the tray says {:?} in place of {line:?}", menu.status));
         }
         let primary = match line {
-            "Connecting..." | "Connected" => Some("Disconnect"),
+            "Connecting..." | "Reconnecting..." | "Connected" => Some("Disconnect"),
             NO_ACCESS | UNREACHED if is_connect_failed => Some("Retry"),
             // Either will do.
             NO_ACCESS | UNREACHED if may_have_failed => None,
@@ -1303,8 +1319,8 @@ impl Case<'_> {
             );
         }
         // Under Lockdown it is there while a connect or a disconnect is under way, be it still in the app: it takes it back.
-        let is_under_lockdown =
-            menu.lockdown.0.starts_with("Lockdown: On") && matches!(line, "Connecting..." | "Disconnecting...");
+        let is_under_lockdown = menu.lockdown.0.starts_with("Lockdown: On")
+            && matches!(line, "Connecting..." | "Reconnecting..." | "Disconnecting...");
         if is_known_open && menu.offers_unblock() && !is_under_lockdown {
             broken.push("Unblock Network is offered, and nothing is blocked".to_owned());
         }
@@ -1416,6 +1432,7 @@ fn text_of(connection: ConnectionState) -> &'static str {
     match connection {
         ConnectionState::Stopped => "Disconnected",
         ConnectionState::Connecting => "Connecting...",
+        ConnectionState::Reconnecting => "Reconnecting...",
         ConnectionState::Connected => "Connected",
         ConnectionState::Disconnecting => "Disconnecting...",
     }

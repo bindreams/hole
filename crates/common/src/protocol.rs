@@ -24,6 +24,7 @@ impl ConnectionState {
         match self {
             ConnectionState::Stopped => false,
             ConnectionState::Connecting => false,
+            ConnectionState::Reconnecting => false,
             ConnectionState::Connected => true,
             ConnectionState::Disconnecting => false,
         }
@@ -34,6 +35,7 @@ impl ConnectionState {
         match self {
             ConnectionState::Stopped => false,
             ConnectionState::Connecting => true,
+            ConnectionState::Reconnecting => true,
             ConnectionState::Connected => false,
             ConnectionState::Disconnecting => true,
         }
@@ -316,7 +318,19 @@ pub const TARGET_NOT_RECORDED_MESSAGE: &str =
 /// Shown when a start is refused because Hole is exiting.
 pub const EXITING_MESSAGE: &str = "Hole is exiting.";
 
-/// Typed outcome of a failed `POST /v1/start` (the 500 body). The concurrent-start
+/// Shown when a start is refused because Hole already tries to connect again by itself.
+pub const RECONNECTING_MESSAGE: &str = "Hole is reconnecting. Disconnect first.";
+
+/// The 500 body of `POST /v1/start`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FailedStart {
+    #[serde(flatten)]
+    pub error: StartError,
+    /// Whether the bridge, as it answers, tries by itself to make a connection: it is [`ConnectionState::Reconnecting`].
+    pub tried_again: bool,
+}
+
+/// Typed outcome of a failed `POST /v1/start`. The concurrent-start
 /// rejection is a `ClientError::ConcurrentStart`, not a variant here, so `Failed`
 /// is always a genuine `ProxyError`. A connection is up after `AlreadyRunning` and
 /// `TargetNotRecorded`, and after no other.
@@ -327,6 +341,8 @@ pub enum StartError {
     Cancelled,
     /// The proxy was already running — idempotent success GUI-side.
     AlreadyRunning,
+    /// Hole tries to connect again by itself: Disconnect before connecting to something else.
+    Reconnecting,
     /// The network reset/dropped the server handshake (DPI / censorship).
     NetworkBlocked,
     /// Hole is exiting: the bridge took on no start.
@@ -342,6 +358,16 @@ pub enum StartError {
     TargetNotRecorded,
     /// Any other `ProxyError`. `message` is the system-authored, PII-free reason.
     Failed { message: String },
+}
+
+impl StartError {
+    /// The answer of a bridge that tries nothing by itself.
+    pub fn not_tried_again(self) -> FailedStart {
+        FailedStart {
+            error: self,
+            tried_again: false,
+        }
+    }
 }
 
 /// The bridge brings its files to the form its release uses when it starts, and could not do that with one of them.
@@ -500,8 +526,8 @@ pub enum BridgeResponse {
     Error {
         message: String,
     },
-    /// Typed `POST /v1/start` failure. See [`StartError`].
-    StartFailed(StartError),
+    /// Typed `POST /v1/start` failure.
+    StartFailed(FailedStart),
     /// Typed `POST /v1/stop` failure. See [`StopError`].
     StopFailed(StopError),
     Metrics {

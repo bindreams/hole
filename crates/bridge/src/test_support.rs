@@ -23,6 +23,7 @@ pub(crate) mod dist_fixture;
 pub(crate) mod dist_harness;
 pub(crate) mod dist_harness_panic_hook_tests;
 pub(crate) mod doh_stub;
+pub(crate) mod frozen_clock;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub(crate) mod hole_processes;
 pub(crate) mod http_connect_client;
@@ -32,6 +33,7 @@ pub(crate) mod log_capture;
 pub(crate) mod macos_files;
 pub(crate) mod mock_dns;
 pub(crate) mod mock_tun;
+pub(crate) mod net_changes;
 pub(crate) mod net_discovery;
 pub(crate) mod old_records;
 pub(crate) mod plugin_install;
@@ -49,6 +51,7 @@ pub(crate) mod split_routes;
 pub(crate) mod stated_boot;
 pub(crate) mod target_records;
 pub(crate) mod udp_echo;
+pub(crate) mod upstream;
 
 /// The source of a session that keeps `config`.
 pub(crate) fn explicit(config: &hole_common::protocol::ProxyConfig) -> hole_common::protocol::SessionSource {

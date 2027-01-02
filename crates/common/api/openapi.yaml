@@ -94,11 +94,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "500":
-          description: The start failed, or was refused because Hole is exiting; the body is the typed StartError
+          description: The start failed, or was refused because Hole is exiting; the body is the typed FailedStart
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/StartError"
+                $ref: "#/components/schemas/FailedStart"
 
   /v1/stop:
     post:
@@ -527,21 +527,26 @@ components:
         message:
           type: string
 
-    StartError:
+    FailedStart:
       type: object
       description: |
-        Not code-generated; see protocol.rs::StartError. Tagged union with a `kind`
-        discriminator: cancelled, already_running, network_blocked, exiting,
+        Not code-generated; see protocol.rs::FailedStart. Tagged union with a `kind`
+        discriminator: cancelled, already_running, reconnecting, network_blocked, exiting,
         no_server_selected, settings_unreadable, update_unfinished {file, problem},
         target_not_recorded, failed {message}. After target_not_recorded the connection is up: only the
         record that it is wanted could not be saved.
+        `tried_again` is part of each: whether the bridge, as it answers, tries
+        by itself to make a connection, which a status tells as `reconnecting`.
         Concurrent-start is surfaced client-side as ClientError::ConcurrentStart (a
         generic ErrorResponse on the 409).
       required:
         - kind
+        - tried_again
       properties:
         kind:
           type: string
+        tried_again:
+          type: boolean
         message:
           type: string
 
@@ -615,10 +620,13 @@ components:
         `connecting` and `disconnecting` last for as long as a start or a stop
         is under way, whoever asked for it. A session that ended by itself is
         `disconnecting` until the bridge has cleaned up after it. A restart of
-        the session is `connecting` throughout.
+        the session is `connecting` throughout. `reconnecting` is every try
+        after a failed one to make a connection that should exist, and the
+        wait before it. A Connect is refused meanwhile.
       enum:
         - stopped
         - connecting
+        - reconnecting
         - connected
         - disconnecting
 

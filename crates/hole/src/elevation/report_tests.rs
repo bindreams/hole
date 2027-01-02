@@ -2,7 +2,7 @@ use super::*;
 
 use std::fmt::Debug;
 
-use hole_common::protocol::Leftover;
+use hole_common::protocol::{Leftover, StartError};
 use hole_common::settings::{Revision, SettingsChange, SettingsView, SystemSettings};
 
 use crate::state::state_tests::{test_start, Outcome, EVERY_OUTCOME};
@@ -36,11 +36,18 @@ fn an_answer_crosses_the_result_file() {
     for error in [
         StartError::Cancelled,
         StartError::AlreadyRunning,
+        StartError::Reconnecting,
         StartError::NetworkBlocked,
         StartError::Failed { message: text() },
     ] {
-        let answer = Ok(BridgeResponse::StartFailed(error.clone()));
-        check(&start, answer, StartReply::Error(error));
+        for tried_again in [false, true] {
+            let failed = FailedStart {
+                error: error.clone(),
+                tried_again,
+            };
+            let answer = Ok(BridgeResponse::StartFailed(failed.clone()));
+            check(&start, answer, StartReply::Error(failed));
+        }
     }
     check(&start, Err(ClientError::ConcurrentStart), StartReply::Concurrent);
 

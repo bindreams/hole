@@ -32,6 +32,14 @@ pub fn session_config(source: &SessionSource, settings: &Settings) -> Result<Pro
     }
 }
 
+/// How a session of `source` carries traffic.
+pub fn tunnel_mode(source: &SessionSource) -> TunnelMode {
+    match source {
+        SessionSource::Settings => TunnelMode::Full,
+        SessionSource::Explicit(config) => config.tunnel_mode,
+    }
+}
+
 /// With `proxy_server_enabled` off, no listener is asked for: a pure-VPN start.
 fn from_settings(settings: &SystemSettings) -> Result<ProxyConfig, NoConfig> {
     // Destructured, so that a new setting does not compile until someone decides what it does to a session.
@@ -56,7 +64,7 @@ fn from_settings(settings: &SystemSettings) -> Result<ProxyConfig, NoConfig> {
     Ok(ProxyConfig {
         server: server.clone(),
         local_port: NonZeroU16::get(*local_port),
-        tunnel_mode: TunnelMode::Full,
+        tunnel_mode: tunnel_mode(&SessionSource::Settings),
         filters: filters.iter().map(|stored| stored.rule.clone()).collect(),
         dns: dns.clone(),
         proxy_socks5: *proxy_socks5 && *proxy_server_enabled,
