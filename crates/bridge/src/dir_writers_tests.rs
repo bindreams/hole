@@ -1044,6 +1044,15 @@ fn writers() -> Vec<Writer> {
                 DirRotate::new(handle, OsStr::new(LOG_NAME), 16, owner).write_all(&[b'x'; 40])
             },
         },
+        Writer {
+            name: "the ex-ray that galoshes unpacks",
+            home: None,
+            sources: &["crates/galoshes/src/embedded.rs"],
+            names: &[util::unpacked_ex_ray::FILE],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: false,
+            run: |_, _| unreachable!("a row of another program is not run"),
+        },
     ];
     rows.extend(taken_folder_writers());
     rows.extend(macos_writers());

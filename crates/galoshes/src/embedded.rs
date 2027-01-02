@@ -1,5 +1,4 @@
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -92,7 +91,7 @@ impl EmbeddedBinary {
             .with_context(|| format!("verification failed after extraction of {}", self.name))
     }
 
-    /// Verify embedded hash, write via tempfile, set permissions, atomic rename.
+    /// Verify the embedded hash, then put the file at `target` whole ([`publish`]).
     fn extract(&self, target: &Path) -> Result<()> {
         // Verify that our embedded data matches the expected hash.
         let actual_hash = sha256_bytes(self.data);
@@ -105,21 +104,7 @@ impl EmbeddedBinary {
             );
         }
 
-        let parent = target.parent().context("target path has no parent directory")?;
-
-        // Write to a temporary file in the same directory (for atomic rename).
-        let mut tmp = tempfile::NamedTempFile::new_in(parent).context("failed to create temporary file")?;
-        tmp.write_all(self.data).context("failed to write embedded data")?;
-        tmp.flush().context("failed to flush temporary file")?;
-
-        #[cfg(unix)]
-        set_file_permissions(tmp.path())?;
-
-        // Atomic rename into place.
-        tmp.persist(target)
-            .context("failed to atomically rename temporary file")?;
-
-        Ok(())
+        publish(target, self.data)
     }
 
     /// Read the file at `path`, check its SHA256, and open with deny-write.
@@ -238,6 +223,36 @@ fn set_file_permissions(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(0o500))
         .with_context(|| format!("failed to set permissions on {}", path.display()))
+}
+
+// Platform: publish ===================================================================================================
+
+/// Puts an executable of `data` at `target` by a rename over what is there.
+#[cfg(unix)]
+fn publish(target: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+
+    let parent = target.parent().context("target path has no parent directory")?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent).context("failed to create temporary file")?;
+    tmp.write_all(data).context("failed to write embedded data")?;
+    tmp.flush().context("failed to flush temporary file")?;
+    set_file_permissions(tmp.path())?;
+    tmp.persist(target)
+        .context("failed to atomically rename temporary file")?;
+    Ok(())
+}
+
+/// Puts an executable of `data` at `target` by a rename over what is there. A handle that shares delete, as the bridge's
+/// look at the file does, does not stop it. A process that runs from the file, or a [`VerifiedBinary`] of it, does.
+#[cfg(windows)]
+fn publish(target: &Path, data: &[u8]) -> Result<()> {
+    let parent = target.parent().context("target path has no parent directory")?;
+    let name = target.file_name().context("target path has no file name")?;
+    // `Dir` refuses some of the links in a path, and this folder is the user's choice: any link is followed.
+    let parent = fs::canonicalize(parent).context("failed to resolve the directory")?;
+    let dir = util::dir::Dir::open(&parent, false, None).context("failed to open the directory")?;
+    dir.write_atomic(name, data, None, |_| Ok(()))
+        .context("failed to put the file in place")
 }
 
 // Platform: check_dir_executable ======================================================================================
