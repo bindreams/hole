@@ -60,7 +60,7 @@ the reconcile runs in a task of its own while the bridge serves:
   Unblock.
 - **Status, Metrics and Diagnostics are answered at once.** They take no proxy lock either
   ([what Status answers from](overview.md#what-status-answers-from)), so the app shows "Connecting..." and offers
-  Disconnect and, with Lockdown on, Unblock Network. Until the reconcile has decided to connect, Status says `stopped`, and
+  Disconnect and, unless Lockdown is known to be off, Unblock Network. Until the reconcile has decided to connect, Status says `stopped`, and
   `startup_choice_pending` as long as a choice may still come: until the system has told of the latest power-on and the
   choice for it is decided. The app counts a pending choice as something that a Disconnect ends, so it does not take a
   Disconnect for done before the bridge has it.

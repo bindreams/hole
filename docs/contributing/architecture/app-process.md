@@ -169,11 +169,12 @@ What the bridge told is current until something happens after which it may no lo
 ones that change nothing it shows and the ones during an update included, in one place (`Sightings::happened`,
 {src}`crates/hole/src/state.rs`):
 
-| Event                                                                                        | Makes old                    |
-| -------------------------------------------------------------------------------------------- | ---------------------------- |
-| a request finds no bridge, breaks off or is refused, or a pooled connection turns out closed | the connection and the block |
-| a Connect or a Disconnect is answered, usably or not, taken back or not                      | the connection and the block |
-| an Unblock or a change of Lockdown is answered, usably or not, or breaks off                 | Lockdown and the block       |
+| Event                                                                            | Makes old                    |
+| -------------------------------------------------------------------------------- | ---------------------------- |
+| a request finds no bridge or breaks off, or a pooled connection turns out closed | the connection and the block |
+| a request is refused                                                             | all three                    |
+| a Connect or a Disconnect is answered, usably or not, taken back or not          | the connection and the block |
+| an Unblock or a change of Lockdown is answered, usably or not, or breaks off     | Lockdown and the block       |
 
 Lockdown has a count of its own because a change of it leaves the connection alone, and a Connect leaves Lockdown alone:
 with one count, **Connected** would give way to **Checking status...** at each click on Lockdown.
@@ -201,7 +202,9 @@ What follows for each part:
   back and that an event overtook. But that answer is an event of its own: a connection may be there, and only a Status sent
   after it can tell. The answer to a Connect that stands is newer than a break during it. That the bridge refuses this
   account, or that nobody is there, is news whatever came before.
-  What a Disconnect, an Unblock or a change of Lockdown answers of its own effect is always taken.
+  What a Disconnect, an Unblock or a change of Lockdown answers of its own effect is always taken, but a refused account
+  is shown [no setting of Lockdown](#what-an-account-that-the-bridge-refuses-is-shown). That the bridge admits this account
+  again, only the answer to a request from after the refusal tells.
 - **The connection.** It is current while no event came after the one at which it was told (`Sightings::is_told_current`).
   If one did, the next answer that does not tell of the connection gives **Checking status...**, until a Status does. A
   connection that only an overtaken answer tells of, or that a Connect with an unclear answer may have made, is kept as the
@@ -336,6 +339,10 @@ bridge admits never reads it, and neither does an app whose bridge is given by `
 | `connecting`                                | **Connecting...**, also for a connection that the bridge tries again                 |
 | a block, or that one could not be ruled out | **Unblock Network**, whatever this account was told of a block before                |
 | nothing that is current                     | **No access to the bridge**, and the block that the bridge last told this account of |
+
+While a connect or a disconnect is under way, this app's own or a published one, **Unblock Network** is there whatever the
+line says of a block: a connect under Lockdown brings its block before it ends, the line can be behind, and this account
+does not know whether Lockdown is on.
 
 The end of a published connection is not told as one that ended by itself: nothing published says why it ended.
 
