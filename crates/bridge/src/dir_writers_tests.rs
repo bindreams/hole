@@ -518,36 +518,50 @@ fn macos_writers() -> Vec<Writer> {
 /// The Windows rows. Another platform lists their sources and runs none of them.
 #[cfg(windows)]
 fn windows_writers() -> Vec<Writer> {
-    vec![Writer {
-        name: "the old binaries beside the bridge, swept",
-        home: None,
-        sources: &["crates/bridge/src/platform/windows.rs"],
-        names: &["hole.exe.old-0.0.1"],
-        at_a_planted_name: AtAPlantedName::RemovesOnlyAFile,
-        runs_here: true,
-        run: |dir, _| {
-            // The install folder is there before the bridge runs from it.
-            std::fs::create_dir_all(dir)?;
-            let leftover = dir.join("hole.exe.old-0.0.2");
-            std::fs::write(&leftover, b"leftover")?;
-            let failures = crate::platform::os::sweep_old_binaries(dir)?;
-            if !failures.is_empty() {
-                return Err(io::Error::other(format!("{failures:?}")));
-            }
-            if leftover.exists() {
-                return Err(io::Error::other("the sweep left a leftover that nothing runs"));
-            }
-            Ok(())
+    vec![
+        Writer {
+            name: "the old binaries beside the bridge, swept",
+            home: None,
+            sources: &["crates/bridge/src/platform/windows.rs"],
+            names: &["hole.exe.old-0.0.1"],
+            at_a_planted_name: AtAPlantedName::RemovesOnlyAFile,
+            runs_here: true,
+            run: |dir, _| {
+                // The install folder is there before the bridge runs from it.
+                std::fs::create_dir_all(dir)?;
+                let leftover = dir.join("hole.exe.old-0.0.2");
+                std::fs::write(&leftover, b"leftover")?;
+                let failures = crate::platform::os::sweep_old_binaries(dir)?;
+                if !failures.is_empty() {
+                    return Err(io::Error::other(format!("{failures:?}")));
+                }
+                if leftover.exists() {
+                    return Err(io::Error::other("the sweep left a leftover that nothing runs"));
+                }
+                Ok(())
+            },
         },
-    }]
+        Writer {
+            name: "the folder galoshes unpacks its ex-ray into, checked",
+            home: None,
+            sources: &["crates/bridge/src/own_group.rs"],
+            names: &[util::unpacked_ex_ray::FOLDER],
+            at_a_planted_name: AtAPlantedName::LeavesWhatIsThere,
+            runs_here: true,
+            run: |dir, _| crate::own_group::os::checked_ex_ray(dir).map(drop),
+        },
+    ]
 }
 
 #[cfg(not(windows))]
 fn windows_writers() -> Vec<Writer> {
     vec![Writer {
-        name: "the old binaries beside the bridge, swept (Windows)",
+        name: "the old binaries and the folder galoshes unpacks into (Windows)",
         home: None,
-        sources: &["crates/bridge/src/platform/windows.rs"],
+        sources: &[
+            "crates/bridge/src/platform/windows.rs",
+            "crates/bridge/src/own_group.rs",
+        ],
         names: &[],
         at_a_planted_name: AtAPlantedName::RemovesOnlyAFile,
         runs_here: false,

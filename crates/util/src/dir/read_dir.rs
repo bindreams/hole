@@ -31,9 +31,9 @@ impl ReadDir {
         ReadDir { file }
     }
 
-    /// The handle, for a test to ask the OS what it was opened with.
-    #[cfg(all(test, windows))]
-    pub(super) fn file(&self) -> &File {
+    /// The handle, to ask the system about the folder: where it is, what the handle was opened with.
+    #[cfg(windows)]
+    pub fn file(&self) -> &File {
         &self.file
     }
 

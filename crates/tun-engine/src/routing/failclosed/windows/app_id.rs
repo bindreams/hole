@@ -4,7 +4,7 @@ use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 
-use util::dir::Dir;
+use util::dir::ReadDir;
 use windows::Win32::Storage::FileSystem::{
     GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_NT,
 };
@@ -54,7 +54,7 @@ impl AppId {
         let (Some(folder), Some(name)) = (file.parent(), file.file_name()) else {
             return Err(io::ErrorKind::InvalidInput.into());
         };
-        let folder = match Dir::open_to_take(folder) {
+        let folder = match ReadDir::open(folder) {
             Ok(folder) => folder,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
@@ -86,7 +86,7 @@ impl AppId {
 }
 
 /// The path of `folder` from the volume's device on, without a NUL.
-fn device_path(folder: &Dir) -> io::Result<Vec<u16>> {
+fn device_path(folder: &ReadDir) -> io::Result<Vec<u16>> {
     let handle = HANDLE(folder.file().as_raw_handle());
     let flags = GETFINALPATHNAMEBYHANDLE_FLAGS(VOLUME_NAME_NT.0 | FILE_NAME_NORMALIZED.0);
     let mut path = Vec::new();

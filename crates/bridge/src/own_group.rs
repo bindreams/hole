@@ -170,7 +170,7 @@ mod os {
 }
 
 #[cfg(target_os = "windows")]
-mod os {
+pub(crate) mod os {
     use std::path::{Path, PathBuf};
 
     use util::dir::{Dir, OpenFile};
@@ -217,7 +217,7 @@ mod os {
 
     /// The file of the ex-ray that galoshes unpacks into `runtime_dir`, which need not be there yet. `None` if another
     /// account can change it or its folder. A missing folder is made: the kill switch knows a missing file by its folder.
-    pub(super) fn checked_ex_ray(runtime_dir: &Path) -> io::Result<Option<PathBuf>> {
+    pub(crate) fn checked_ex_ray(runtime_dir: &Path) -> io::Result<Option<PathBuf>> {
         let path = runtime_dir.join(unpacked_ex_ray::FOLDER);
         let folder = Dir::open(&path, true, None)?;
         let open_to_others = others_can_change(folder.file())?
