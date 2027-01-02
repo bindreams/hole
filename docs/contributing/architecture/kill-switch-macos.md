@@ -82,11 +82,18 @@ left to capture then, so the record says so (`main_snapshot_captured: false`) an
 `pfctl` exits 0 when reading the rules failed, with an empty or cut-off listing and the failed `DIOCGET...` call on
 stderr; Hole treats that as a failed read, so a cut-off snapshot is never saved and the engage fails.
 
-A failed load restores the host before it returns, which also removes a cover that was already in force (T4 in
-[Transitions](kill-switch.md#transitions)), and the caller, which is fail-fatal, aborts the start.
-When the failed load is the transient cover's over a still-live prior cover, that restore reopens the host the prior
-cover was blocking ([#1004](https://github.com/bindreams/hole/issues/1004)); the warning the engage logs says so as a
-possibility, because `engage` cannot tell a first engage from a transition.
+A failed load commits no rules, so a cover that was in force still is. What the engage undoes depends on what it found
+(T4 in [Transitions](kill-switch.md#transitions)):
+
+- `ReuseToken`: nothing. It has changed nothing, and the record still names the token that holds pf enabled.
+- `FreshEnable` over a cover whose record was lost or cannot be used (pf enabled, and `-sr` lists the label): nothing. The
+  record it wrote stays, and a release acts by it.
+- Otherwise no cover was in force: it restores the host, clears the record and drops the token.
+
+The caller, which is fail-fatal, aborts the start. A failed load of the transient cover still restores the host each time,
+also over a still-live prior cover, and so reopens the host that one was blocking
+([#1004](https://github.com/bindreams/hole/issues/1004)); the warning the engage logs says so as a possibility, because
+`engage` cannot tell a first engage from a transition.
 
 `pfctl -E` is refcounted: Hole's token is Hole's hold on pf being enabled. The token is parsed from the line
 `Token : <n>` that `pfctl -E` prints, on stderr or on some hosts stdout; that line is the only place pf exposes it.

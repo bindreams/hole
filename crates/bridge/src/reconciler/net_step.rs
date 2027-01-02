@@ -58,8 +58,12 @@ pub(crate) enum RestartCause {
 pub(crate) enum NetStep {
     /// Nothing: the session stands as it was made.
     Rest,
-    /// Nothing until the pace, a change of the network or the next read.
-    Wait,
+    /// Nothing: the network under the session could not be read.
+    Unread,
+    /// Nothing: the network has no way to the session's server.
+    AwaitNetwork,
+    /// Nothing until the pace allows the next try or the restart.
+    AwaitPace,
     /// The next try of the pace.
     Start,
     /// The network is another one: start, and wait after a failure as after the first.
@@ -68,6 +72,32 @@ pub(crate) enum NetStep {
     Restart(RestartCause),
     /// As [`Self::Restart`], over a network that is another one since the last look: the pace begins anew.
     RestartAfresh(RestartCause),
+}
+
+/// What a step says of the session that runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RestartNeed {
+    /// It is to be made anew, now or later.
+    Needed,
+    NotNeeded,
+    /// Nothing: what was found before still holds.
+    Unknown,
+}
+
+impl NetStep {
+    pub(crate) fn restart_need(self) -> RestartNeed {
+        match self {
+            Self::Rest => RestartNeed::NotNeeded,
+            Self::Unread => RestartNeed::Unknown,
+            Self::AwaitNetwork => RestartNeed::NotNeeded,
+            Self::AwaitPace => RestartNeed::Needed,
+            // No session runs.
+            Self::Start => RestartNeed::Unknown,
+            Self::StartAfresh => RestartNeed::Unknown,
+            Self::Restart(_) => RestartNeed::Needed,
+            Self::RestartAfresh(_) => RestartNeed::Needed,
+        }
+    }
 }
 
 impl ServerFamily {
@@ -96,7 +126,8 @@ impl RestartCause {
     }
 }
 
-/// `live`: the machine as it is now. Default routes that were not read are never taken for missing ones.
+/// `live`: the machine as it is now. Default routes that were not read are never taken for missing ones: they leave a
+/// session as it is, with the restart it may be owed, and a failed try to its pace.
 pub(crate) fn net_step(standing: Standing<'_>, live: &Network) -> NetStep {
     match standing {
         Standing::Failed(last) => after_a_failed_try(last, live.default_routes.as_ref()),
@@ -116,7 +147,7 @@ fn after_a_failed_try(last: FailedTry<'_>, live: Option<&Upstream>) -> NetStep {
     }
     match last.due {
         true => NetStep::Start,
-        false => NetStep::Wait,
+        false => NetStep::AwaitPace,
     }
 }
 
@@ -124,10 +155,10 @@ fn after_a_failed_try(last: FailedTry<'_>, live: Option<&Upstream>) -> NetStep {
 /// as it was.
 fn under_a_tunnel(tunnel: RunningTunnel<'_>, live: &Network) -> NetStep {
     let Some(routes) = &live.default_routes else {
-        return NetStep::Rest;
+        return NetStep::Unread;
     };
     if !tunnel.server.has_default_route(routes) {
-        return NetStep::Wait;
+        return NetStep::AwaitNetwork;
     }
     let moved = tunnel.built_on.is_some_and(|built_on| routes.differs_from(built_on));
     if !moved && !live.server_enters_tun {
@@ -138,7 +169,7 @@ fn under_a_tunnel(tunnel: RunningTunnel<'_>, live: &Network) -> NetStep {
     }
     match tunnel.due {
         true => NetStep::Restart(RestartCause::Network),
-        false => NetStep::Wait,
+        false => NetStep::AwaitPace,
     }
 }
 

@@ -128,19 +128,20 @@ server route.
 
 | The machine now                                                                                               | The step                                                                     |
 | ------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| The default routes could not be read                                                                          | Nothing                                                                      |
+| The default routes could not be read                                                                          | Nothing. A connection that was to be made again still is                     |
 | The server's address family has no default route                                                              | Nothing, until it has one: the connection stays up and is shown as connected |
 | A family leaves by another interface or gateway than the tunnel was built over, or the server's route is gone | Make the connection again                                                    |
 | Anything else: a family without a default route has one, another adapter came, Hole changed its own routes    | Nothing                                                                      |
 
 To make it again is to end the session (`SessionEvent::Blipped`) and start one from the same source, with the settings as
 they are then. If the selected server was changed since, the new one is used. The saved target stays, and the state is
-`reconnecting` from before the teardown. With Lockdown on, a block is in force before the teardown begins
-([T18](kill-switch.md#transitions)). A start that fails is [tried again](#trying-a-failed-connection-again).
+`reconnecting` from the look that finds the reason, also while the pace or an Exit holds the restart back. With Lockdown
+on, a block is in force before the teardown begins ([T18](kill-switch.md#transitions)). A start that fails is [tried again](#trying-a-failed-connection-again).
 
-If the block cannot be put up, the session runs on and is made again by the pace. Until then it is shown as `reconnecting`,
-and the diagnostics tell of the failure. That ends when the connection is made again, or when a look finds nothing to
-make it again for. Turning Lockdown off, an Unblock and a change of the settings as above end the wait.
+If the block cannot be put up, the session runs on and is made again by the pace. Until then the diagnostics tell of the
+failure. That ends when the connection is made again, or when a look finds nothing to make it again for. Turning Lockdown
+off, an Unblock and a change of the settings as above end the wait: each asks the driver for a look
+(`Connection::ask_for_a_look`), which counts the requests, so none is taken for an earlier one.
 
 - **The pace** is that of the tries. A network that is another one than at the last look resets it, and the connection is
   made again at once. Without that, the first is at once, and the next ones at least 5, 10, 20 seconds after the one

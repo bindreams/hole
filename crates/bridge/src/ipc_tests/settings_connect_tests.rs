@@ -107,9 +107,10 @@ impl Bridge {
         assert_eq!(status, 200, "{body:?}");
     }
 
-    /// Asked once all work with the proxy has ended: a change is answered before its filters are in the session.
+    /// Asked once all work has ended: a change is answered before its filters are in the session. Nothing that has work to
+    /// do can be asked of the bridge after it.
     async fn decides(&self, domain: &str) -> FilterAction {
-        self.state.detached.finish_proxy_work(|_| {}).await;
+        self.state.detached.finish(|_| {}).await;
         session_decides(&*self.manager.lock().await, domain)
     }
 
@@ -274,7 +275,8 @@ async fn a_connect_that_fails_or_has_its_own_config_validates_nothing() {
 async fn a_filter_change_swaps_a_live_settings_session_and_starts_nothing() {
     let bridge = bridge(MockProxy::new());
     bridge.start(&SessionSource::Settings).await.unwrap();
-    assert_eq!(bridge.decides("example.com").await, FilterAction::Proxy);
+    let before = session_decides(&*bridge.manager.lock().await, "example.com");
+    assert_eq!(before, FilterAction::Proxy);
 
     bridge.change(&block_example()).await;
 
@@ -347,7 +349,7 @@ async fn a_stop_waits_for_the_filters_to_reach_the_session() {
     let held = bridge.manager.lock().await;
     bridge.change(&block_example()).await;
 
-    let mut stop = Box::pin(bridge.state.detached.finish_proxy_work(|_| {}));
+    let mut stop = Box::pin(bridge.state.detached.finish(|_| {}));
     assert!(
         poll_once(stop.as_mut()).is_pending(),
         "the stop leaves the filters behind"

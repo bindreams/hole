@@ -273,6 +273,7 @@ pub(crate) struct MockRoutingState {
     pub(crate) cover_disengage_calls: AtomicU32,
     pub(crate) lockdown_engage_calls: AtomicU32,
     pub(crate) lockdown_disengage_calls: AtomicU32,
+    /// `install_lockdown` fails and leaves the cover that was there, as both platforms do.
     pub(crate) fail_lockdown: AtomicBool,
     /// Each entry makes one `install_lockdown` answer `RulesChanged`, after cancelling the token if there is one.
     pub(crate) changed_rules: std::sync::Mutex<Vec<Option<CancellationToken>>>,

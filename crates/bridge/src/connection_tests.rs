@@ -53,7 +53,7 @@ fn session() -> SessionFacts {
         started_at: Instant::now().checked_sub(Duration::from_secs(7200)).unwrap(),
         server: None,
         not_before: None,
-        restart_failed: false,
+        restart: Restart::NotOwed,
         udp_proxy_available: false,
         ipv6_bypass_available: false,
         blocked_ipv6: None,
@@ -272,11 +272,33 @@ fn a_session_whose_restart_failed_is_reconnecting_until_none_is_needed() {
         "the session runs on"
     );
 
-    session.forget_failed_restart();
+    session.forget_restart();
     assert_eq!(told(&connection), (ConnectionState::Connected, true, true));
     assert!(!connection.last_failed());
 
     connection.record_error("another failure".into());
-    session.forget_failed_restart();
+    session.forget_restart();
     assert!(connection.last_failed(), "not one of a restart");
+}
+
+#[skuld::test]
+fn a_session_that_is_owed_a_restart_is_reconnecting_and_nothing_has_failed() {
+    let connection = Connection::default();
+    let session = connection.publish_session(session());
+
+    session.owe_restart();
+    assert_eq!(told(&connection), (ConnectionState::Reconnecting, false, false));
+    assert!(!connection.last_failed());
+
+    session.restart_failed("no block".into());
+    session.owe_restart();
+    assert!(
+        connection.last_failed(),
+        "the next one is due, and the last one has failed"
+    );
+
+    session.forget_restart();
+    session.owe_restart();
+    session.forget_restart();
+    assert_eq!(told(&connection), (ConnectionState::Connected, true, true));
 }

@@ -191,8 +191,8 @@ pub fn recover_cover(lock: &CoverLock, adopting: bool) {
 /// Hole's own programs permitted, all else blocked). Returns the
 /// SAME [`Cover`] wrapper the transient `engage` returns — the platform guard
 /// is kind-aware, so dropping it disengages the lockdown cover specifically.
-/// On failure the host is left uncovered; the bridge's fail-FATAL caller aborts
-/// the start.
+/// A failure leaves a cover that was in force in force, this one or the one
+/// before it; the bridge's fail-FATAL caller aborts the start.
 ///
 /// `tun`: the opened TUN, which is permitted: by its LUID on Windows, by its name on macOS. Every engage names the
 /// device its own session opened: a new device has a new LUID.

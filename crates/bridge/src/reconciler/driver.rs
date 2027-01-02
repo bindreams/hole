@@ -39,7 +39,9 @@ pub(crate) struct Driver<P: Proxy, R: Routing, D: Dns> {
     net_changes: Option<R::NetChanges>,
     /// What [`Self::due`] saw last.
     need: Need,
-    /// When `need` was first seen, or last looked after.
+    /// [`Facts::looks_asked`], as [`Self::due`] saw it last.
+    looks_asked: u64,
+    /// When `need` was first seen, a look was last asked for, or the last one was made.
     looked: Instant,
     /// Whether `need` is to be looked after now.
     looking: bool,
@@ -65,6 +67,7 @@ where
             connection,
             net_changes: None,
             need: Need::Nothing,
+            looks_asked: 0,
             looked: Instant::now(),
             looking: false,
         }
@@ -79,9 +82,13 @@ where
     /// the connection overtakes.
     pub(crate) async fn due(&mut self) -> Network {
         loop {
-            let need = self.facts.borrow_and_update().need();
-            if need != self.need {
-                self.need = need;
+            let (need, looks_asked) = {
+                let facts = self.facts.borrow_and_update();
+                (facts.need(), facts.looks_asked())
+            };
+            // `need` can have changed and be again what it was at the last look. A request made meanwhile still counts.
+            if (need, looks_asked) != (self.need, self.looks_asked) {
+                (self.need, self.looks_asked) = (need, looks_asked);
                 self.looked = Instant::now();
                 // At once for a tunnel, since the network can have changed while it was made.
                 self.looking = match need {
@@ -179,7 +186,9 @@ where
     async fn keep(&mut self, pm: &mut ProxyManager<P, R, D>, live: Network) {
         let why = match pm.next_step(&live) {
             NetStep::Rest => return,
-            NetStep::Wait => return,
+            NetStep::Unread => return,
+            NetStep::AwaitNetwork => return,
+            NetStep::AwaitPace => return,
             NetStep::Start => "trying to connect again",
             NetStep::StartAfresh => "the network changed: trying to connect again",
             NetStep::Restart(cause) => cause.sentence(),

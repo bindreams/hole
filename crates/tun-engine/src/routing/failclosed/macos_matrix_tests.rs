@@ -151,6 +151,14 @@ impl EngageOps for Host<'_> {
     fn transient_restore(&mut self, token: &str) {
         let _ = release_transient(Ok(Some(token)), false, self);
     }
+
+    fn rules_in_force(&mut self) -> Result<RulesInForce, RoutingError> {
+        unreachable!("only a standing engage asks, and it is not a party")
+    }
+
+    fn standing_restore(&mut self) {
+        unreachable!("only a standing engage asks, and it is not a party")
+    }
 }
 
 impl PfOps for Host<'_> {

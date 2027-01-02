@@ -739,7 +739,7 @@ async fn a_stop_waits_for_the_record_of_an_unblock() {
     );
     drop(unblocking);
 
-    let mut run = Box::pin(server.run_until(std::future::ready(()), |phase| panic!("{phase:?}")));
+    let mut run = Box::pin(server.run_until(std::future::ready(()), |_| {}));
     let waits = poll_once(run.as_mut()).is_pending();
     side.end_stall();
     assert!(waits, "the bridge stopped over an unfinished record");
@@ -766,7 +766,7 @@ async fn a_stop_waits_for_the_release_of_an_unblock() {
     );
     drop(unblocking);
 
-    let mut run = Box::pin(server.run_until(std::future::ready(()), |phase| panic!("{phase:?}")));
+    let mut run = Box::pin(server.run_until(std::future::ready(()), |_| {}));
     let waits = poll_once(run.as_mut()).is_pending();
     drop(held);
     assert!(waits, "the bridge stopped over an unfinished release");

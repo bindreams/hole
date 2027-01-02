@@ -20,7 +20,7 @@
 //!
 //! COUPLED NAMES: that group's filter matches these tests by the name substrings `windows_lockdown_permits_server_ip_`,
 //! `windows_lockdown_adopt_`, `macos_lockdown_permits_server_ip_`, `failclosed_permits_` (the transient-cover tests),
-//! and `macos_lockdown_failed_engage_` (the back-out stamp test). Renaming one without updating `.config/nextest.toml`
+//! and `macos_lockdown_failed_engage_` (a ruleset that pf refuses). Renaming one without updating `.config/nextest.toml`
 //! drops the test from the group, a silent cross-binary race with the bridge's live-egress `mod tun` e2es.
 //!
 //! The permitted, resolver and non-permitted targets must be addresses this host does not itself own (see `RESOLVER`'s
@@ -784,41 +784,74 @@ fn a_simulated_reboot_rearms_the_cover() {
     );
 }
 
-/// Pins only the stamp bookkeeping: the back-out of a failed re-engage releases the cover (restore, record, token),
-/// and the older guard's stamp must go stale with it, or its later drop would delete what a newer install now owns.
-/// An interface name pf cannot parse fails the load after the persisted token was reused. The presence assertion
-/// records the current behaviour, not the desired one: the open defect bindreams/hole#1203 (a cover in force should
-/// survive a failed engage) changes it.
+/// What a real pf keeps of a cover when it refuses the ruleset of the next one: all of it. The interface name makes a
+/// rule that `pfctl` cannot parse.
 #[cfg(target_os = "macos")]
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
-fn macos_lockdown_failed_engage_backout_outdates_the_older_guards_stamp() {
+fn macos_lockdown_failed_engage_leaves_the_cover_in_force() {
     let dir = tempfile::tempdir().unwrap();
-    let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
-    let engage = |tun_name: &str| {
-        engage_lockdown(
-            &CoverLock::acquire(dir.path()),
-            server_ip,
-            &TunIdentity::synthetic(1, tun_name),
-            None,
-            None,
-        )
-    };
+    wait_for_baseline(dir.path(), &[PERMITTED, NON_PERMITTED]);
 
-    let first = engage("utun-absent").expect("engage real pf lockdown cover");
-    assert!(crate::routing::CoverGuard::is_current(&first));
+    permit_scenario("a refused re-engage", dir.path(), PERMITTED, BLOCKED, || {
+        let engage = |tun_name: &str| {
+            engage_lockdown(
+                &CoverLock::acquire(dir.path()),
+                "1.1.1.1".parse().unwrap(),
+                &TunIdentity::synthetic(1, tun_name),
+                None,
+                None,
+            )
+        };
+        let found = || {
+            let rules = SystemTool::Pfctl.command().unwrap().args(["-sr"]).output().unwrap();
+            let record = std::fs::read_to_string(dir.path().join("bridge-lockdown-pf.json")).unwrap();
+            (String::from_utf8(rules.stdout).unwrap(), record)
+        };
+        let first = engage("utun-absent").expect("engage real pf lockdown cover");
+        let before = found();
 
-    assert!(engage("not an interface").is_err(), "pf cannot parse that rule");
+        assert!(engage("not an interface").is_err(), "pf cannot parse that rule");
 
+        assert_eq!(found(), before, "the rules in force and the record");
+        assert_eq!(
+            super::lockdown_cover_presence(dir.path()),
+            crate::routing::CoverPresence::Live
+        );
+        assert!(
+            crate::routing::CoverGuard::is_current(&first),
+            "the cover is still the first engage's to lift"
+        );
+        let verdict = server_permit_probes().run();
+        drop(first);
+        verdict
+    });
+    assert_restored(
+        "the first cover's disengage must restore egress",
+        &[NON_PERMITTED],
+        dir.path(),
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn macos_lockdown_failed_engage_over_no_cover_leaves_none() {
+    let dir = tempfile::tempdir().unwrap();
+    wait_for_baseline(dir.path(), &[NON_PERMITTED]);
+
+    let refused = engage_lockdown(
+        &CoverLock::acquire(dir.path()),
+        "1.1.1.1".parse().unwrap(),
+        &TunIdentity::synthetic(1, "not an interface"),
+        None,
+        None,
+    );
+
+    assert!(refused.is_err(), "pf cannot parse that rule");
     assert_eq!(
         super::lockdown_cover_presence(dir.path()),
-        crate::routing::CoverPresence::Absent,
-        "the back-out released the cover (current behaviour, open defect bindreams/hole#1203)"
+        crate::routing::CoverPresence::Absent
     );
-    assert!(
-        !crate::routing::CoverGuard::is_current(&first),
-        "the back-out's confirmed release must outdate the older guard's stamp"
-    );
-    drop(first);
+    assert_restored("nothing was blocked before", &[NON_PERMITTED], dir.path());
 }
 
 /// Windows real-engage verification for the transient block-until-connected

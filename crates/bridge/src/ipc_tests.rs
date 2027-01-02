@@ -4459,11 +4459,10 @@ async fn a_disconnect_outlives_the_client_that_asked_for_it() {
 
     persist_gate.notify_one();
     assert!(start.await.unwrap().is_ok(), "the start was past its last cancel point");
-    state.detached.finish_proxy_work(|_| {}).await;
-
-    assert_eq!(target::load(&dir), Target::Off);
+    // Its turn comes after the Disconnect.
     let proxy = state.proxy.run(|pm| async move { pm.state() });
     assert_eq!(proxy.await.unwrap(), ProxyState::Stopped);
+    assert_eq!(target::load(&dir), Target::Off);
 }
 
 /// What a stopping server learns from a Disconnect: first that it waits for the proxy, then the teardown's own phases.
@@ -4480,11 +4479,7 @@ fn a_disconnect_says_which_phase_it_is_in() {
         let (end, ended) = oneshot::channel::<()>();
         state.detached.spawn_proxy_work(ended);
         let phases = std::cell::RefCell::new(Vec::new());
-        let mut finish = Box::pin(
-            state
-                .detached
-                .finish_proxy_work(|phase| phases.borrow_mut().push(phase)),
-        );
+        let mut finish = Box::pin(state.detached.finish(|phase| phases.borrow_mut().push(phase)));
 
         let start = proxy.lock().await;
         let mut disconnect = Box::pin(super::handle_stop(
@@ -4688,7 +4683,7 @@ async fn requests_that_follow_an_attach_never_run() {
     client.shutdown().await.unwrap();
     connection.run();
     assert_eq!(state.lifecycle.attachments(), 0);
-    state.detached.finish_proxy_work(|_| {}).await;
+    state.detached.finish(|_| {}).await;
     connection.run();
 
     assert_ne!(target::load(&dir), Target::Off, "the Disconnect ran");
@@ -5104,6 +5099,8 @@ mod public_status_tests;
 mod reconnect_tests;
 #[path = "ipc_tests/restart_block_tests.rs"]
 mod restart_block_tests;
+#[path = "ipc_tests/restart_order_tests.rs"]
+mod restart_order_tests;
 #[path = "ipc_tests/restart_tests.rs"]
 mod restart_tests;
 #[path = "ipc_tests/retried_target_tests.rs"]

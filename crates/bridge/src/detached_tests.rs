@@ -29,7 +29,7 @@ async fn a_stop_that_waits_reports_each_step_of_the_disconnect() {
     let steps = work.disconnect();
     steps.enter(StopPhase::RestoreDns);
 
-    let mut finish = pin!(work.finish_proxy_work(|phase| progress.enter(phase)));
+    let mut finish = pin!(work.finish(|phase| progress.enter(phase)));
     assert!(poll_once(finish.as_mut()).is_pending());
     assert_eq!(*reported.borrow(), [StopPhase::StopRequested, StopPhase::RestoreDns]);
 
@@ -46,6 +46,33 @@ async fn a_stop_that_waits_reports_each_step_of_the_disconnect() {
     finish.await;
 }
 
+/// Its own work is no work with the proxy, and the stop does not say so.
+#[skuld::test]
+async fn a_stop_waits_for_what_the_work_under_way_leads_to() {
+    let work = DetachedWork::default();
+    let (end_first, first) = oneshot::channel::<()>();
+    let (end_second, second) = oneshot::channel::<()>();
+    let (begun, has_begun) = oneshot::channel::<()>();
+    let later = work.clone();
+    work.spawn_access_refresh(async move {
+        first.await.unwrap();
+        drop(later.spawn_proxy_work(second));
+        begun.send(()).unwrap();
+    });
+    let reported = RefCell::new(Vec::new());
+    let mut finish = pin!(work.finish(|phase| reported.borrow_mut().push(phase)));
+    assert!(poll_once(finish.as_mut()).is_pending());
+    assert_eq!(*reported.borrow(), []);
+
+    end_first.send(()).unwrap();
+    has_begun.await.unwrap();
+    assert!(poll_once(finish.as_mut()).is_pending(), "it left the second behind");
+    assert_eq!(*reported.borrow(), [StopPhase::AcquireProxy]);
+
+    end_second.send(()).unwrap();
+    finish.await;
+}
+
 /// The next work with the proxy is not that Disconnect.
 #[skuld::test]
 async fn a_stop_after_a_disconnect_does_not_name_its_last_step() {
@@ -57,7 +84,7 @@ async fn a_stop_after_a_disconnect_does_not_name_its_last_step() {
     work.spawn_proxy_work(ended);
     let reported = RefCell::new(Vec::new());
 
-    let mut finish = pin!(work.finish_proxy_work(|phase| reported.borrow_mut().push(phase)));
+    let mut finish = pin!(work.finish(|phase| reported.borrow_mut().push(phase)));
     assert!(poll_once(finish.as_mut()).is_pending());
     assert_eq!(*reported.borrow(), [StopPhase::AcquireProxy]);
     end.send(()).unwrap();
@@ -74,7 +101,7 @@ async fn a_stop_names_work_whose_task_has_not_run() {
     work.spawn_proxy_work(disconnect);
     work.spawn_update(update);
 
-    let mut finish = pin!(work.finish_proxy_work(|phase| reported.borrow_mut().push(phase)));
+    let mut finish = pin!(work.finish(|phase| reported.borrow_mut().push(phase)));
     assert!(poll_once(finish.as_mut()).is_pending());
     assert_eq!(*reported.borrow(), [StopPhase::AcquireProxy]);
     end_disconnect.send(()).unwrap();
@@ -90,6 +117,6 @@ async fn a_stop_names_work_whose_task_has_not_run() {
 #[skuld::test]
 async fn a_stop_with_nothing_to_wait_for_names_nothing() {
     let work = DetachedWork::default();
-    work.finish_proxy_work(|phase| panic!("{phase:?}")).await;
+    work.finish(|phase| panic!("{phase:?}")).await;
     work.end_update(|phase| panic!("{phase:?}")).await;
 }

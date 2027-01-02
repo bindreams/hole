@@ -445,13 +445,10 @@ impl IpcServer {
     /// Accept connections, each handled in a task of its own, until `stop`
     /// completes. Then, in this order: close the socket, so that a new client
     /// gets an error and not a wait (its file stays); abort the connection
-    /// tasks and wait for them to finish; wait for the settings changes
-    /// ([`DetachedWork::finish_settings_changes`]), then for the work that has
-    /// the proxy ([`DetachedWork::finish_proxy_work`]), then for the writes of
-    /// Unblocks ([`DetachedWork::finish_unblock_writes`]) and the access
-    /// refreshes ([`DetachedWork::finish_access_refreshes`]). On return only an
-    /// update under way ([`DetachedWork::end_update`]) still holds this
-    /// server's state (the proxy manager among it).
+    /// tasks and wait for them to finish; wait for the work they left
+    /// ([`DetachedWork::finish`]). On return only an update under way
+    /// ([`DetachedWork::end_update`]) still holds this server's state (the
+    /// proxy manager among it).
     pub async fn run_until(self, stop: impl std::future::Future<Output = ()>, on_phase: impl FnMut(StopPhase)) {
         let Self {
             listener,
@@ -503,11 +500,7 @@ impl IpcServer {
         drop(listener);
         drop(router);
         tasks.shutdown().await;
-        detached.finish_settings_changes().await;
-        detached.finish_proxy_work(on_phase).await;
-        // After that work, which can hold the cover lock they wait for and tells its steps.
-        detached.finish_unblock_writes().await;
-        detached.finish_access_refreshes().await;
+        detached.finish(on_phase).await;
     }
 }
 
@@ -1220,7 +1213,8 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
                 generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             });
             let lockdown = lockdown_state::set_enabled(&lock, false, owner);
-            // The block can be what the connection waits for. Nobody waits for this but a shutdown.
+            // The block can be what the connection waits for. Nobody waits for this but a shutdown, which waits for this
+            // closure and so finds that work.
             drop(tries.proxy.run(|mut pm| async move { pm.try_at_once() }));
             let mut failed = Ok(());
             for saved in [target, lockdown] {

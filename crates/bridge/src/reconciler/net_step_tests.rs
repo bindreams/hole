@@ -1,7 +1,7 @@
 use hole_common::protocol::TunnelMode::{self, Full, SocksOnly};
 use tun_engine::gateway::Upstream;
 
-use super::NetStep::{self, Rest, Restart, RestartAfresh, Start, StartAfresh, Wait};
+use super::NetStep::{self, AwaitNetwork, AwaitPace, Rest, Restart, RestartAfresh, Start, StartAfresh, Unread};
 use super::RestartCause::Network as ByNetwork;
 use super::ServerFamily::{Ipv4, Ipv6};
 use super::*;
@@ -48,10 +48,10 @@ fn a_failed_full_tunnel_waits_for_the_pace_or_another_network() {
         Full,
         [
             // The same network.
-            (Some(over_ipv4(7)), Some(over_ipv4(7)), Wait, Start),
-            (Some(dual.clone()), Some(dual.clone()), Wait, Start),
+            (Some(over_ipv4(7)), Some(over_ipv4(7)), AwaitPace, Start),
+            (Some(dual.clone()), Some(dual.clone()), AwaitPace, Start),
             // No network, and the server may have a route of its own.
-            (Some(none()), Some(none()), Wait, Start),
+            (Some(none()), Some(none()), AwaitPace, Start),
             // A network that arrives, and one that replaces another.
             (Some(none()), Some(over_ipv4(7)), StartAfresh, StartAfresh),
             (Some(none()), Some(over_ipv6(7)), StartAfresh, StartAfresh),
@@ -60,13 +60,13 @@ fn a_failed_full_tunnel_waits_for_the_pace_or_another_network() {
             (Some(over_ipv6(7)), Some(over_ipv6(8)), StartAfresh, StartAfresh),
             (Some(over_ipv4(7)), Some(over_ipv6(7)), StartAfresh, StartAfresh),
             // One that goes away.
-            (Some(over_ipv4(7)), Some(none()), Wait, Start),
-            (Some(dual.clone()), Some(over_ipv6(7)), Wait, Start),
+            (Some(over_ipv4(7)), Some(none()), AwaitPace, Start),
+            (Some(dual.clone()), Some(over_ipv6(7)), AwaitPace, Start),
             // A read that fails says nothing.
-            (Some(over_ipv4(7)), None, Wait, Start),
-            (Some(none()), None, Wait, Start),
-            (None, Some(over_ipv4(7)), Wait, Start),
-            (None, None, Wait, Start),
+            (Some(over_ipv4(7)), None, AwaitPace, Start),
+            (Some(none()), None, AwaitPace, Start),
+            (None, Some(over_ipv4(7)), AwaitPace, Start),
+            (None, None, AwaitPace, Start),
         ],
     );
 }
@@ -76,9 +76,9 @@ fn a_failed_proxy_only_connection_keeps_the_pace() {
     assert_rows(
         SocksOnly,
         [
-            (None, None, Wait, Start),
-            (Some(none()), Some(over_ipv4(7)), Wait, Start),
-            (Some(over_ipv4(7)), Some(over_ipv4(8)), Wait, Start),
+            (None, None, AwaitPace, Start),
+            (Some(none()), Some(over_ipv4(7)), AwaitPace, Start),
+            (Some(over_ipv4(7)), Some(over_ipv4(8)), AwaitPace, Start),
         ],
     );
 }
@@ -149,12 +149,12 @@ fn a_tunnel_is_made_anew_over_another_network() {
             (v4(), Some(none()), other(), true, afresh, afresh),
             (v4(), Some(none()), v4(), true, afresh, afresh),
             // The look before found the same: that restart was not allowed yet, or did not help.
-            (v4(), other(), other(), false, Wait, paced),
-            (v4(), other(), other(), true, Wait, paced),
+            (v4(), other(), other(), false, AwaitPace, paced),
+            (v4(), other(), other(), true, AwaitPace, paced),
             // The server's own route alone is gone.
-            (v4(), v4(), v4(), true, Wait, paced),
-            (None, None, v4(), true, Wait, paced),
-            (v4(), None, other(), false, Wait, paced),
+            (v4(), v4(), v4(), true, AwaitPace, paced),
+            (None, None, v4(), true, AwaitPace, paced),
+            (v4(), None, other(), false, AwaitPace, paced),
             // Only the family that does not lead to the server moved: Bypass flows leave by it.
             (
                 Some(both(over_ipv4(7), over_ipv6(7))),
@@ -176,15 +176,39 @@ fn a_tunnel_is_not_torn_down_without_a_default_route_for_its_server() {
         assert_tunnel_rows(
             Ipv4,
             [
-                (v4(), v4(), Some(none()), server_enters_tun, Wait, Wait),
-                (v4(), Some(none()), Some(none()), server_enters_tun, Wait, Wait),
-                (v4(), v4(), Some(over_ipv6(8)), server_enters_tun, Wait, Wait),
+                (v4(), v4(), Some(none()), server_enters_tun, AwaitNetwork, AwaitNetwork),
+                (
+                    v4(),
+                    Some(none()),
+                    Some(none()),
+                    server_enters_tun,
+                    AwaitNetwork,
+                    AwaitNetwork,
+                ),
+                (
+                    v4(),
+                    v4(),
+                    Some(over_ipv6(8)),
+                    server_enters_tun,
+                    AwaitNetwork,
+                    AwaitNetwork,
+                ),
                 // A read that fails says nothing.
-                (v4(), v4(), None, server_enters_tun, Rest, Rest),
-                (None, None, None, server_enters_tun, Rest, Rest),
+                (v4(), v4(), None, server_enters_tun, Unread, Unread),
+                (None, None, None, server_enters_tun, Unread, Unread),
             ],
         );
-        assert_tunnel_rows(Ipv6, [(v6(), v6(), Some(over_ipv4(8)), server_enters_tun, Wait, Wait)]);
+        assert_tunnel_rows(
+            Ipv6,
+            [(
+                v6(),
+                v6(),
+                Some(over_ipv4(8)),
+                server_enters_tun,
+                AwaitNetwork,
+                AwaitNetwork,
+            )],
+        );
     }
     let afresh = RestartAfresh(ByNetwork);
     assert_tunnel_rows(Ipv6, [(v6(), v6(), Some(over_ipv6(8)), false, afresh, afresh)]);

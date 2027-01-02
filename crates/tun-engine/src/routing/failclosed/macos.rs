@@ -558,6 +558,10 @@ pub(crate) trait EngageOps: CoverRulesetOps {
     fn save_transient(&mut self, st: &state::FailClosedState) -> Result<Option<String>, RoutingError>;
     /// The transient cover's full restore, `disengage(token, lock)`.
     fn transient_restore(&mut self, token: &str);
+    /// pf's own listings of the rules in force.
+    fn rules_in_force(&mut self) -> Result<RulesInForce, RoutingError>;
+    /// The standing cover's full restore, [`lockdown_disengage`].
+    fn standing_restore(&mut self);
 }
 
 /// Drop the token an engage's record write displaced. The write took the only record that named it, so nobody else
@@ -756,21 +760,6 @@ fn recover_cover_with(
 
 // --- lockdown layer ---
 
-/// Snapshot the host's filter (`-sr`) and translation (`-sn`) rules and persist them with `token`
-/// (persist-before-mutate). Returns the nat snapshot for the engage ruleset. Separate so the caller can unwind its `?`
-/// error path (drop the pf refcount) without leaking the `-E` enable.
-///
-/// It runs before `engage_lockdown` loads anything: once our own labelled ruleset is loaded, `pfctl -sr` no longer sees
-/// the host's policy, so a mutation ahead of this capture destroys the only copy of the baseline.
-fn capture_and_persist(
-    token: &str,
-    lock: &CoverLock,
-    owner: Option<(u32, u32)>,
-) -> Result<(String, Option<String>), RoutingError> {
-    let rules = rules_in_force()?;
-    persist_baseline(token, lock, owner, rules.filter, rules.nat)
-}
-
 /// pf's own listings of the rules in force. `pub(super)` for the privileged test module, like [`real_load_ruleset`].
 pub(super) struct RulesInForce {
     /// `pfctl -sr`.
@@ -786,9 +775,10 @@ pub(super) fn rules_in_force() -> Result<RulesInForce, RoutingError> {
     })
 }
 
-/// Persist the engage-time baseline. Pure over its inputs, so the self-capture guard is table-tested without pf.
-/// Returns the nat snapshot for the engage ruleset and the token the replaced record named, if any
-/// ([`drop_displaced`]).
+/// Persist the engage-time baseline, before anything is loaded: once Hole's own ruleset is, `pfctl -sr` no longer lists
+/// the host's policy, and a crash would leave nothing to restore from. Pure over its inputs, so the self-capture guard is
+/// table-tested without pf. Returns the nat snapshot for the engage ruleset and the token the replaced record named, if
+/// any ([`drop_displaced`]).
 ///
 /// When `main_snapshot` itself carries our label ([`ruleset_carries_our_label`]) it is Hole's own cover and not the
 /// host's policy: it is persisted empty with `main_snapshot_captured: false`, with a warning. The nat snapshot is
@@ -833,11 +823,11 @@ fn persist_baseline(
 ///   re-persist it under the same host snapshot. Otherwise the ruleset loads into a disabled pf and the cover is inert
 ///   while reported active.
 ///
-/// Then load the main ruleset via `pfctl -f -`. The load is last in every case: it must not precede
-/// `capture_and_persist`'s snapshot, and a cold engage has no window that reordering could close (module doc).
+/// Then load the main ruleset via `pfctl -f -`. The load is last in every case: it must not precede the snapshot
+/// ([`persist_baseline`]), and a cold engage has no window that reordering could close (module doc).
 ///
-/// On load failure the host is restored (`lockdown_disengage`) and `Err` returned; the bridge's fail-fatal caller
-/// aborts the start.
+/// A failed load commits no rules. A cover that was in force stays so, with a record that a release can act by; an
+/// engage that began from none is undone ([`lockdown_disengage`]).
 pub fn engage_lockdown(
     lock: &CoverLock,
     server_ip: IpAddr,
@@ -845,9 +835,36 @@ pub fn engage_lockdown(
     own: Option<&OwnPrograms>,
     owner: Option<(u32, u32)>,
 ) -> Result<Cover, RoutingError> {
+    let ops = &mut RealEngageOps { lock, owner };
+    let token = engage_lockdown_with(lock, server_ip, tun_name, own, owner, ops)?;
+    Ok(Cover {
+        held: Some(Held { token }),
+        stamp: lock.stamp_install(CoverKind::Lockdown),
+    })
+}
+
+/// What an engage that fails to load its ruleset has to undo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailedLoad {
+    /// Nothing: the record and the token are as the engage found them, and so is a cover that was in force.
+    ChangedNothing,
+    /// Nothing: a cover was in force and still is, under the record and the token of this engage.
+    KeepsTheCover,
+    /// No cover was in force, and the engage enabled pf and wrote a record.
+    Disengages,
+}
+
+/// `engage_lockdown`'s sequencing over the [`EngageOps`] seam, with the real record. Returns the pf enable token.
+fn engage_lockdown_with(
+    lock: &CoverLock,
+    server_ip: IpAddr,
+    tun_name: &str,
+    own: Option<&OwnPrograms>,
+    owner: Option<(u32, u32)>,
+    ops: &mut dyn EngageOps,
+) -> Result<String, RoutingError> {
     // Decision-only: `LockdownPfState` records no `pf_was_enabled` bit, unlike the transient `FailClosedState`.
-    let info = pfctl_stdout(pfctl(&["-s", "info"], None, FatalPhase::CoverEngage), "pfctl -s info")?;
-    let pf_enabled = parse_pf_enabled(&info);
+    let pf_enabled = ops.pf_enabled()?;
     // The record as a `StateFile`: an unusable or unreadable one is no baseline to reuse, and its token is dropped when
     // the engage's own record replaces it.
     let persisted = match pf_record::read::<lockdown_state::LockdownPfState>(lock.state_dir()) {
@@ -856,20 +873,19 @@ pub fn engage_lockdown(
         StateFile::Unusable { .. } => None,
         StateFile::Unreadable => None,
     };
-    let mut ops = RealCoverRulesetOps;
 
-    let (token, nat_snapshot) = match engage_pf_action(pf_enabled, persisted.is_some()) {
+    let (token, nat_snapshot, failed_load) = match engage_pf_action(pf_enabled, persisted.is_some()) {
         // Adopt re-engage within one boot: pf still enabled and the token and snapshot held. Reuse both, so the host
         // policy survives for the eventual restore, and do not double `-E`.
         PfEngageAction::ReuseToken => {
             let st = persisted.expect("ReuseToken implies persisted state");
-            (st.pf_token, st.nat_snapshot)
+            (st.pf_token, st.nat_snapshot, FailedLoad::ChangedNothing)
         }
         // The record survived but a reboot reset pf and its refcount. Enable afresh and re-persist the same host
         // snapshot under the fresh token; never re-snapshot the live lockdown ruleset.
         PfEngageAction::Reenable => {
             let st = persisted.expect("Reenable implies persisted state");
-            let token = enable_pf_capture_token()?;
+            let token = ops.enable_capture_token()?;
             let fresh = lockdown_state::LockdownPfState {
                 pf_token: token.clone(),
                 main_snapshot: st.main_snapshot,
@@ -885,16 +901,25 @@ pub fn engage_lockdown(
                     return Err(RoutingError::state_op_failed(StateOp::Write, "lockdown-pf-state", &e));
                 }
             }
-            (token, st.nat_snapshot)
+            (token, st.nat_snapshot, FailedLoad::Disengages)
         }
         // First engage: enable + snapshot the host.
         PfEngageAction::FreshEnable => {
-            let token = enable_pf_capture_token()?;
+            let token = ops.enable_capture_token()?;
             // The refcount is held, so undo the `-E` on a capture or persist failure, or it leaks with no state file.
-            match capture_and_persist(&token, lock, owner) {
-                Ok((nat_snapshot, displaced)) => {
+            let persisted = ops.rules_in_force().and_then(|rules| {
+                // Hole's own rules under no usable record: the one written here is what a release acts by from now on.
+                let failed_load = match pf_enabled && ruleset_carries_our_label(&rules.filter) {
+                    true => FailedLoad::KeepsTheCover,
+                    false => FailedLoad::Disengages,
+                };
+                let baseline = persist_baseline(&token, lock, owner, rules.filter, rules.nat)?;
+                Ok((baseline, failed_load))
+            });
+            match persisted {
+                Ok(((nat_snapshot, displaced), failed_load)) => {
                     drop_displaced(displaced.as_deref(), &token, |old| ops.drop_token(old));
-                    (token, nat_snapshot)
+                    (token, nat_snapshot, failed_load)
                 }
                 Err(e) => {
                     drop_or_warn(&token, "unwinding a failed lockdown engage", |t| ops.drop_token(t));
@@ -906,16 +931,15 @@ pub fn engage_lockdown(
 
     let main = build_lockdown_main_ruleset(tun_name, server_ip, &nat_snapshot, own);
     // Through the shared loader, so "no state purge" is [`purges_state`]'s decision and not the absence of a call here.
-    if let Err(e) = load_cover_ruleset(CoverKind::Lockdown, &main, &mut ops) {
-        // Restore the host before failing, so a partially loaded ruleset never strands it.
-        lockdown_disengage(lock);
+    if let Err(e) = load_cover_ruleset(CoverKind::Lockdown, &main, ops) {
+        match failed_load {
+            FailedLoad::ChangedNothing => {}
+            FailedLoad::KeepsTheCover => {}
+            FailedLoad::Disengages => ops.standing_restore(),
+        }
         return Err(e);
     }
-
-    Ok(Cover {
-        held: Some(Held { token }),
-        stamp: lock.stamp_install(CoverKind::Lockdown),
-    })
+    Ok(token)
 }
 
 /// See [`super::admit_own_traffic`].
@@ -947,7 +971,7 @@ fn admit_own_traffic_with<T: CoverRulesetOps + ?Sized>(
 
 /// Fail-loud disengage of the standing cover: restore the host ([`restore_standing`]: the captured snapshot, else
 /// `/etc/pf.conf`), clear the record, drop our pf refcount ([`release`]). [`release_all`], the startup sweep when the
-/// intent is off, the standing guard's `Drop` and the back-out of a failed engage come here.
+/// intent is off, the standing guard's `Drop` and a failed engage that began from no cover come here.
 ///
 /// Gates on [`lockdown_cover_presence`] (pf's own answer folded with the state file), not on the file alone: pf's label
 /// can outlive a lost or corrupted file. Only a presence of
@@ -1012,7 +1036,7 @@ fn standing_evidence(state_dir: &Path) -> StandingEvidence {
     fold_presence(pf_label, pf_record::read::<lockdown_state::LockdownPfState>(state_dir))
 }
 
-/// Best-effort wrapper for the standing guard's `Drop` (user-stop) and the engage's back-out: disengage and log.
+/// Best-effort wrapper for the standing guard's `Drop` (user-stop) and a failed engage's undoing: disengage and log.
 /// Neither has a caller to surface an error to. It runs this module's [`disengage_lockdown`] under the shared
 /// `sweep_with_witness`, so a confirmed release outdates the kind's stamps like every other sweep. Not the facade's
 /// cfg-dispatched sweep: a `pf_on_any_host` build must reach this module's `pfctl`, not another host's.
@@ -1020,7 +1044,7 @@ fn lockdown_disengage(lock: &CoverLock) {
     if let Err(e) = super::sweep_with_witness(lock, |witness| disengage_lockdown(lock, witness)) {
         tracing::warn!(
             error = &e as &dyn std::error::Error,
-            "lockdown disengage failed during Drop or an engage's back-out"
+            "lockdown disengage failed during Drop or the undoing of a failed engage"
         );
     }
 }
@@ -1278,6 +1302,14 @@ impl EngageOps for RealEngageOps<'_> {
 
     fn transient_restore(&mut self, token: &str) {
         disengage(token, self.lock);
+    }
+
+    fn rules_in_force(&mut self) -> Result<RulesInForce, RoutingError> {
+        rules_in_force()
+    }
+
+    fn standing_restore(&mut self) {
+        lockdown_disengage(self.lock);
     }
 }
 

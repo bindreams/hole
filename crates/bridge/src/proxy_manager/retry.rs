@@ -16,7 +16,7 @@ use crate::coverage::Coverage;
 use crate::dns::system::Dns;
 use crate::network_reader::{Network, NetworkBefore, NetworkReader};
 use crate::proxy::{Proxy, ProxyError};
-use crate::reconciler::net_step::{net_step, FailedTry, NetStep, Standing};
+use crate::reconciler::net_step::{net_step, FailedTry, NetStep, RestartNeed, Standing};
 use crate::session_config::tunnel_mode;
 use crate::started_by::{StartedBy, Unsaved};
 
@@ -159,17 +159,10 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             if let (Some(tunnel), Some(routes)) = (&mut running.tunnel, &live.default_routes) {
                 tunnel.saw(routes);
             }
-            let needless = match step {
-                NetStep::Rest => true,
-                // With the pace out of the way, for a network.
-                NetStep::Wait => live.default_routes.is_some() && self.pace.allows_a_restart(),
-                NetStep::Start => false,
-                NetStep::StartAfresh => false,
-                NetStep::Restart(_) => false,
-                NetStep::RestartAfresh(_) => false,
-            };
-            if needless {
-                running.published.forget_failed_restart();
+            match step.restart_need() {
+                RestartNeed::Needed => running.published.owe_restart(),
+                RestartNeed::NotNeeded => running.published.forget_restart(),
+                RestartNeed::Unknown => {}
             }
             if held && step == NetStep::Rest {
                 self.pace.reset();
@@ -193,7 +186,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             NetStep::StartAfresh => self.pace.reset(),
             NetStep::RestartAfresh(_) => self.pace.reset(),
             NetStep::Rest => {}
-            NetStep::Wait => {}
+            NetStep::Unread => {}
+            NetStep::AwaitNetwork => {}
+            NetStep::AwaitPace => {}
             NetStep::Start => {}
             NetStep::Restart(_) => {}
         }
@@ -296,6 +291,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         if let Some(running) = self.posture.session() {
             running.published.hold_back(self.pace.not_before());
         }
+        self.connection.ask_for_a_look();
     }
 }
 

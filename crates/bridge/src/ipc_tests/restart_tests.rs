@@ -581,7 +581,7 @@ fn an_exit_holds_back_a_restart_and_one_that_fails_gives_it_back() {
         booted.has_looked().await;
         let restarted = (tries.count(), booted.stops());
         assert_eq!(restarted, (1, 0), "a restart during an Exit");
-        assert_eq!(booted.state(), ConnectionState::Connected);
+        assert_eq!(booted.state(), ConnectionState::Reconnecting, "it is still owed");
 
         booted.lifecycle.abort_exit();
         booted.is_connected_again(&tries, 2).await;

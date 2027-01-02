@@ -334,7 +334,7 @@ async fn an_accepted_change_is_stored_though_its_client_and_the_server_end() {
     assert!(sent.as_mut().now_or_never().is_none(), "the change waits for the file");
 
     drop(sent);
-    let mut finish = Box::pin(bridge.state.detached.finish_settings_changes());
+    let mut finish = Box::pin(bridge.state.detached.finish(|_| {}));
     let ended_early = finish.as_mut().now_or_never().is_some();
     let_go.send(()).unwrap();
     holder.join().unwrap();

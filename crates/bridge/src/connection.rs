@@ -38,6 +38,9 @@ pub(crate) struct Facts {
     death_reason: Option<&'static str>,
     /// What the last operation failed with. It can name a path or a host, so no answer carries it.
     last_error: Option<String>,
+    /// How often somebody has asked for the connection to be looked after. It only grows, so no request is taken for the
+    /// one before.
+    looks_asked: u64,
 }
 
 /// When a connection that should exist is tried again.
@@ -96,8 +99,7 @@ pub(crate) struct SessionFacts {
     pub(crate) server: Option<IpAddr>,
     /// [`Watched::not_before`]
     pub(crate) not_before: Option<tokio::time::Instant>,
-    /// It is to be made anew, and that could not begin.
-    pub(crate) restart_failed: bool,
+    pub(crate) restart: Restart,
     pub(crate) udp_proxy_available: bool,
     pub(crate) ipv6_bypass_available: bool,
     /// The block of IPv6 it holds, if any.
@@ -105,6 +107,15 @@ pub(crate) struct SessionFacts {
     /// The session's own rules. Empty without a tunnel.
     pub(crate) rules: LiveRules,
     pub(crate) traffic: TrafficMeter,
+}
+
+/// Whether a session that runs is to be made anew, as it was last found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Restart {
+    NotOwed,
+    Owed,
+    /// Owed, and it could not begin.
+    Failed,
 }
 
 /// A session's place in a [`Connection`], until this drops.
@@ -139,9 +150,10 @@ impl Facts {
             (Some(Change::Connecting), _, _, None) => ConnectionState::Connecting,
             (Some(Change::Connecting), _, _, Some(_)) => ConnectionState::Reconnecting,
             (Some(Change::Disconnecting), _, _, _) => ConnectionState::Disconnecting,
-            (None, Some(session), None, _) => match session.restart_failed {
-                true => ConnectionState::Reconnecting,
-                false => ConnectionState::Connected,
+            (None, Some(session), None, _) => match session.restart {
+                Restart::NotOwed => ConnectionState::Connected,
+                Restart::Owed => ConnectionState::Reconnecting,
+                Restart::Failed => ConnectionState::Reconnecting,
             },
             // It died, and whoever found out ends it next.
             (None, Some(_), Some(_), _) => ConnectionState::Disconnecting,
@@ -158,6 +170,11 @@ impl Facts {
             (None, None, _, Some(next)) => Need::Retry(next),
             (None, None, _, None) => Need::Nothing,
         }
+    }
+
+    /// [`Connection::ask_for_a_look`]
+    pub(crate) fn looks_asked(&self) -> u64 {
+        self.looks_asked
     }
 
     /// Whether the machine's traffic stays where it is. A dead session leads it nowhere until somebody has ended it.
@@ -305,6 +322,12 @@ impl Connection {
         self.0.send_modify(|facts| facts.death_reason = None);
     }
 
+    /// Has the connection looked after without a wait, whatever its last look found. Call it once all that the look goes by
+    /// is published.
+    pub(crate) fn ask_for_a_look(&self) {
+        self.0.send_modify(|facts| facts.looks_asked += 1);
+    }
+
     /// Wakes after every change, also of what no report tells.
     pub(crate) fn changes(&self) -> watch::Receiver<Facts> {
         self.0.subscribe()
@@ -367,21 +390,40 @@ impl PublishedSession {
         let Self(Connection(facts)) = self;
         facts.send_modify(|facts| {
             let session = facts.session.as_mut().expect("published until `self` drops");
-            session.restart_failed = true;
+            session.restart = Restart::Failed;
             facts.last_error = Some(error);
         });
     }
 
-    /// The session need not be made anew any more, or not now.
-    pub(crate) fn forget_failed_restart(&self) {
+    /// The session is to be made anew. If that could not begin before, this does not hide it.
+    pub(crate) fn owe_restart(&self) {
         let Self(Connection(facts)) = self;
         facts.send_if_modified(|facts| {
             let session = facts.session.as_mut().expect("published until `self` drops");
-            let failed = std::mem::take(&mut session.restart_failed);
-            if failed {
-                facts.last_error = None;
+            match session.restart {
+                Restart::NotOwed => {
+                    session.restart = Restart::Owed;
+                    true
+                }
+                Restart::Owed => false,
+                Restart::Failed => false,
             }
-            failed
+        });
+    }
+
+    /// The session need not be made anew any more, or not now.
+    pub(crate) fn forget_restart(&self) {
+        let Self(Connection(facts)) = self;
+        facts.send_if_modified(|facts| {
+            let session = facts.session.as_mut().expect("published until `self` drops");
+            match std::mem::replace(&mut session.restart, Restart::NotOwed) {
+                Restart::NotOwed => false,
+                Restart::Owed => true,
+                Restart::Failed => {
+                    facts.last_error = None;
+                    true
+                }
+            }
         });
     }
 }

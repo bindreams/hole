@@ -82,7 +82,8 @@ async fn a_start_outlives_the_client_that_asked_for_it() {
 
     drop(sent);
     gate.notify_one();
-    state.detached.finish_proxy_work(|_| {}).await;
+    // Its turn comes after that start.
+    state.proxy.run(|_| async {}).await.unwrap();
 
     let saved = target::load(state.routing.state_dir());
     let next = start(&state).await;
@@ -191,7 +192,7 @@ async fn the_teardown_of_a_dead_session_outlives_the_poll_that_found_it() {
         let sent = send(&build_router(Arc::clone(&state), "test"), request("GET", route, None));
         assert_eq!(sent.await.unwrap().status(), 200, "{route}");
         held.gate.notify_one();
-        state.detached.finish_proxy_work(|_| {}).await;
+        state.detached.finish(|_| {}).await;
 
         assert!(held.finished.load(Ordering::SeqCst), "{route}: cut short");
     }
@@ -223,11 +224,7 @@ fn a_disconnect_waits_for_the_write_of_a_start_whose_client_left() {
         assert!(poll_once(stopping.as_mut()).is_pending());
         tokio::task::yield_now().await;
         let phases = std::cell::RefCell::new(Vec::new());
-        let mut finish = Box::pin(
-            state
-                .detached
-                .finish_proxy_work(|phase| phases.borrow_mut().push(phase)),
-        );
+        let mut finish = Box::pin(state.detached.finish(|phase| phases.borrow_mut().push(phase)));
         assert!(poll_once(finish.as_mut()).is_pending());
         assert_eq!(
             *phases.borrow(),
@@ -257,4 +254,36 @@ async fn a_start_that_panics_leaves_the_next_one_admitted() {
 
     let next = start(&state).await;
     assert!(next.is_ok(), "{next:?}");
+}
+
+/// The client has gone. The Unblock asks for the connection to be tried once it has released the block, and that has the
+/// proxy manager.
+#[skuld::test]
+async fn a_stop_waits_for_an_unblock_and_for_the_work_it_leads_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = manager(MockProxy::new(), MockRouting::new(dir.path().to_owned()));
+    let (server, shutdown) = server("stop-during-unblock", &manager, dir.path());
+    let covers = tun_engine::routing::failclosed::CoverLock::acquire(dir.path());
+    let proxy = Arc::clone(&manager).lock_owned().await;
+    let mut unblock = send(&server.router, request("POST", ROUTE_UNBLOCK, None));
+    assert!(poll_once(unblock.as_mut()).is_pending());
+    drop(unblock);
+
+    shutdown.cancel();
+    let (phase, mut phases) = tokio::sync::mpsc::unbounded_channel();
+    let mut serve = Box::pin(server.run_until(shutdown.cancelled(), move |entered| phase.send(entered).unwrap()));
+    assert!(
+        poll_once(serve.as_mut()).is_pending(),
+        "it did not wait for the Unblock"
+    );
+    drop(covers);
+    tokio::select! {
+        biased;
+        () = &mut serve => panic!("it did not wait for the work with the proxy"),
+        entered = phases.recv() => assert_eq!(entered, Some(StopPhase::AcquireProxy)),
+    }
+    drop(proxy);
+    serve.await;
+
+    assert_eq!(Arc::strong_count(&manager), 1, "somebody still has the proxy manager");
 }

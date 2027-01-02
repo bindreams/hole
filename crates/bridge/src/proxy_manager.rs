@@ -56,7 +56,7 @@ use tun_engine::routing::state as route_state;
 use tun_engine::routing::{BlockedIpv6, CoverGuard, CoverPresence, RoutesInstalled, Routing, SystemRouting};
 use tun_engine::TunIdentity;
 
-use crate::connection::{Change, ChangeUnderWay, Connection, PublishedCover, PublishedSession, SessionFacts};
+use crate::connection::{Change, ChangeUnderWay, Connection, PublishedCover, PublishedSession, Restart, SessionFacts};
 use crate::coverage::{CoverPlan, Coverage};
 use crate::dispatcher::{Dispatcher, Tun, TunSpec};
 use crate::filter::rules::{LiveRules, RuleSet};
@@ -251,7 +251,7 @@ impl<P: Proxy, R: Routing, D: Dns> RunningState<P, R, D> {
             started_at: Instant::now(),
             server: tunnel.as_ref().map(|tunnel| tunnel.server),
             not_before,
-            restart_failed: false,
+            restart: Restart::NotOwed,
             udp_proxy_available: meta.udp_proxy_available,
             ipv6_bypass_available: meta.ipv6_bypass_available,
             blocked_ipv6: meta.blocked_ipv6,

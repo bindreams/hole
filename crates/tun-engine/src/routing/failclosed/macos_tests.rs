@@ -1188,6 +1188,8 @@ struct RecordingEngageOps {
     loaded: Vec<String>,
     /// The token the record `save_transient` replaced named, if any.
     displaced: Option<String>,
+    /// What `pfctl -sr` lists.
+    filter_in_force: String,
     fail_pf_enabled: bool,
     fail_enable_capture_token: bool,
     fail_save_transient: bool,
@@ -1259,6 +1261,18 @@ impl EngageOps for RecordingEngageOps {
     fn transient_restore(&mut self, token: &str) {
         self.log.push("transient_restore");
         self.restored.push(token.to_owned());
+    }
+
+    fn rules_in_force(&mut self) -> Result<RulesInForce, RoutingError> {
+        self.log.push("rules_in_force");
+        Ok(RulesInForce {
+            filter: self.filter_in_force.clone(),
+            nat: String::new(),
+        })
+    }
+
+    fn standing_restore(&mut self) {
+        self.log.push("standing_restore");
     }
 }
 
@@ -2748,5 +2762,7 @@ fn lockdown_disengage_never_reaches_the_host_platforms_sweep() {
 // The order a release and an engage work in, as whole operations over the doubles above.
 #[path = "macos_matrix_tests.rs"]
 mod macos_matrix_tests;
+#[path = "macos_reengage_tests.rs"]
+mod macos_reengage_tests;
 #[path = "macos_settle_tests.rs"]
 mod macos_settle_tests;

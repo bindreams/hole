@@ -24,7 +24,7 @@ fn a_refresh_whose_client_left_still_admits_the_bridges_own_traffic() {
 
         drop(refresh);
         release.send(()).unwrap();
-        server.detached.finish_access_refreshes().await;
+        server.detached.finish(|_| {}).await;
 
         assert_eq!(admissions.lock().unwrap().len(), 1);
     });

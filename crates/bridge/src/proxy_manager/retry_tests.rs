@@ -273,7 +273,7 @@ enum LookEnds {
 fn a_network_that_changes_during_a_start_is_noticed_if_the_look_ended_before_the_start_changed_a_route() {
     for (when, expected) in [
         (LookEnds::BeforeTheRoutesChange, NetStep::StartAfresh),
-        (LookEnds::AfterTheRoutesChanged, NetStep::Wait),
+        (LookEnds::AfterTheRoutesChanged, NetStep::AwaitPace),
     ] {
         let one_pool_thread = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -652,11 +652,13 @@ fn a_connection_resets_the_pace_only_once_it_holds() {
     current_thread_rt().block_on(async {
         let (mut pm, _watched, _dir) = connected_after(3).await;
         tokio::time::pause();
-        assert_eq!(pm.next_step(&Network::UNREAD), NetStep::Rest);
+        assert_eq!(pm.next_step(&over(over_ipv4(7))), NetStep::Rest);
         assert_eq!(pm.pace.wait(), Duration::from_secs(40), "it has only begun");
 
         tokio::time::advance(HOLDS_AFTER).await;
-        assert_eq!(pm.next_step(&Network::UNREAD), NetStep::Rest);
+        assert_eq!(pm.next_step(&Network::UNREAD), NetStep::Unread);
+        assert_eq!(pm.pace.wait(), Duration::from_secs(40), "nobody knows whether it holds");
+        assert_eq!(pm.next_step(&over(over_ipv4(7))), NetStep::Rest);
 
         assert_eq!(pm.pace.wait(), Duration::from_secs(5));
         pm.disconnect_and_open(|_| {}).await.unwrap();
