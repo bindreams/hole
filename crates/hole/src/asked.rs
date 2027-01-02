@@ -14,7 +14,7 @@
 //! nothing is taken after that. If one of them has failed, the Exit is given up instead, so that the person can be told.
 //! What it had taken back by then is told with that ([`Untold`]).
 //!
-//! Whether this app connects or disconnects follows from the entries too ([`Registry::own_change`]), and so does that one
+//! Whether this app connects or disconnects follows from the entries too ([`Registry::own_request`]), and so does that one
 //! of them has failed: it ended, and nobody had taken it back or [settled](Asked::settle) it. Each step of the registry
 //! shows both in the [`ProxyStateCell`], which the tray and the dashboards render.
 //!
@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::bridge_client::{ClientError, SendFailureKind};
 use crate::handover::Handover;
-use crate::state::{OwnChange, ProxyStateCell};
+use crate::state::{OwnChange, OwnRequest, ProxyStateCell};
 use crate::toggle::ToggleResult;
 
 /// Every request of the app that has not ended.
@@ -41,7 +41,7 @@ struct Shared {
     registry: Mutex<Registry>,
     /// Notified after each change of the registry.
     changed: Notify,
-    /// Where [`Registry::own_change`] and [`Registry::failed`] are shown.
+    /// Where [`Registry::own_request`] and [`Registry::failed`] are shown.
     cell: ProxyStateCell,
 }
 
@@ -259,6 +259,15 @@ impl Stage {
             Self::Answered => false,
         }
     }
+
+    fn may_be_carried_out(&self) -> bool {
+        match self {
+            Self::Held => false,
+            Self::WithHelper(_) => true,
+            Self::LetOut => true,
+            Self::Answered => false,
+        }
+    }
 }
 
 impl Request {
@@ -289,6 +298,17 @@ impl Request {
             Self::Change(_, ChangeStage::Going(stage)) => stage.is_held(),
             Self::Update(UpdateStage::Held) => true,
             Self::Update(UpdateStage::LetOut) => false,
+        }
+    }
+
+    /// Whether the request has left the app, and no answer has told of its end.
+    fn may_be_carried_out(&self) -> bool {
+        match self {
+            Self::Ask(_, stage) => stage.may_be_carried_out(),
+            Self::Change(_, ChangeStage::Asking) => false,
+            Self::Change(_, ChangeStage::Going(stage)) => stage.may_be_carried_out(),
+            Self::Update(UpdateStage::Held) => false,
+            Self::Update(UpdateStage::LetOut) => true,
         }
     }
 
@@ -765,13 +785,13 @@ impl Asks {
     pub(crate) fn commit<T>(
         &self,
         settled: Option<&Asked>,
-        commit: impl FnOnce(&mut Registry, Option<OwnChange>) -> T,
+        commit: impl FnOnce(&mut Registry, Option<OwnRequest>) -> T,
     ) -> T {
         self.change(|registry| {
             if let Some(asked) = settled {
                 registry.settle(&asked.ticket.hold.id);
             }
-            let own = registry.own_change();
+            let own = registry.own_request();
             commit(registry, own)
         })
     }
@@ -927,7 +947,7 @@ impl Asks {
             }
             self.0
                 .cell
-                .show_own_change(registry.own_change(), registry.failed.take());
+                .show_own_request(registry.own_request(), registry.failed.take());
             result
         };
         self.0.changed.notify_waiters();
@@ -1010,21 +1030,23 @@ impl Registry {
 
     /// What this app is doing to the connection: what the person asked for last, or what they took back and the bridge
     /// still has.
-    pub(crate) fn own_change(&self) -> Option<OwnChange> {
+    pub(crate) fn own_request(&self) -> Option<OwnRequest> {
         let connects = || {
             let entries = self.entries.values();
             entries.filter(|entry| entry.live && !entry.settled && entry.request.kind() == Kind::Connect)
         };
+        // After a Disconnect that was carried out it has no effect.
+        let is_out = connects().any(|entry| entry.request.may_be_carried_out() && !entry.stopped);
         // A Disconnect has withdrawn the Connects before it.
-        if connects().any(|entry| !entry.withdrawn.is_cancelled()) {
-            return Some(OwnChange::Connecting);
+        let is_asked = connects().any(|entry| !entry.withdrawn.is_cancelled());
+        match (is_asked, self.disconnect.is_some(), is_out) {
+            (true, _, true) => Some(OwnRequest::Connect),
+            (true, _, false) => Some(OwnRequest::ConnectNotOut),
+            (false, true, true) => Some(OwnRequest::DisconnectOverConnect),
+            (false, true, false) => Some(OwnRequest::Disconnect),
+            (false, false, true) => Some(OwnRequest::Connect),
+            (false, false, false) => None,
         }
-        if self.disconnect.is_some() {
-            return Some(OwnChange::Disconnecting);
-        }
-        connects()
-            .any(|entry| entry.request.is_let_out())
-            .then_some(OwnChange::Connecting)
     }
 
     /// A Disconnect has been carried out.

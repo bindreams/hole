@@ -130,7 +130,7 @@ fn status_snap(seq: u64, state: ConnectionState, reason: Option<&str>) -> crate:
 #[skuld::test]
 fn a_dashboard_is_told_of_this_apps_own_connect_over_what_the_bridge_says() {
     let snap = crate::state::ProxySnapshot {
-        own: Some(crate::state::OwnChange::Connecting),
+        own: Some(crate::state::OwnRequest::Connect),
         ..status_snap(7, ConnectionState::Stopped, None)
     };
     let polled = map_status_response(Err(ClientError::PermissionDenied), snap);

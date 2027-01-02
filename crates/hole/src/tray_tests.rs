@@ -803,23 +803,6 @@ fn escape_items_offers_unblock_and_disconnect_independently() {
     }
 }
 
-/// Whether the menu has a Disconnect.
-fn offers_disconnect(snap: &ProxySnapshot) -> bool {
-    offers(snap, ID_DISCONNECT)
-}
-
-/// Whether the menu has an Unblock Network.
-fn offers_unblock(snap: &ProxySnapshot) -> bool {
-    offers(snap, ID_UNBLOCK)
-}
-
-fn offers(snap: &ProxySnapshot, id: &str) -> bool {
-    let acts = tray_actions(snap.bridge, snap.own, snap.block(), snap.may_still_run());
-    connection_items(&acts, snap.lockdown.shown(), snap.block())
-        .iter()
-        .any(|item| item.id == id)
-}
-
 /// Whether the menu offers Unblock.
 fn unblock_in_menu(
     connection: ConnectionState,

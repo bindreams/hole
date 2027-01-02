@@ -13,7 +13,9 @@ pub enum LockdownSetting {
         /// turning it on.
         after: Option<bool>,
     },
-    /// Nobody has told it, or an answer has left open what it is.
+    /// The bridge has told nothing that bears on it.
+    Untold,
+    /// The bridge has told something, and what it is now is open.
     Open,
 }
 
@@ -37,17 +39,24 @@ impl LockdownSetting {
         match self {
             Self::Told(enabled) => Some(enabled),
             Self::Asked { before, .. } => before,
+            Self::Untold => None,
             Self::Open => None,
         }
     }
 
     /// Whether there may be a block although the bridge last told of none. `is_newer_event`: since it did, something has
-    /// happened that makes a block under Lockdown, or this app is connecting or disconnecting.
+    /// happened that makes a block under Lockdown, or the bridge may be connecting for this app.
     pub fn may_bring_a_block(self, is_newer_event: bool) -> bool {
         match self {
-            Self::Told(false) => false,
-            Self::Told(true) => is_newer_event,
-            Self::Asked { .. } => true,
+            Self::Told(enabled) => enabled && is_newer_event,
+            // Turning it off makes none.
+            Self::Asked {
+                before,
+                after: Some(false),
+            } => before != Some(false) && is_newer_event,
+            Self::Asked { after: Some(true), .. } => true,
+            Self::Asked { after: None, .. } => true,
+            Self::Untold => is_newer_event,
             Self::Open => is_newer_event,
         }
     }
@@ -57,6 +66,7 @@ impl LockdownSetting {
         match self {
             Self::Told(_) => false,
             Self::Asked { .. } => true,
+            Self::Untold => false,
             Self::Open => false,
         }
     }
@@ -77,6 +87,7 @@ impl LockdownSetting {
                 before: Some(enabled),
                 after,
             },
+            Self::Untold => Self::Told(enabled),
             Self::Open => Self::Told(enabled),
         }
     }
@@ -99,12 +110,14 @@ impl LockdownSetting {
         match (end, self) {
             (ChangeEnd::NotCarriedOut, _) => self,
             (ChangeEnd::CarriedOut, Self::Told(_)) => Self::Told(false),
+            (ChangeEnd::CarriedOut, Self::Untold) => Self::Told(false),
             (ChangeEnd::CarriedOut, Self::Open) => Self::Told(false),
             (ChangeEnd::CarriedOut, Self::Asked { after, .. }) => match after {
                 Some(false) => Self::Told(false).once_asked(false),
                 Some(true) | None => Self::Told(false),
             },
             (ChangeEnd::Unclear, Self::Told(_)) => Self::Open,
+            (ChangeEnd::Unclear, Self::Untold) => Self::Open,
             (ChangeEnd::Unclear, Self::Open) => Self::Open,
             (ChangeEnd::Unclear, Self::Asked { after, .. }) => Self::Asked {
                 before: None,

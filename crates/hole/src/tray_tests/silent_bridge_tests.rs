@@ -171,9 +171,11 @@ struct Shown {
 
 fn shown(link: &BridgeLink) -> Shown {
     let snap = link.cell().snapshot();
-    let acts = tray_actions(snap.bridge, snap.own, snap.block(), snap.may_still_run());
-    let items = connection_items(&acts, snap.lockdown.shown(), snap.block());
-    let lockdown = lockdown_item(snap.lockdown.shown(), snap.current_cover());
+    let TrayView {
+        acts,
+        connection: items,
+        lockdown,
+    } = TrayView::of(&snap);
     let wire = serde_json::to_value(&snap).unwrap();
     Shown {
         status: acts.status,
@@ -327,7 +329,7 @@ async fn what_is_shown_of_a_bridge_that_does_not_answer_follows_from_what_it_tol
         (DisconnectingUnderLockdown, AnsweredLate, GONE,      &[CONNECT],                      OFF, ("stopped", false), false),
 
         (ConnectFailed, Silent,       SILENT,  &[RETRY, DISCONNECT, UNBLOCK], OFF, ("stopped", true),  false),
-        (ConnectFailed, Unreachable,  STOPPED, &[CONNECT],                    OFF, ("stopped", false), false),
+        (ConnectFailed, Unreachable,  BLOCKED, &[RETRY, DISCONNECT, UNBLOCK], OFF, ("stopped", true),  false),
         (ConnectFailed, Refused,      BLOCKED, &[RETRY, DISCONNECT, UNBLOCK], OFF, ("stopped", true),  false),
         (ConnectFailed, AnsweredLate, GONE,    &[CONNECT],                    OFF, ("stopped", false), false),
     ];
@@ -462,9 +464,8 @@ async fn the_disconnect_beside_connect_says_that_it_lifts_a_block_only_where_the
         let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
         bridge.bound.fall_silent(poll.as_mut()).await;
 
-        let snap = link.cell().snapshot();
-        let acts = tray_actions(snap.bridge, snap.own, snap.block(), snap.may_still_run());
-        let texts: Vec<_> = connection_items(&acts, snap.lockdown.shown(), snap.block())
+        let texts: Vec<_> = TrayView::of(&link.cell().snapshot())
+            .connection
             .iter()
             .map(|item| item.text)
             .collect();

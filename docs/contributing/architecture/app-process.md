@@ -108,7 +108,7 @@ The menu renders the runtime truth, never persisted config:
   server test and move its traffic into the tunnel or out of it. The bridge then drops the result and runs the test
   again once the Connect or Disconnect has ended (`Connection`, {src}`crates/bridge/src/connection.rs`). An answer can also
   arrive after that of a later request: see [what makes a report old](#what-makes-a-report-old). Until the bridge has told of Lockdown and its covers, the snapshot holds no value
-  for them (`LockdownSetting::Open`), and the Lockdown item reads **Lockdown: Unknown** and is greyed. Without a report a block is possible (`HostBlock::Untold`), and it brings Unblock Network and no Disconnect, which ends only what the
+  for them (`LockdownSetting::Untold`), and the Lockdown item reads **Lockdown: Unknown** and is greyed. Without a report a block is possible (`HostBlock::Untold`), and it brings Unblock Network and no Disconnect, which ends only what the
   bridge told of. Of a bridge that has told of nothing since the app started, its state decides (`may_keep_a_block`): a
   block is possible unless the service is not installed or refuses this account. A successful Unblock is committed all
   the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard name each of these.
@@ -180,8 +180,9 @@ What is not an event leaves what the bridge told in force:
 - **A request that the bridge never read, or refused to carry out.** One that finds no bridge is still an event, because
   the bridge may have restarted, whatever was asked.
 - **A request that is on its way.** What it may bring is not shown as absent, but the report is kept: a report of no block
-  is hidden while a change of Lockdown is under way, and under Lockdown while this app connects or disconnects
-  (`ProxySnapshot::current_cover`).
+  is hidden while Lockdown is being turned on, and under Lockdown while the bridge may have a Connect of this app
+  (`ProxySnapshot::current_cover`). A Connect that waits in the app, for the person or for an earlier request, a
+  Disconnect alone and the turning off of Lockdown bring no block and hide nothing (`OwnRequest`).
 - **An answer that says what is known already.** A Connect that was taken back is answered with "nothing runs" after its
   Disconnect was. The status stays **Disconnected**.
 - **The answer to a request that was taken back by one that has been carried out**: to a turning on of Lockdown after the
@@ -189,9 +190,11 @@ What is not an event leaves what the bridge told in force:
 
 What follows for each part:
 
-- **An answer on its way.** Each request remembers the counts at which it was sent. The app takes from a Status nothing that
-  a later event made old, since the bridge may have answered it before. The Lockdown setting in it is still taken if only
-  the connection may have changed. Nor does it take the answer to a Connect that was taken
+- **An answer on its way.** Each request remembers the counts at which it was sent. The bridge may have answered a Status
+  before a later event, so one function decides for each of its fields what that still tells
+  (`ProxySnapshot::once_overtaken`). The connection is not taken. The Lockdown setting is, if only the connection may have
+  changed. That something blocks, or may, is taken, unless a Disconnect or an Unblock has released it since. That nothing
+  blocks is not: a later event may have brought a block, or told of one. Nor does the app take the answer to a Connect that was taken
   back and that an event overtook. But that answer is an event of its own: a connection may be there, and only a Status sent
   after it can tell. The answer to a Connect that stands is newer than a break during it. That the bridge refuses this
   account, or that nobody is there, is news whatever came before.
@@ -200,12 +203,16 @@ What follows for each part:
   If one did, the next answer that does not tell of the connection gives **Checking status...**, until a Status does. A
   connection that only an overtaken answer tells of, or that a Connect with an unclear answer may have made, is kept as the
   last one told (`ProxySnapshot::told`), so that it can be ended.
-- **Lockdown** is one of three things (`LockdownSetting`, {src}`crates/hole/src/lockdown_setting.rs`): told; asked, while a
-  change is under way, with what was told before, which the menu goes on showing; or open, if nobody has told it or a
-  change or an Unblock ended without saying what became of it. An asked change that was not carried out goes back to what
+- **Lockdown** is one of four things (`LockdownSetting`, {src}`crates/hole/src/lockdown_setting.rs`): untold; told; asked,
+  while a change is under way, with what was told before, which the menu goes on showing; or open, if a change or an
+  Unblock ended without saying what became of it. An asked change that was not carried out goes back to what
   was told before.
 - **The block.** A report of none is dropped at the event. While Lockdown is told to be off, there is no block without a
-  report of one. A report that a block may be there stays until the next one.
+  report of one. A report that a block may be there stays until the next one, over an unreachable bridge too, or until a
+  Disconnect or an Unblock is carried out. If it also said that Lockdown is not engaged, that part is dropped. The block of
+  a connect that failed also ends with a connect that succeeds.
+- **During an update** the end of a connection is not taken from a Status, since the bridge is being replaced. What it says
+  of Lockdown and the block is.
 
 A silence is no such event, since the answer that is still to come is newer than it. But the bridge may have connected
 by itself meanwhile, so a silence drops a report of no block too.

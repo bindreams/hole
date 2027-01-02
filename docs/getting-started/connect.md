@@ -116,8 +116,8 @@ bridge, or give your account access; each needs an administrator.
 10 seconds. It goes away with the bridge's next answer. Until then the menu offers what fits the bridge's last answer:
 **Disconnect** if it was connected or connecting, and both **Connect** and **Disconnect** if it was disconnecting.
 
-While the bridge does not answer, and after a connect until the bridge has reported again, Hole cannot know whether the network is blocked, so the menu offers **Unblock Network**
-unless the bridge has told that Lockdown is off and has told of no block. The menu also offers it while the bridge has not yet answered a click on **Lockdown**. A request that never reached the bridge changes nothing of this. If the bridge has not answered since the app
+While the bridge does not answer, and from a connect until the bridge has reported again, Hole cannot know whether the network is blocked, so the menu offers **Unblock Network**
+unless the bridge has told that Lockdown is off and has told of no block. The menu also offers it while the bridge has not yet answered a click that turns **Lockdown** on. A request that never reached the bridge changes nothing of this. If the bridge has not answered since the app
 started, or did not say whether it turned Lockdown on or off, the menu shows **Lockdown: Unknown**, which cannot be clicked. A stopped or disabled bridge cannot lift a block,
 and a message then names the steps that lift the block, ending with commands to run as an administrator. After you have run them, the item stays until
 the bridge answers again. If the bridge has not answered since the app started and the status is **No access to the

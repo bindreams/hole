@@ -217,7 +217,7 @@ fn the_app_shows_what_it_does_to_the_connection() {
     use OwnChange::{Connecting, Disconnecting};
     let cell = ProxyStateCell::new();
     let asks = Asks::shown_in(cell.clone());
-    let shown = || cell.snapshot().own;
+    let shown = || cell.snapshot().own_change();
     assert_eq!(shown(), None);
 
     let mut connect = asks.ask(Ask::Connect);
@@ -242,6 +242,35 @@ fn the_app_shows_what_it_does_to_the_connection() {
     drop(asks.ask_unblock());
     assert_eq!(shown(), None, "taken back before it was sent");
     drop(unsent);
+}
+
+/// Whether the bridge may have a Connect of this app, which brings the block of Lockdown.
+#[skuld::test]
+fn a_connect_is_out_from_when_it_leaves_the_app_until_a_disconnect_is_carried_out() {
+    let cell = ProxyStateCell::new();
+    let asks = Asks::shown_in(cell.clone());
+    let shown = || cell.snapshot().own;
+
+    let helped = asks.ask(Ask::Connect);
+    assert_eq!(shown(), Some(OwnRequest::ConnectNotOut), "clicked");
+    let handover = Arc::new(Handover::write(&helped.request()).unwrap());
+    helped.ticket().hand_over(handover).unwrap();
+    assert_eq!(shown(), Some(OwnRequest::Connect), "the helper may send it at any time");
+    drop(helped);
+
+    let mut connect = asks.ask(Ask::Connect);
+    connect.let_out().unwrap();
+    assert_eq!(shown(), Some(OwnRequest::Connect), "sent");
+    let disconnect = sent(asks.ask_disconnect());
+    assert_eq!(shown(), Some(OwnRequest::DisconnectOverConnect));
+    let later = asks.ask(Ask::Connect);
+    assert_eq!(shown(), Some(OwnRequest::Connect), "the first one is still out");
+    drop(later);
+
+    asks.commit(None, |registry, _| registry.disconnect_carried_out());
+    assert_eq!(shown(), Some(OwnRequest::Disconnect));
+    disconnect.end(&Ok(ToggleOutcome::Stopped));
+    assert_eq!(shown(), None, "its answer is still to come");
 }
 
 /// Each way a Connect or a Disconnect can end, its task lost among them: what every dashboard shows from then on.

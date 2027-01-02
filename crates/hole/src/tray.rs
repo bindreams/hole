@@ -521,7 +521,7 @@ fn connection_items(acts: &TrayActions, lockdown_enabled: Option<bool>, block: H
     if escapes.disconnect {
         items.push(ConnectionItem {
             id: ID_DISCONNECT,
-            text: match block.may_be_there() {
+            text: match block.escapes().disconnect {
                 true => "Disconnect (lifts the block)",
                 false => "Disconnect",
             },
@@ -534,6 +534,26 @@ fn connection_items(acts: &TrayActions, lockdown_enabled: Option<bool>, block: H
         });
     }
     items
+}
+
+/// What the menu and the tooltip show of a snapshot.
+#[derive(Debug)]
+struct TrayView {
+    acts: TrayActions,
+    connection: Vec<ConnectionItem>,
+    lockdown: LockdownItem,
+}
+
+impl TrayView {
+    fn of(snap: &ProxySnapshot) -> Self {
+        let (block, lockdown) = (snap.block(), snap.lockdown.shown());
+        let acts = tray_actions(snap.bridge, snap.own_change(), block, snap.may_still_run());
+        Self {
+            connection: connection_items(&acts, lockdown, block),
+            lockdown: lockdown_item(lockdown, snap.current_cover()),
+            acts,
+        }
+    }
 }
 
 /// An update menu item's id. The two kinds carry the version their label shows, so a click acts on
@@ -635,15 +655,18 @@ fn build_tray_menu(
 ) -> Result<(tauri::menu::Menu<tauri::Wry>, String), tauri::Error> {
     // The action item carries the intent its label displays: a click dispatches
     // on the item ID, with no state read at click time.
-    let acts = tray_actions(snap.bridge, snap.own, snap.block(), snap.may_still_run());
+    let TrayView {
+        acts,
+        connection,
+        lockdown: item,
+    } = TrayView::of(snap);
 
     let status = MenuItem::with_id(app, ID_STATUS, acts.status, false, None::<&str>)?;
-    let connection = connection_items(&acts, snap.lockdown.shown(), snap.block())
+    let connection = connection
         .into_iter()
         .map(|item| MenuItem::with_id(app, item.id, item.text, true, None::<&str>))
         .collect::<Result<Vec<_>, _>>()?;
     let autostart = CheckMenuItem::with_id(app, ID_AUTOSTART, "Start at Login", true, false, None::<&str>)?;
-    let item = lockdown_item(snap.lockdown.shown(), snap.current_cover());
     let lockdown = CheckMenuItem::with_id(app, item.id, item.text, item.clickable, item.ticked, None::<&str>)?;
     let settings = MenuItem::with_id(app, ID_SETTINGS, "Dashboard...", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
