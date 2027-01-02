@@ -1,23 +1,50 @@
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+use windows::Win32::Storage::FileSystem::GetShortPathNameW;
 
 use super::*;
 
-/// The id of `file` while it is missing, then the one the system gives it once it is there.
-fn before_and_after(file: &Path) -> (AppId, AppId) {
-    assert_eq!(
-        AppId::of_present(file),
-        Err(ERROR_FILE_NOT_FOUND.0),
-        "HARNESS: it is missing"
-    );
-    let before = AppId::of(file)
-        .expect("a missing file is no failure")
-        .expect("its folder is there");
-    std::fs::write(file, b"").unwrap();
-    (before, AppId::of_present(file).expect("the system's id"))
+/// `dir` by its long names, which a test's own folder need not have.
+fn long(dir: &Path) -> PathBuf {
+    let canonical = std::fs::canonicalize(dir).unwrap();
+    canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap().into()
+}
+
+/// `dir` by its short names.
+fn short(dir: &Path) -> PathBuf {
+    let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut name = vec![0; path.len()];
+    // SAFETY: `path` ends in NUL, and the slice is live and carries its own length.
+    let length = unsafe { GetShortPathNameW(PCWSTR(path.as_ptr()), Some(&mut name)) } as usize;
+    assert!((1..name.len()).contains(&length), "HARNESS: no short path of {dir:?}");
+    std::ffi::OsString::from_wide(&name[..length]).into()
+}
+
+/// What the system names `file`, by the names that its path has.
+#[allow(clippy::disallowed_methods)] // it only asks for an id
+fn system_id(file: &Path) -> AppId {
+    let path: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+    let mut blob: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
+    // SAFETY: `path` ends in NUL and lives through the call, and `blob` is a live local.
+    let code = unsafe { FwpmGetAppIdFromFileName0(PCWSTR(path.as_ptr()), &mut blob) };
+    assert_eq!(code, ERROR_SUCCESS.0, "HARNESS: the system's id of {file:?}");
+    // SAFETY: the call succeeded, so `blob` points at `size` bytes. They are copied before they are freed.
+    unsafe {
+        let bytes = std::slice::from_raw_parts((*blob).data, (*blob).size as usize);
+        let (units, _) = bytes.as_chunks::<2>();
+        let id = units.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
+        let mut blob = blob.cast();
+        FwpmFreeMemory0(&mut blob);
+        AppId(id)
+    }
+}
+
+fn id_of(file: &Path) -> AppId {
+    AppId::of(file).expect("no failure").expect("its folder is there")
 }
 
 #[skuld::test]
-fn a_program_that_is_not_there_yet_has_the_id_that_the_system_gives_it_later() {
+fn a_program_has_the_systems_id_before_it_is_there_and_after() {
     let dir = tempfile::tempdir().unwrap();
     for (folder, name) in [
         ("galoshes", "ex-ray"),
@@ -25,37 +52,41 @@ fn a_program_that_is_not_there_yet_has_the_id_that_the_system_gives_it_later() {
         ("ÄÖ Программы ΣΑΣ", "İıſ ǅ Ⅷ Ａ ẞ Ω.exe"),
         ("\u{10400}", "\u{1E921}.exe"),
     ] {
-        let folder = dir.path().join(folder);
+        let folder = long(dir.path()).join(folder);
         std::fs::create_dir(&folder).unwrap();
-        let (before, after) = before_and_after(&folder.join(name));
+        let file = folder.join(name);
+        let before = id_of(&file);
+        std::fs::write(&file, b"").unwrap();
+        let system = system_id(&file);
         let text = |id: &AppId| String::from_utf16_lossy(&id.0);
-        assert_eq!(before, after, "{} / {}", text(&before), text(&after));
+        assert_eq!(before, system, "{} / {}", text(&before), text(&system));
+        assert_eq!(id_of(&file), system);
     }
 }
 
-/// A virus scanner can hold a plugin that this connect does not use.
+/// The firewall knows a program by its long path, however it was started. The plugins beside the bridge are named by
+/// canonical paths, and a bridge by the path it was started with.
 #[skuld::test]
-fn a_program_that_the_system_cannot_identify_is_named_from_its_folder() {
+fn every_path_to_a_program_gives_the_id_of_its_long_path() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("galoshes.exe");
-    std::fs::write(&file, b"").unwrap();
-    let id = AppId::of_present(&file).expect("the system's id");
-    let of_held = AppId::of_with(&file, |_| Err(ERROR_SHARING_VIOLATION.0)).unwrap();
-    assert_eq!(of_held, Some(id));
-}
-
-/// The plugins beside the bridge are named by canonical paths.
-#[skuld::test]
-fn a_canonical_path_has_the_same_id_as_the_plain_one() {
-    let dir = tempfile::tempdir().unwrap();
-    let canonical = std::fs::canonicalize(dir.path()).unwrap();
-    assert!(
-        canonical.to_str().unwrap().starts_with(r"\\?\"),
-        "HARNESS: {canonical:?}"
+    let folder = long(dir.path()).join("a long folder name");
+    std::fs::create_dir(&folder).unwrap();
+    let short = short(&folder);
+    assert_ne!(
+        short, folder,
+        "HARNESS: the volume of the temporary folder has no short names"
     );
-    let (before, after) = before_and_after(&canonical.join("ex-ray.exe"));
-    assert_eq!(before, after);
-    assert_eq!(AppId::of_present(&dir.path().join("ex-ray.exe")), Ok(after));
+    let present = folder.join("present.exe");
+    std::fs::write(&present, b"").unwrap();
+    let id = system_id(&present);
+    for path in [short, std::fs::canonicalize(&folder).unwrap()] {
+        assert_eq!(id_of(&path.join("present.exe")), id, "{path:?}");
+        assert_eq!(
+            id_of(&path.join("missing.exe")),
+            id_of(&folder.join("missing.exe")),
+            "{path:?}"
+        );
+    }
 }
 
 #[skuld::test]
@@ -83,7 +114,7 @@ fn a_program_that_cannot_be_named_is_left_out_and_a_list_of_none_is_no_list() {
     };
     assert_eq!(
         ids(&[&gone, &in_a_file, &present]),
-        Some(ProgramIds(vec![AppId::of_present(&present).unwrap()]))
+        Some(ProgramIds(vec![id_of(&present)]))
     );
     assert_eq!(ids(&[&gone, &in_a_file]), None);
     assert_eq!(ids(&[]), None);

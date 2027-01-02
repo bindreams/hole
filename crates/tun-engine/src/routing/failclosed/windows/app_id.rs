@@ -1,12 +1,15 @@
 //! How a filter names programs ([`ProgramIds`]).
 
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 
 use util::dir::ReadDir;
 use windows::Win32::Storage::FileSystem::{
-    GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_NT,
+    GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, GETFINALPATHNAMEBYHANDLE_FLAGS,
+    VOLUME_NAME_NT,
 };
 
 use super::*;
@@ -20,37 +23,13 @@ impl AppId {
     /// The id of the program in `file`, which need not be there yet: a block that stands must let out what galoshes
     /// unpacks later. Nor need the system be able to open it. `None` if its folder is not there either, so no program can
     /// be.
+    ///
+    /// Not from `FwpmGetAppIdFromFileName0`: it keeps the short names of a path (`PROGRA~1`), and the firewall knows a
+    /// running program by the long ones.
     fn of(file: &Path) -> io::Result<Option<Self>> {
-        Self::of_with(file, Self::of_present)
-    }
-
-    fn of_with(file: &Path, of_present: impl FnOnce(&Path) -> Result<Self, u32>) -> io::Result<Option<Self>> {
-        of_present(file).map_or_else(|_| Self::from_its_folder(file), |id| Ok(Some(id)))
-    }
-
-    /// The system's own answer, or its code. It has none for a file that is not there.
-    #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-    fn of_present(file: &Path) -> Result<Self, u32> {
-        let path: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
-        let mut blob: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
-        // SAFETY: `path` ends in NUL and lives through the call, and `blob` is a live local.
-        let code = unsafe { FwpmGetAppIdFromFileName0(PCWSTR(path.as_ptr()), &mut blob) };
-        if code != ERROR_SUCCESS.0 {
-            return Err(code);
+        if let Ok(present) = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0).open(file) {
+            return device_path(&present).map(Self::from_device_path).map(Some);
         }
-        // SAFETY: the call succeeded, so `blob` points at `size` bytes. They are copied before they are freed.
-        unsafe {
-            let bytes = std::slice::from_raw_parts((*blob).data, (*blob).size as usize);
-            let (units, _) = bytes.as_chunks::<2>();
-            let id = units.iter().map(|unit| u16::from_le_bytes(*unit)).collect();
-            let mut blob = blob.cast();
-            FwpmFreeMemory0(&mut blob);
-            Ok(Self(id))
-        }
-    }
-
-    /// What [`Self::of_present`] will answer once it can open the file.
-    fn from_its_folder(file: &Path) -> io::Result<Option<Self>> {
         let (Some(folder), Some(name)) = (file.parent(), file.file_name()) else {
             return Err(io::ErrorKind::InvalidInput.into());
         };
@@ -60,20 +39,24 @@ impl AppId {
             Err(e) => return Err(e),
         };
         const SEPARATOR: u16 = b'\\' as u16;
-        let mut path = device_path(&folder)?;
+        let mut path = device_path(folder.file())?;
         // The root of a volume ends in one.
         if path.last() != Some(&SEPARATOR) {
             path.push(SEPARATOR);
         }
         path.extend(name.encode_wide());
-        path.push(0);
+        Ok(Some(Self::from_device_path(path)))
+    }
+
+    fn from_device_path(mut path: Vec<u16>) -> Self {
         // The system lowers these letters and no others.
         for unit in &mut path {
             if let Ok(ascii) = u8::try_from(*unit) {
                 *unit = u16::from(ascii.to_ascii_lowercase());
             }
         }
-        Ok(Some(Self(path)))
+        path.push(0);
+        Self(path)
     }
 
     /// The blob that a condition points at. It points into `self`, which must outlive the add of the filter.
@@ -85,9 +68,9 @@ impl AppId {
     }
 }
 
-/// The path of `folder` from the volume's device on, without a NUL.
-fn device_path(folder: &ReadDir) -> io::Result<Vec<u16>> {
-    let handle = HANDLE(folder.file().as_raw_handle());
+/// The path of `file`, a folder too, from the volume's device on: its long names, and no NUL.
+fn device_path(file: &File) -> io::Result<Vec<u16>> {
+    let handle = HANDLE(file.as_raw_handle());
     let flags = GETFINALPATHNAMEBYHANDLE_FLAGS(VOLUME_NAME_NT.0 | FILE_NAME_NORMALIZED.0);
     let mut path = Vec::new();
     loop {

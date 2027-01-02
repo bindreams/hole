@@ -61,11 +61,12 @@ consecutive conditions on one field with OR, so any of the programs matches. A f
 every program, so the list is a type that holds at least one (`ProgramIds` in
 {src}`crates/tun-engine/src/routing/failclosed/windows/app_id.rs`), and a cover for no programs has no such filter.
 
-An App-ID is the path of the file from the volume's device on, with its ASCII letters in lower case.
-`FwpmGetAppIdFromFileName0` gives it only for a file that exists. galoshes may unpack its ex-ray for the first time under a
-block that stands, and a reinstall can put a missing plugin back, so for a missing file the id is made from its folder:
-the folder is opened, its device path is read from the handle, and the file's name is added. The bridge makes the folder
-of the unpacked ex-ray if it is not there. A program whose folder is missing too is left out, with a warning in the log.
+An App-ID is the path of the file from the volume's device on, with its ASCII letters in lower case. Hole reads it from a
+handle of the file, which gives the long names of the path. `FwpmGetAppIdFromFileName0` keeps short ones, such as
+`PROGRA~1`, and the firewall knows a running program by the long ones, so a permit made from a short path does not match.
+galoshes may unpack its ex-ray for the first time under a block that stands, and a reinstall can put a missing plugin
+back, so for a missing file the id is made from a handle of its folder and the file's name. The bridge makes the folder of
+the unpacked ex-ray if it is not there. A program whose folder is missing too is left out, with a warning in the log.
 
 **A refresh between engages.** `failclosed::admit_own_traffic` updates a cover that stands, before a start's first lookup
 and after a restart of the bridge. In one transaction it deletes and adds the filters whose whole content it knows: the
