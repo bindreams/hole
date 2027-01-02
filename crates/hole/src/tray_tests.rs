@@ -1690,14 +1690,14 @@ fn every_no_answer() -> Vec<crate::bridge_state::NoAnswer> {
 }
 
 #[skuld::test]
-fn a_blocked_host_is_named_over_a_bridge_that_did_not_answer_unless_it_is_silent() {
+fn a_failed_connect_hides_no_reason_why_the_bridge_does_not_answer() {
     use crate::bridge_state::NoAnswer;
     // The host is fail-closed whatever this account can learn of the bridge: Retry and Disconnect stay offered.
     for why in every_no_answer() {
         let a = tray_actions(BridgeState::Unanswered(why), None, HostBlock::ConnectFailed, false);
         let status = match why {
-            NoAnswer::Silent(_) => "Bridge not responding",
-            NoAnswer::NotYet(_) | NoAnswer::NoAccess | NoAnswer::Unreachable(_) => "Blocked — connect failed",
+            NoAnswer::NotYet(_) => "Blocked — connect failed",
+            NoAnswer::NoAccess | NoAnswer::Silent(_) | NoAnswer::Unreachable(_) => why.status_text(),
         };
         assert_eq!(a.status, status, "{why:?}");
         assert_eq!(a.action_id, ID_BLOCKED_RETRY, "{why:?}");

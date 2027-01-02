@@ -1251,7 +1251,7 @@ impl ProxySnapshot {
         Some(Self {
             lockdown: match is_lockdown_current {
                 true => self.lockdown.once_told(*lockdown_enabled),
-                false => self.lockdown,
+                false => self.lockdown.once_told_before(),
             },
             cover: told.filter(|told| told.may_block()).or(self.cover),
             blocked_until_connected: self.blocked_until_connected || (*blocked_until_connected && !is_block_over),

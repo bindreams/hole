@@ -1216,8 +1216,8 @@ impl Case<'_> {
         let connect_failed = || blocks.iter().filter(|(.., block)| *block == Block::ConnectFailed);
         let is_connect_failed = connect_failed().any(|block| !self.may_be_over(*block));
         let may_have_failed = connect_failed().any(|block| !self.is_over(*block));
-        // A bridge that leaves the request of a new try unanswered is named first.
-        let is_named = text == SILENT;
+        // Why the bridge does not answer is named first.
+        let is_named = matches!(text, SILENT | NO_ACCESS | UNREACHED);
         const BLOCKED: &str = "Blocked — connect failed";
         let line = match own {
             Some(own) => own,
@@ -1230,6 +1230,9 @@ impl Case<'_> {
         }
         let primary = match line {
             "Connecting..." | "Connected" => Some("Disconnect"),
+            NO_ACCESS | UNREACHED if is_connect_failed => Some("Retry"),
+            // Either will do.
+            NO_ACCESS | UNREACHED if may_have_failed => None,
             "Disconnecting..." | "Disconnected" | CHECKING | NO_ACCESS | UNREACHED => Some("Connect"),
             // It depends on the connection that the bridge fell silent over.
             SILENT => None,

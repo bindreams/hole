@@ -278,7 +278,6 @@ async fn what_is_shown_of_a_bridge_that_does_not_answer_follows_from_what_it_tol
     use Told::*;
     const STOPPED: &str = "Bridge stopped";
     const NO_ACCESS: &str = "No access to the bridge";
-    const BLOCKED: &str = "Blocked — connect failed";
     const GONE: &str = "Disconnected";
     type Row = (
         Told,
@@ -329,8 +328,8 @@ async fn what_is_shown_of_a_bridge_that_does_not_answer_follows_from_what_it_tol
         (DisconnectingUnderLockdown, AnsweredLate, GONE,      &[CONNECT],                      OFF, ("stopped", false), false),
 
         (ConnectFailed, Silent,       SILENT,  &[RETRY, DISCONNECT, UNBLOCK], OFF, ("stopped", true),  false),
-        (ConnectFailed, Unreachable,  BLOCKED, &[RETRY, DISCONNECT, UNBLOCK], OFF, ("stopped", true),  false),
-        (ConnectFailed, Refused,      BLOCKED, &[RETRY, DISCONNECT, UNBLOCK], OFF, ("stopped", true),  false),
+        (ConnectFailed, Unreachable,  STOPPED, &[RETRY, DISCONNECT, UNBLOCK], OFF, ("stopped", true),  false),
+        (ConnectFailed, Refused,      NO_ACCESS, &[RETRY, DISCONNECT, UNBLOCK], OFF, ("stopped", true),  false),
         (ConnectFailed, AnsweredLate, GONE,    &[CONNECT],                    OFF, ("stopped", false), false),
     ];
     let mut wrong = Vec::new();

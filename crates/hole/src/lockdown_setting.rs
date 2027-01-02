@@ -92,6 +92,16 @@ impl LockdownSetting {
         }
     }
 
+    /// Once a Status has told what it was before something that may have changed it.
+    pub fn once_told_before(self) -> Self {
+        match self {
+            Self::Told(_) => self,
+            Self::Asked { .. } => self,
+            Self::Untold => Self::Open,
+            Self::Open => self,
+        }
+    }
+
     /// Once the change under way has come to its `end`. There is none any more if an Unblock has taken it back.
     pub fn once_changed(self, end: ChangeEnd) -> Self {
         let Self::Asked { before, after } = self else {
@@ -117,7 +127,7 @@ impl LockdownSetting {
                 Some(true) | None => Self::Told(false),
             },
             (ChangeEnd::Unclear, Self::Told(_)) => Self::Open,
-            (ChangeEnd::Unclear, Self::Untold) => Self::Open,
+            (ChangeEnd::Unclear, Self::Untold) => Self::Untold,
             (ChangeEnd::Unclear, Self::Open) => Self::Open,
             (ChangeEnd::Unclear, Self::Asked { after, .. }) => Self::Asked {
                 before: None,

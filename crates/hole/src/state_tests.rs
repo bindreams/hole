@@ -2421,6 +2421,21 @@ fn an_overtaken_status_still_tells_of_a_startup_choice_to_come() {
     assert!(link.cell().snapshot().has_what_a_stop_ends());
 }
 
+/// So no Unblock is offered over a state that may be one of a computer that works well.
+#[skuld::test]
+async fn an_unblock_without_an_answer_tells_nothing_of_the_bridge() {
+    let link = test_link(test_socket_path("unblock-untold"), noop_hook());
+    let record = |kind, result| {
+        let start = link.begin_under(kind, CutoverDecision::PassThrough);
+        assert!(link.record(kind, start, &Err(result), None).is_none());
+    };
+    record(ReqKind::Unblock, ClientError::Transport(a_broken_exchange().await));
+
+    record(ReqKind::Status, ClientError::PermissionDenied);
+
+    assert_eq!(link.cell().snapshot().block(), HostBlock::Open);
+}
+
 #[skuld::test]
 async fn untracked_requests_never_commit() {
     let path = test_socket_path("untracked");

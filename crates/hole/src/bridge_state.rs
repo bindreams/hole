@@ -179,8 +179,8 @@ impl NoAnswer {
     fn is_named_over_a_failed_connect(self) -> bool {
         match self {
             NoAnswer::NotYet(_) => false,
-            NoAnswer::NoAccess => false,
-            NoAnswer::Unreachable(_) => false,
+            NoAnswer::NoAccess => true,
+            NoAnswer::Unreachable(_) => true,
             NoAnswer::Silent(_) => true,
         }
     }
