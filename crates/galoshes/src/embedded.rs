@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
+use util::unpacked_ex_ray;
 
 /// An executable compiled into galoshes, to be extracted and run from disk.
 pub struct EmbeddedBinary {
@@ -173,10 +174,10 @@ fn platform_default_env() -> Result<String, std::env::VarError> {
 #[cfg(target_os = "linux")]
 pub(crate) fn resolve(xdg: Option<&str>, default_root: Option<&str>) -> Result<PathBuf> {
     if let Some(dir) = xdg {
-        return Ok(PathBuf::from(dir).join("galoshes"));
+        return Ok(PathBuf::from(dir).join(unpacked_ex_ray::FOLDER));
     }
     if let Some(home) = default_root {
-        return Ok(PathBuf::from(home).join(".cache").join("galoshes"));
+        return Ok(PathBuf::from(home).join(".cache").join(unpacked_ex_ray::FOLDER));
     }
     bail!(
         "cannot resolve galoshes runtime directory: neither XDG_RUNTIME_DIR nor HOME is set. \
@@ -187,10 +188,13 @@ pub(crate) fn resolve(xdg: Option<&str>, default_root: Option<&str>) -> Result<P
 #[cfg(target_os = "macos")]
 pub(crate) fn resolve(xdg: Option<&str>, default_root: Option<&str>) -> Result<PathBuf> {
     if let Some(dir) = xdg {
-        return Ok(PathBuf::from(dir).join("galoshes"));
+        return Ok(PathBuf::from(dir).join(unpacked_ex_ray::FOLDER));
     }
     if let Some(home) = default_root {
-        return Ok(PathBuf::from(home).join("Library").join("Caches").join("galoshes"));
+        return Ok(PathBuf::from(home)
+            .join("Library")
+            .join("Caches")
+            .join(unpacked_ex_ray::FOLDER));
     }
     bail!(
         "cannot resolve galoshes runtime directory: neither XDG_RUNTIME_DIR nor HOME is set. \
@@ -201,10 +205,10 @@ pub(crate) fn resolve(xdg: Option<&str>, default_root: Option<&str>) -> Result<P
 #[cfg(target_os = "windows")]
 pub(crate) fn resolve(xdg: Option<&str>, default_root: Option<&str>) -> Result<PathBuf> {
     if let Some(dir) = xdg {
-        return Ok(PathBuf::from(dir).join("galoshes"));
+        return Ok(PathBuf::from(dir).join(unpacked_ex_ray::FOLDER));
     }
     if let Some(local) = default_root {
-        return Ok(PathBuf::from(local).join("galoshes"));
+        return Ok(PathBuf::from(local).join(unpacked_ex_ray::FOLDER));
     }
     bail!(
         "cannot resolve galoshes runtime directory: neither XDG_RUNTIME_DIR nor LOCALAPPDATA is set. \
@@ -215,7 +219,7 @@ pub(crate) fn resolve(xdg: Option<&str>, default_root: Option<&str>) -> Result<P
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub(crate) fn resolve(xdg: Option<&str>, _default_root: Option<&str>) -> Result<PathBuf> {
     if let Some(dir) = xdg {
-        return Ok(PathBuf::from(dir).join("galoshes"));
+        return Ok(PathBuf::from(dir).join(unpacked_ex_ray::FOLDER));
     }
     bail!("cannot resolve galoshes runtime directory: XDG_RUNTIME_DIR is not set");
 }

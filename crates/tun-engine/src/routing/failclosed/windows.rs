@@ -26,13 +26,16 @@ use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
+#[path = "windows/app_id.rs"]
+pub(crate) mod app_id;
 #[path = "windows/keys.rs"]
 pub(crate) mod keys;
 #[path = "windows/provider_sweep.rs"]
 mod provider_sweep;
+use app_id::{AppId, ProgramIds};
 pub(crate) use keys::STANDING_COVER_ARMS_BOOT_TIME;
 use keys::{
-    lockdown_keys, replaced_at_engage, transient_keys, AtEngage, Key, KeyKind, TransientKind, MAX_APPID_BINARIES,
+    lockdown_keys, replaced_at_engage, replaced_at_refresh, transient_keys, AtEngage, Key, KeyKind, TransientKind,
 };
 pub use keys::{PROVIDER_GUID, SUBLAYER_GUID};
 use provider_sweep::{sweep_provider, ProviderSweep};
@@ -159,10 +162,9 @@ pub enum Condition {
     /// traffic: route selection picks hole-tun before `ALE_AUTH_CONNECT`, so a connect to any destination classifies on
     /// the tunnel's LUID.
     LocalInterface(u64),
-    /// Match the connecting process image path (`FWPM_CONDITION_ALE_APP_ID`).
-    /// Carries the onward server connection regardless of which A-record the
-    /// plugin re-resolves to; path-keyed so it survives the cutover rename.
-    AppId(std::path::PathBuf),
+    /// Match a process that runs any of these files (`FWPM_CONDITION_ALE_APP_ID`), whatever it connects to.
+    /// Path-keyed, so it survives the cutover rename.
+    Programs(ProgramIds),
     /// Match one kind of message of the link.
     Link(LinkMessage),
     /// Match every multicast and broadcast address. At the PACKET layers only.
@@ -303,19 +305,15 @@ pub fn build_cover_spec(server_ip: IpAddr, resolver_ip: Option<IpAddr>) -> Cover
 }
 
 /// Build the data description of the standing lockdown cover for `server_ip`, the hole-tun interface `tun_luid`, and
-/// the process image paths `files` (the plugin binary plus the bridge's own exe).
+/// Hole's own `programs`.
 ///
 /// Per family at `ALE_AUTH_CONNECT`: a loopback permit (address range and flag), a `LocalInterface(luid)` permit, one
-/// `AppId` permit per binary, a server-IP permit, and block-all; plus a loopback address-range permit at
+/// permit for all `programs`, a server-IP permit, and block-all; plus a loopback address-range permit at
 /// `ALE_AUTH_RECV_ACCEPT`, where the flag is unreliable. Nothing is blocked at RECV_ACCEPT. To these come the
 /// filters of the link ([`entries`]). Permits are at `PERMIT_WEIGHT` and block at `BLOCK_WEIGHT`. The block-all pair also
 /// gets a `BOOT_TIME` twin, the only soft block here (kill-switch-windows.md, "The boot window"); every permit is
 /// persistent only. Pure.
-pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, files: &[PathBuf]) -> CoverSpec {
-    debug_assert!(
-        files.len() <= MAX_APPID_BINARIES,
-        "no App-ID slot is left for the last of {files:?}"
-    );
+pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, programs: Option<&ProgramIds>) -> CoverSpec {
     let mut filters = loopback_permits(KeyKind::LoopbackFlag, KeyKind::LoopbackNet, KeyKind::LoopbackAccept);
     for family in Family::ALL {
         let connect = Layer::connect(family);
@@ -324,20 +322,7 @@ pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, files: &[PathBuf]) 
             connect,
             Condition::LocalInterface(tun_luid),
         ));
-        for (slot, path) in files.iter().enumerate() {
-            filters.push(permit(
-                Key::new(KeyKind::Program(slot), family),
-                connect,
-                Condition::AppId(path.clone()),
-            ));
-        }
-        for entry in entries(family) {
-            let filter = match entry.action {
-                Action::Permit => permit,
-                Action::Block => block,
-            };
-            filters.push(filter(Key::of_entry(&entry), entry.layer(), entry.condition.into()));
-        }
+        filters.extend(refreshed_filters(family, programs));
         filters.push(block(Key::new(KeyKind::BlockAll, family), connect, Condition::Any));
         // Enforced by the kernel from boot until BFE starts, when the block above takes over (kill-switch-windows.md,
         // "The boot window").
@@ -359,6 +344,41 @@ pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, files: &[PathBuf]) 
         pre_delete: replaced_at_engage(lockdown_keys()),
         filters,
         // Fail-fatal caller; see `StaleKeyPolicy::Fail`.
+        stale_key: StaleKeyPolicy::Fail,
+    }
+}
+
+/// The filters of the standing cover that say the same whatever the connect is for: the permit for `programs` and what
+/// keeps the computer on its link ([`entries`]).
+fn refreshed_filters(family: Family, programs: Option<&ProgramIds>) -> Vec<FilterSpec> {
+    let programs = programs.map(|programs| {
+        permit(
+            Key::new(KeyKind::Programs, family),
+            Layer::connect(family),
+            Condition::Programs(programs.clone()),
+        )
+    });
+    let of_the_link = entries(family).into_iter().map(|entry| {
+        let filter = match entry.action {
+            Action::Permit => permit,
+            Action::Block => block,
+        };
+        filter(Key::of_entry(&entry), entry.layer(), entry.condition.into())
+    });
+    programs.into_iter().chain(of_the_link).collect()
+}
+
+/// What [`admit_own_traffic`] puts in the place of what a cover that stands in `families` has under the same keys.
+fn build_refresh_spec(families: &[Family], programs: &ProgramIds) -> CoverSpec {
+    CoverSpec {
+        provider: PROVIDER_GUID,
+        sublayer: SUBLAYER_GUID,
+        pre_delete: replaced_at_refresh(families),
+        filters: families
+            .iter()
+            .flat_map(|&family| refreshed_filters(family, Some(programs)))
+            .collect(),
+        // Its caller aborts the start, and the cover that stands stays as it was.
         stale_key: StaleKeyPolicy::Fail,
     }
 }
@@ -569,8 +589,8 @@ pub fn engage_lockdown(
     own: Option<&OwnPrograms>,
     owner: Option<(u32, u32)>,
 ) -> Result<Cover, RoutingError> {
-    let files = own.map_or(&[][..], |own| &own.files);
-    let spec = build_lockdown_spec(server_ip, tun_luid, files);
+    let programs = own.map(ProgramIds::of).transpose()?.flatten();
+    let spec = build_lockdown_spec(server_ip, tun_luid, programs.as_ref());
     unsafe {
         let mut engine = HANDLE::default();
         wfp_check(
@@ -681,39 +701,6 @@ unsafe fn add_sublayer(engine: HANDLE, key: GUID, provider: GUID) -> Result<(), 
     ok_or_exists(FwpmSubLayerAdd0(engine, &sublayer, None), "FwpmSubLayerAdd0")
 }
 
-/// Owned WFP app-id blob produced by `FwpmGetAppIdFromFileName0`; frees the
-/// WFP-allocated `FWP_BYTE_BLOB` on drop.
-struct AppIdBlob {
-    ptr: *mut FWP_BYTE_BLOB,
-}
-impl AppIdBlob {
-    fn as_mut_ptr(&mut self) -> *mut FWP_BYTE_BLOB {
-        self.ptr
-    }
-}
-impl Drop for AppIdBlob {
-    fn drop(&mut self) {
-        #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-        unsafe {
-            if !self.ptr.is_null() {
-                let mut p = self.ptr as *mut core::ffi::c_void;
-                FwpmFreeMemory0(&mut p);
-            }
-        }
-    }
-}
-
-#[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
-unsafe fn get_app_id_blob(path: &Path) -> Result<AppIdBlob, RoutingError> {
-    let wide_path = wide(&path.to_string_lossy());
-    let mut out: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
-    wfp_check(
-        FwpmGetAppIdFromFileName0(PCWSTR(wide_path.as_ptr()), &mut out),
-        "FwpmGetAppIdFromFileName0",
-    )?;
-    Ok(AppIdBlob { ptr: out })
-}
-
 #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
 unsafe fn add_filter(
     engine: HANDLE,
@@ -746,8 +733,7 @@ unsafe fn add_filter(
     // Placeholders, overwritten in the matching arm before the pointer is taken; declared here to outlive the FFI call.
     #[allow(unused_assignments)]
     let mut luid_buf: u64 = 0; // keep-alive for FWP_UINT64's *mut u64
-    #[allow(unused_assignments)]
-    let mut app_id_blob: Option<AppIdBlob> = None; // keep-alive for the app-id blob
+    let mut app_ids: Vec<FWP_BYTE_BLOB> = Vec::new();
     let mut link_masks = link::Masks::default();
     let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::new();
     match &f.condition {
@@ -873,21 +859,17 @@ unsafe fn add_filter(
                 },
             });
         }
-        // FwpmGetAppIdFromFileName0 normalizes the path to the kernel device form WFP expects; the returned blob is
-        // WFP-owned and freed on `AppIdBlob` drop, after `FwpmFilterAdd0` copies it.
-        Condition::AppId(path) => {
-            app_id_blob = Some(get_app_id_blob(path)?);
-            let blob = app_id_blob.as_mut().expect("just set");
-            conditions.push(FWPM_FILTER_CONDITION0 {
+        // Conditions on one field hold when any of them does. Every blob is in place before a condition points at one.
+        Condition::Programs(programs) => {
+            app_ids.extend(programs.iter().map(AppId::blob));
+            conditions.extend(app_ids.iter_mut().map(|blob| FWPM_FILTER_CONDITION0 {
                 fieldKey: FWPM_CONDITION_ALE_APP_ID,
                 matchType: FWP_MATCH_EQUAL,
                 conditionValue: FWP_CONDITION_VALUE0 {
                     r#type: FWP_BYTE_BLOB_TYPE,
-                    Anonymous: FWP_CONDITION_VALUE0_0 {
-                        byteBlob: blob.as_mut_ptr(),
-                    },
+                    Anonymous: FWP_CONDITION_VALUE0_0 { byteBlob: blob },
                 },
-            });
+            }));
         }
         Condition::Link(message) => conditions = link::message(message, &mut link_masks),
         Condition::Group => conditions.extend(link::to_a_group()),
@@ -941,9 +923,10 @@ unsafe fn add_filter(
         f.guid,
         policy
     );
-    match f.at_engage {
-        AtEngage::Replace if policy.refuses_a_stale_key() => wfp_check(code, "FwpmFilterAdd0"),
-        AtEngage::Replace | AtEngage::Keep => ok_or_exists(code, "FwpmFilterAdd0"),
+    if f.at_engage.replaces() && policy.refuses_a_stale_key() {
+        wfp_check(code, "FwpmFilterAdd0")
+    } else {
+        ok_or_exists(code, "FwpmFilterAdd0")
     }
 }
 
@@ -1238,9 +1221,52 @@ unsafe fn filter_code(engine: HANDLE, key: &GUID) -> u32 {
     code
 }
 
-/// Nothing to do: see [`super::admit_own_traffic`].
-pub fn admit_own_traffic(_lock: &CoverLock, _own: Option<&OwnPrograms>) -> Result<(), RoutingError> {
-    Ok(())
+/// See [`super::admit_own_traffic`]. One transaction, so the cover has every filter at every moment.
+#[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
+pub fn admit_own_traffic(_lock: &CoverLock, own: Option<&OwnPrograms>) -> Result<(), RoutingError> {
+    let Some(programs) = own.map(ProgramIds::of).transpose()?.flatten() else {
+        return Ok(());
+    };
+    unsafe {
+        let mut engine = HANDLE::default();
+        wfp_check(
+            FwpmEngineOpen0(PCWSTR::null(), RPC_C_AUTHN_WINNT, None, None, &mut engine),
+            "FwpmEngineOpen0",
+        )?;
+        let result = (|| -> Result<(), RoutingError> {
+            wfp_check(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0")?;
+            let spec = build_refresh_spec(&blocked_families(|guid| filter_code(engine, guid))?, &programs);
+            issue_pre_deletes(engine, &spec.pre_delete, spec.stale_key)?;
+            for f in &spec.filters {
+                add_filter(engine, spec.provider, spec.sublayer, f, spec.stale_key)?;
+            }
+            wfp_check(FwpmTransactionCommit0(engine), "FwpmTransactionCommit0")
+        })();
+        if result.is_err() {
+            let _ = FwpmTransactionAbort0(engine);
+        }
+        let _ = FwpmEngineClose0(engine);
+        result
+    }
+}
+
+/// The families whose block-all stands, by one by-key `read` each.
+fn blocked_families(mut read: impl FnMut(&GUID) -> u32) -> Result<Vec<Family>, RoutingError> {
+    let mut blocked = Vec::new();
+    for family in Family::ALL {
+        let block_all = Key::new(KeyKind::BlockAll, family);
+        match read(&block_all.guid()) {
+            code if code == ERROR_SUCCESS.0 => blocked.push(family),
+            FWP_E_FILTER_NOT_FOUND_DWORD => {}
+            code => {
+                return Err(RoutingError::RouteSetup(format!(
+                    "{} could not be read: 0x{code:08x}",
+                    block_all.label()
+                )))
+            }
+        }
+    }
+    Ok(blocked)
 }
 
 /// Fail-loud disengage for the startup sweep and the standing guard's `Drop`. Deletes all lockdown and

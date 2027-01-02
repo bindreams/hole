@@ -75,7 +75,7 @@ use crate::dns::self_test::{
     SelfTestOutcome,
 };
 use crate::dns::system::{Dns, DnsError, SystemDns};
-use crate::proxy::{build_ss_config, Proxy, ProxyError, RunningProxy, ShadowsocksProxy};
+use crate::proxy::{build_ss_config, PluginSource, Proxy, ProxyError, RunningProxy, ShadowsocksProxy};
 use crate::traffic::TrafficMeter;
 use util::versioned_file::StoreError;
 
@@ -360,7 +360,7 @@ pub struct ProxyManager<P: Proxy = ShadowsocksProxy, R: Routing = SystemRouting,
     /// How the server hostname resolves; a test can inject a DoH querier.
     bootstrap: crate::dns::bootstrap::BootstrapResolver,
     /// Where bundled plugins resolve; a test can stage an install directory.
-    plugin_source: crate::proxy::PluginSource,
+    plugin_source: PluginSource,
     /// This process's place in the `hole` group.
     own_group: OwnGroup,
     /// The `ech-doh` URL the most recent start derived. Test-only: the
@@ -529,12 +529,12 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// test binary.
     #[cfg(test)]
     pub fn set_bridge_exe_for_test(&mut self, exe: std::path::PathBuf) {
-        self.plugin_source = crate::proxy::PluginSource::build_dir(crate::proxy::BridgeExe::At(exe));
+        self.plugin_source = PluginSource::build_dir(crate::proxy::BridgeExe::At(exe));
     }
 
     /// Where this manager's plugins come from; the entry point of each mode says so (a bare `new` looks beside the
     /// running executable).
-    pub fn with_plugin_source(mut self, source: crate::proxy::PluginSource) -> Self {
+    pub fn with_plugin_source(mut self, source: PluginSource) -> Self {
         self.plugin_source = source;
         self
     }
@@ -546,7 +546,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
 
     /// The source plugins resolve through. `IpcState::new` derives the server test's from this, so a connect and a
     /// test of a server look in the same place.
-    pub fn plugin_source_handle(&self) -> crate::proxy::PluginSource {
+    pub fn plugin_source_handle(&self) -> PluginSource {
         self.plugin_source.clone()
     }
 
@@ -853,7 +853,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // A standing cover that an earlier run left names that run's server and, from an older release, nothing of
         // Hole's own, so it can block the lookup below.
         if self.standing_cover_expected() {
-            match admit(&self.routing, &self.own_group, Some(&cancel)).await {
+            match admit(&self.routing, &self.own_group, &self.plugin_source, Some(&cancel)).await {
                 Ok(()) => {}
                 Err(ProxyError::Cancelled) => return Err(self.cancelled_start()),
                 Err(e) => {
@@ -1041,6 +1041,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 self.tun.as_ref(),
                 &self.known_lockdown,
                 &self.own_group,
+                &self.plugin_source,
                 config,
                 server_ip,
                 ech_doh.as_ref(),
@@ -1316,6 +1317,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         tun: &dyn Tun,
         known_lockdown: &KnownLockdownCell,
         own_group: &OwnGroup,
+        plugin_source: &PluginSource,
         config: &ProxyConfig,
         server_ip: IpAddr,
         ech_doh: Option<&crate::dns::ech::EchDoh>,
@@ -1343,6 +1345,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             tun,
             known_lockdown,
             own_group,
+            plugin_source,
             config,
             server_ip,
             ech_doh,
@@ -1405,6 +1408,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         tun: &dyn Tun,
         known_lockdown: &KnownLockdownCell,
         own_group: &OwnGroup,
+        plugin_source: &PluginSource,
         config: &ProxyConfig,
         server_ip: IpAddr,
         ech_doh: Option<&crate::dns::ech::EchDoh>,
@@ -1609,6 +1613,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             tun,
             known_lockdown,
             own_group,
+            plugin_source,
             config,
             server_ip,
             transient_pending,
@@ -1636,6 +1641,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         tun: &dyn Tun,
         known_lockdown: &KnownLockdownCell,
         own_group: &OwnGroup,
+        plugin_source: &PluginSource,
         config: &ProxyConfig,
         server_ip: IpAddr,
         transient_pending: bool,
@@ -1833,18 +1839,15 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // FAIL-FATAL: an engage error under intent-on aborts the start and the
         // session's teardown releases the routes — the opposite of the transient
         // cover's fail-open.
-        //
-        // The plugin's file comes off the running chain, so the permit names the one that ran.
-        let plugin = session.plugin_chain().map(|chain| chain.binary());
         let cover = until_rules_hold(cancel, || {
             install_standing_cover(
                 routing,
                 known_lockdown,
                 own_group,
+                plugin_source,
                 lockdown,
                 server_ip,
                 &tun_while_open,
-                plugin,
             )
         })
         .await?;
@@ -2205,15 +2208,17 @@ async fn until_rules_hold<T>(
 pub(crate) async fn admit<R: Routing>(
     routing: &Arc<R>,
     own_group: &OwnGroup,
+    plugin_source: &PluginSource,
     repeat_until: Option<&CancellationToken>,
 ) -> Result<(), ProxyError> {
     let (routing, own_group, cancel) = (Arc::clone(routing), own_group.clone(), repeat_until.cloned());
+    let plugin_source = plugin_source.clone();
     let runtime = tokio::runtime::Handle::current();
     let task = tokio::task::spawn_blocking(move || {
         own_group.look_again();
         let attempt = || {
             let lock = routing.lock_covers();
-            routing.admit_own_traffic(&lock, own_group.own_programs(None).as_ref())
+            routing.admit_own_traffic(&lock, own_group.own_programs(&plugin_source).as_ref())
         };
         match cancel {
             Some(cancel) => runtime.block_on(until_rules_hold(&cancel, attempt)),
@@ -2274,10 +2279,10 @@ fn install_standing_cover<R: Routing>(
     routing: &R,
     known_lockdown: &KnownLockdownCell,
     own_group: &OwnGroup,
+    plugin_source: &PluginSource,
     began: Intent,
     server_ip: IpAddr,
     tun: &Weak<TunIdentity>,
-    plugin: Option<&std::path::Path>,
 ) -> Result<Option<R::Cover>, tun_engine::RoutingError> {
     let lock = routing.lock_covers();
     let now = effective_intent(known_lockdown, lock.state_dir());
@@ -2285,7 +2290,7 @@ fn install_standing_cover<R: Routing>(
         return Ok(None);
     }
     let tun = TunIdentity::of_open_device(tun)?;
-    let own = own_group.own_programs(plugin);
+    let own = own_group.own_programs(plugin_source);
     let cover = routing.install_lockdown(&lock, server_ip, &tun, own.as_ref())?;
     // The record can be lost while this block stands. A reconnect that only knew the record would then keep the block,
     // which is for the old server and TUN, or connect without one.

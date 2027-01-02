@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 /// The place of a bridge that runs as the group with the id `gid`.
@@ -9,25 +10,36 @@ pub(crate) fn group_taken(gid: u32) -> OwnGroup {
 
 /// Hole's own programs as the kill switch must be told of them, for a bridge that runs as the group with the id `gid`.
 #[cfg(target_os = "macos")]
-pub(crate) fn programs_named(gid: Option<u32>, _plugin: Option<&Path>) -> Option<OwnPrograms> {
+pub(crate) fn programs_named(gid: Option<u32>, _plugin_dir: Option<&Path>) -> Option<OwnPrograms> {
     gid.map(|gid| OwnPrograms::of_group(gid.try_into().unwrap()))
 }
 
-/// Hole's own programs as the kill switch must be told of them: the plugin and the bridge.
+/// Hole's own programs as the kill switch must be told of them: the bridge, and the plugins in `plugin_dir`, or beside
+/// the bridge.
 #[cfg(target_os = "windows")]
-pub(crate) fn programs_named(_gid: Option<u32>, plugin: Option<&Path>) -> Option<OwnPrograms> {
+pub(crate) fn programs_named(_gid: Option<u32>, plugin_dir: Option<&Path>) -> Option<OwnPrograms> {
     let bridge = std::env::current_exe().unwrap();
-    let files = plugin.map(Path::to_owned).into_iter().chain([bridge]);
-    Some(OwnPrograms::of_files(files.collect()))
+    let plugin_dir = plugin_dir.unwrap_or(bridge.parent().unwrap()).canonicalize().unwrap();
+    let plugins = ["ex-ray.exe", "galoshes.exe"].map(|name| plugin_dir.join(name));
+    Some(OwnPrograms::of_files([bridge].into_iter().chain(plugins).collect()))
 }
 
 #[skuld::test]
-fn the_kill_switch_is_told_of_the_bridge_and_its_plugin() {
-    for plugin in [None, Some(Path::new("ex-ray"))] {
-        assert_eq!(group_taken(501).own_programs(plugin), programs_named(Some(501), plugin));
-        assert_eq!(OwnGroup::unneeded().own_programs(plugin), programs_named(None, plugin));
-    }
+fn the_kill_switch_is_told_of_the_bridge_and_of_every_plugin() {
+    let beside_the_bridge = PluginSource::default();
+    assert_eq!(
+        group_taken(501).own_programs(&beside_the_bridge),
+        programs_named(Some(501), None)
+    );
+    assert_eq!(
+        OwnGroup::unneeded().own_programs(&beside_the_bridge),
+        programs_named(None, None)
+    );
 }
+
+#[cfg(target_os = "windows")]
+#[path = "own_group_windows_tests.rs"]
+mod windows_tests;
 
 /// The place of a bridge that finds no group until the returned function has made one with the id `gid`.
 pub(crate) fn group_made_later(gid: u32) -> (OwnGroup, impl Fn() + Send + Sync + 'static) {

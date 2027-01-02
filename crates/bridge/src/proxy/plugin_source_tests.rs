@@ -377,6 +377,7 @@ fn install_dir_and_build_dir_resolve_beside_the_executable() {
 
     let install = PluginSource::InstallDir {
         exe: BridgeExe::At(exe.clone()),
+        runtime_dir: None,
     };
     let build = PluginSource::build_dir(BridgeExe::At(exe));
 
@@ -417,6 +418,7 @@ fn a_missing_plugin_names_the_remedy_of_the_source_that_looked() {
         (
             PluginSource::InstallDir {
                 exe: BridgeExe::At(exe.clone()),
+                runtime_dir: None,
             },
             "Reinstall Hole",
         ),
@@ -442,12 +444,15 @@ fn a_missing_plugin_names_the_remedy_of_the_source_that_looked() {
 }
 
 #[skuld::test]
-fn only_the_managed_source_has_a_runtime_directory() {
+fn only_a_services_source_has_a_runtime_directory() {
     let folder = plugin_folder(Some(r#"{"version": 1}"#));
     let exe = BridgeExe::At(PathBuf::from("/x/hole"));
     let none = [
-        PluginSource::InstallDir { exe: exe.clone() },
-        PluginSource::build_dir(exe),
+        PluginSource::InstallDir {
+            exe: exe.clone(),
+            runtime_dir: None,
+        },
+        PluginSource::build_dir(exe.clone()),
         PluginSource::Explicit {
             dir: folder.path().to_path_buf(),
         },
@@ -459,9 +464,31 @@ fn only_the_managed_source_has_a_runtime_directory() {
         managed(folder.path()).runtime_dir(),
         Some(folder.path().join("run").as_path())
     );
+    let install = PluginSource::InstallDir {
+        exe,
+        runtime_dir: Some(folder.path().join("run")),
+    };
+    assert_eq!(install.runtime_dir(), Some(folder.path().join("run").as_path()));
     for source in none {
         assert_eq!(source.runtime_dir(), None, "{source:?}");
     }
+}
+
+/// A missing one is named too: a reinstall can put it back while the kill switch blocks.
+#[skuld::test]
+fn the_plugin_files_are_every_binary_in_the_folder_once_there_or_not() {
+    let folder = tempfile::tempdir().unwrap();
+    let source = PluginSource::Explicit {
+        dir: folder.path().to_path_buf(),
+    };
+    let expected = ["ex-ray", "galoshes"].map(|name| folder.path().join(format!("{name}{EXE_SUFFIX}")));
+    assert_eq!(source.plugin_files().unwrap(), expected);
+
+    let unknown = PluginSource::build_dir(BridgeExe::Unknown);
+    assert!(matches!(
+        unknown.plugin_files(),
+        Err(PluginResolveError::ExeUnknown { .. })
+    ));
 }
 
 #[skuld::test]
@@ -477,6 +504,7 @@ fn an_unbundled_name_is_refused_by_every_source_before_any_folder_is_read() {
         },
         PluginSource::InstallDir {
             exe: BridgeExe::Unknown,
+            runtime_dir: None,
         },
         PluginSource::build_dir(BridgeExe::Unknown),
     ];

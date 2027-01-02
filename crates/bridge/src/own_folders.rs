@@ -30,7 +30,7 @@ mod windows;
 #[cfg(target_os = "windows")]
 use windows as platform;
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{lets_no_one_else_in, private_list};
+pub(crate) use windows::{lets_no_one_else_in, others_can_change, private_list};
 
 pub use platform::ServiceAccount;
 

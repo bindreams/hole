@@ -11,6 +11,7 @@ use std::path::Path;
 
 use sha2::{Digest, Sha256};
 use util::dir::{Dir, EntryKind, OpenFile, Refusal};
+use util::unpacked_ex_ray;
 
 use super::layout_stamp::{self, StampState, STAMP_FILE_NAME};
 use super::{decide_repair, Carried, EmbeddedPlugin, Found, PluginDirLayout, RepairOutcome, RepairPlan, Step, Survey};
@@ -23,9 +24,6 @@ const MODE: u32 = 0o755;
 
 /// The mode of the runtime folder.
 const RUNTIME_MODE: u32 = 0o700;
-
-/// galoshes's own folder in the runtime folder (`galoshes::embedded::runtime_dir`).
-const GALOSHES_DIR: &str = "galoshes";
 
 /// Makes the folder hold what `plugins` carry, as far as it can, and says how that went.
 pub fn repair(layout: &PluginDirLayout, plugins: &[EmbeddedPlugin]) -> RepairOutcome {
@@ -288,7 +286,7 @@ pub fn remove_folder(dir: &Path, owner: (u32, u32)) -> io::Result<()> {
 /// empty, whatever was there: a plugin extracts itself again. A crash marker galoshes left in it is reported first, if
 /// only `owner` can have written it.
 pub fn make_runtime_dir(dir: &Path, owner: (u32, u32)) -> io::Result<()> {
-    match judge(&dir.join(GALOSHES_DIR), owner.0) {
+    match judge(&dir.join(unpacked_ex_ray::FOLDER), owner.0) {
         Judged::Missing => {}
         Judged::Passed(galoshes) => match galoshes.reader().and_then(|reader| reader.names()) {
             Ok(names) => tombstone::sweep_in(&galoshes, names),

@@ -196,7 +196,7 @@ async fn ending_a_plugin_chain_returns_only_once_its_task_is_gone() {
     let before = tokio::time::Instant::now();
     let cancel = CancellationToken::new();
     let gone = Arc::new(AtomicBool::new(false));
-    let chain = super::PluginChain::over_task_for_test(draining_task(&cancel, &gone), cancel.clone(), absent_plugin());
+    let chain = super::PluginChain::over_task_for_test(draining_task(&cancel, &gone), cancel.clone());
 
     chain.end().await;
 

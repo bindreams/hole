@@ -103,12 +103,15 @@ pub(crate) const fn appid_filter_guid(index: usize, v6: bool) -> GUID {
 /// installed over the one that added it.
 pub(crate) const APPID_SLOTS: usize = 4;
 
+/// The slot whose filter names all of Hole's programs.
+const PROGRAMS_SLOT: usize = 0;
+
 /// The slot that holds the multicast block. Not 0 or 1: 0.6.0 and older add their own permits there without deleting
 /// first, so the add would find the block and leave it in the permit's place.
 const MULTICAST_BLOCK_SLOT: usize = APPID_SLOTS - 1;
 
-/// How many programs can have App-ID permits: the plugin and the bridge exe, with one slot to spare.
-pub(crate) const MAX_APPID_BINARIES: usize = MULTICAST_BLOCK_SLOT;
+/// The slots between these two. Older releases, which have a filter for each program, can have left one there.
+const OLDER_PROGRAM_SLOTS: std::ops::Range<usize> = PROGRAMS_SLOT + 1..MULTICAST_BLOCK_SLOT;
 
 /// Whether this platform's standing cover arms [`KeyLifetime::BootTime`] keys, and so whether an engage has a
 /// [`super::super::boottime_witness`] to record.
@@ -131,9 +134,10 @@ pub enum KeyKind {
     BlockAll,
     /// The copy of [`Self::BlockAll`] that is in force from boot until BFE starts.
     BootTimeBlockAll,
-    /// Permits the program of this slot, by its path. The key names the slot, so an update that moves `hole.exe` reuses
-    /// it for a new path, and a config that drops its plugin vacates one.
-    Program(usize),
+    /// Permits Hole's own programs, by their paths.
+    Programs,
+    /// Permits one program, in this slot, and only in the cover of an older release.
+    OlderProgram(usize),
     /// Blocks packets to multicast and broadcast addresses.
     MulticastBlock,
     /// Permits loopback packets.
@@ -166,6 +170,28 @@ pub(crate) enum AtEngage {
     /// or disables such a one (kill-switch-windows.md, "What is measured, and what is not"); deleting it first is right
     /// for both.
     Replace,
+    /// As [`Self::Replace`], and a refresh between engages ([`replaced_at_refresh`]) does it too: it knows all that the
+    /// filter says, without the server or the tunnel of the next engage.
+    ReplaceAndRefresh,
+}
+
+impl AtEngage {
+    /// Whether the add that follows must find the key empty.
+    pub(super) fn replaces(self) -> bool {
+        match self {
+            Self::Keep => false,
+            Self::Replace => true,
+            Self::ReplaceAndRefresh => true,
+        }
+    }
+
+    fn is_refreshed(self) -> bool {
+        match self {
+            Self::Keep => false,
+            Self::Replace => false,
+            Self::ReplaceAndRefresh => true,
+        }
+    }
 }
 
 /// What a filter found under the key says about the cover.
@@ -190,7 +216,7 @@ struct KeyRules {
 
 impl KeyKind {
     fn rules(self) -> KeyRules {
-        use AtEngage::{Keep, Replace};
+        use AtEngage::{Keep, Replace, ReplaceAndRefresh};
         use Evidence::{Cover, Nothing};
         use KeyRole::{BootTimeSibling, Plain};
         const PERSISTENT: FilterLifetime = FilterLifetime::PERSISTENT;
@@ -222,19 +248,26 @@ impl KeyKind {
             Self::BlockAll => rules("lockdown block-all", PERSISTENT, Keep, Cover, BootTimeSibling),
             // It vouches for nothing: its own empty answer is the thing in question.
             Self::BootTimeBlockAll => rules("lockdown boot-time block-all", BOOT_TIME, Replace, Cover, Plain),
-            Self::Program(slot) => rules(format!("App-ID permit slot {slot}"), PERSISTENT, Replace, Cover, Plain),
-            Self::MulticastBlock => rules("lockdown multicast block", PERSISTENT, Replace, Cover, Plain),
+            Self::Programs => rules("App-ID permit", PERSISTENT, ReplaceAndRefresh, Cover, Plain),
+            Self::OlderProgram(slot) => rules(
+                format!("App-ID permit slot {slot}"),
+                PERSISTENT,
+                ReplaceAndRefresh,
+                Cover,
+                Plain,
+            ),
+            Self::MulticastBlock => rules("lockdown multicast block", PERSISTENT, ReplaceAndRefresh, Cover, Plain),
             Self::LinkLoopback => rules(
                 "lockdown loopback permit (packets)",
                 PERSISTENT,
-                Replace,
+                ReplaceAndRefresh,
                 Nothing,
                 Plain,
             ),
             Self::Link(message, stage) => rules(
                 format!("{} permit ({})", message_name(message), stage_name(stage)),
                 PERSISTENT,
-                Replace,
+                ReplaceAndRefresh,
                 Nothing,
                 Plain,
             ),
@@ -315,7 +348,8 @@ impl Key {
             KeyKind::LoopbackAccept => pair(&LOCKDOWN_FILTER_GUIDS, 8),
             KeyKind::LoopbackNet => pair(&LOCKDOWN_FILTER_GUIDS, 10),
             KeyKind::BootTimeBlockAll => pair(&LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS, 0),
-            KeyKind::Program(slot) => appid_filter_guid(slot, v6),
+            KeyKind::Programs => appid_filter_guid(PROGRAMS_SLOT, v6),
+            KeyKind::OlderProgram(slot) => appid_filter_guid(slot, v6),
             KeyKind::MulticastBlock => appid_filter_guid(MULTICAST_BLOCK_SLOT, v6),
             KeyKind::LinkLoopback => pair(&LINK_LOOPBACK_GUIDS, 0),
             KeyKind::Link(message, stage) => {
@@ -374,8 +408,9 @@ pub(crate) fn lockdown_keys() -> Vec<Key> {
         KeyKind::LoopbackAccept,
         KeyKind::LoopbackNet,
         KeyKind::BootTimeBlockAll,
+        KeyKind::Programs,
     ];
-    let mut keys = both_families(kinds.into_iter().chain((0..MAX_APPID_BINARIES).map(KeyKind::Program)));
+    let mut keys = both_families(kinds.into_iter().chain(OLDER_PROGRAM_SLOTS.map(KeyKind::OlderProgram)));
     let entries = Family::ALL.into_iter().flat_map(crate::link::entries);
     keys.extend(entries.map(|entry| Key::of_entry(&entry)));
     in_sweep_order(keys)
@@ -408,10 +443,13 @@ fn in_sweep_order(mut keys: Vec<Key>) -> Vec<Key> {
 /// What an engage deletes inside its transaction before it adds anything. The deletes and the adds are one atomic unit, so
 /// no gap opens, and a refused delete makes the cover stricter or stops the engage ([`StaleKeyPolicy`]).
 pub(crate) fn replaced_at_engage(keys: Vec<Key>) -> Vec<Key> {
-    keys.into_iter()
-        .filter(|key| match key.kind.at_engage() {
-            AtEngage::Replace => true,
-            AtEngage::Keep => false,
-        })
-        .collect()
+    keys.into_iter().filter(|key| key.kind.at_engage().replaces()).collect()
+}
+
+/// What a refresh of a cover that stands ([`super::admit_own_traffic`]) deletes in the same way, in the families it
+/// refreshes.
+pub(crate) fn replaced_at_refresh(families: &[Family]) -> Vec<Key> {
+    let mut keys = lockdown_keys();
+    keys.retain(|key| key.kind.at_engage().is_refreshed() && families.contains(&key.family));
+    keys
 }

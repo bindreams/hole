@@ -93,7 +93,8 @@ Outgoing connections (`ALE_AUTH_CONNECT`, IPv4 and IPv6) are permitted when they
 - to loopback, matched by the loopback flag and by the address range;
 - on the TUN interface, matched by its LUID, which each engage takes from the session's open device and never from a
   record;
-- from the plugin binary or from the bridge's own executable, matched by file path (App-ID);
+- from one of Hole's own programs, matched by file path (App-ID): the bridge's executable, every plugin Hole ships, and
+  the {term}`ex-ray` that {term}`galoshes` unpacks;
 - to the server's address, with any protocol and from any program.
 
 A block-all filter at the lowest weight catches the rest, and the permits sit at a higher weight in the same sublayer
@@ -131,14 +132,19 @@ Hole advertises are reached through the TUN device, and the TUN permit passes th
   real interface. On Windows that socket is the bridge's own executable, so the App-ID permit lets it out. On macOS it
   is a socket of root and the `hole` group, so the group permit lets TCP and UDP out. pf knows the owner of no other
   protocol, so there a ping that a Bypass rule sends around the tunnel meets the block.
-- **The App-ID is `hole.exe`.** The path comes from `current_exe()` in `OwnGroup::own_programs`
-  ({src}`crates/bridge/src/own_group.rs`). The app and every `hole` command run from the same file, so they pass the
-  block too ([#1287](https://github.com/bindreams/hole/issues/1287)).
+- **The list of programs is the same for every server.** On Windows `OwnGroup::own_programs`
+  ({src}`crates/bridge/src/own_group.rs`) names `current_exe()`, the files of all plugins in the bridge's plugin folder
+  and the ex-ray that galoshes unpacks, whichever plugin the server uses. A block that a session with one plugin left
+  therefore lets a connect or a server test through another plugin out.
+- **The bridge's App-ID is `hole.exe`.** The app and every `hole` command run from the same file, so they pass the block
+  too ([#1287](https://github.com/bindreams/hole/issues/1287)).
+- **The unpacked ex-ray is checked when the block goes up.** If another account can change it, or the check fails, it is
+  not permitted and the bridge logs a warning that says so. galoshes with ECH then cannot connect while the block
+  stands. A foreground bridge on Windows never permits it.
 - **ECH config fetch.** Neither platform's rule set has an entry for the resolver that {term}`ex-ray` queries for the
-  ECH config (`ech-doh`); the permit list above is complete. The plugin process makes that fetch. On Windows, when the
-  plugin is ex-ray, its own file is permitted by App-ID, so the file permit and not the route decides. A plugin that
-  runs ex-ray from another path, such as galoshes' embedded copy, is not covered by that permit, and nothing was checked
-  for it. On macOS the group permit lets the fetch out, whichever plugin runs ex-ray. The older issue ([#753](https://github.com/bindreams/hole/issues/753)) was closed as deferred.
+  ECH config (`ech-doh`); the permit list above is complete. The ex-ray process makes that fetch. On Windows the App-ID
+  permit lets it out, both for the ex-ray that Hole ships and for the one that galoshes unpacks. On macOS the group
+  permit does, whichever plugin runs ex-ray.
 ```
 
 ## When a cover goes up
@@ -167,6 +173,9 @@ Around the cover, the start takes these steps:
 
 Ticking Lockdown while connected only records the intent. `turn_lockdown_on` installs nothing, so the block arrives at
 the next connect ([#1271](https://github.com/bindreams/hole/issues/1271)).
+
+Before a start looks the server up, and after a restart that found a cover, `Routing::admit_own_traffic` brings the
+permits for Hole's own programs in that cover up to date. It installs nothing where no cover stands.
 
 Engaging over an adopted cover is safe. The engage deletes every filter whose condition holds a runtime value (the TUN
 LUID, the server address, the App-ID paths) inside its own transaction and adds them again, so a stale value from the

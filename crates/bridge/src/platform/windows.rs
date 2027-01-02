@@ -94,8 +94,13 @@ static FOLDERS: Mutex<Option<OuterFolders>> = Mutex::new(None);
 
 /// Where the service finds its plugins: beside the installed bridge executable, where the installer put them.
 pub fn service_plugin_source() -> crate::proxy::PluginSource {
+    let runtime_dir = dirs::data_local_dir();
+    if runtime_dir.is_none() {
+        error!("Windows names no local app data folder for the service, so the kill switch cannot let out what galoshes unpacks");
+    }
     crate::proxy::PluginSource::InstallDir {
         exe: crate::proxy::BridgeExe::Running,
+        runtime_dir,
     }
 }
 

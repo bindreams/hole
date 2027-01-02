@@ -36,7 +36,11 @@ pub enum PluginSource {
         verdict: RepairVerdict,
     },
     /// The Windows service: beside the installed bridge executable, where the installer put them.
-    InstallDir { exe: BridgeExe },
+    InstallDir {
+        exe: BridgeExe,
+        /// The service account's own local app data, where galoshes unpacks its ex-ray. `None` if Windows did not name it.
+        runtime_dir: Option<PathBuf>,
+    },
     /// A foreground run: beside the bridge executable, which is a staged build directory.
     BuildDir { exe: BridgeExe },
     /// `--plugin-dir` where the platform keeps no stamp: the admin's folder, read and never written.
@@ -92,7 +96,7 @@ impl PluginSource {
     /// A friendly name (`v2ray-plugin`) resolves to its `binary_name` (`ex-ray`).
     pub fn resolve(&self, name: &str) -> Result<BundledPlugin, PluginResolveError> {
         let descriptor = bundled_descriptor(name)?;
-        let file_name = format!("{}{}", descriptor.binary_name, std::env::consts::EXE_SUFFIX);
+        let file_name = file_name(descriptor.binary_name);
         let dir = self.root(name)?;
         let path = dir.join(&file_name);
         if path.is_file() {
@@ -110,12 +114,19 @@ impl PluginSource {
         }
     }
 
-    /// A folder only root can write, for a plugin that extracts something at run time. `None` where the plugin's own
-    /// default is as safe as it gets.
+    /// The files of all plugins Hole ships, in this source's folder, whether or not they are there.
+    pub fn plugin_files(&self) -> Result<Vec<PathBuf>, PluginResolveError> {
+        plugin::binary_names()
+            .map(|binary| Ok(self.root(binary)?.join(file_name(binary))))
+            .collect()
+    }
+
+    /// The service's own folder for a plugin that extracts something at run time. `None` where the plugin's own default
+    /// is as safe as it gets.
     pub fn runtime_dir(&self) -> Option<&Path> {
         match self {
             PluginSource::Managed { runtime_dir, .. } => Some(runtime_dir),
-            PluginSource::InstallDir { .. } => None,
+            PluginSource::InstallDir { runtime_dir, .. } => runtime_dir.as_deref(),
             PluginSource::BuildDir { .. } => None,
             PluginSource::Explicit { .. } => None,
             PluginSource::ExplicitStamped { .. } => None,
@@ -152,7 +163,7 @@ impl PluginSource {
                     folder,
                 }),
             },
-            PluginSource::InstallDir { exe } => beside(exe, plugin),
+            PluginSource::InstallDir { exe, .. } => beside(exe, plugin),
             PluginSource::BuildDir { exe } => beside(exe, plugin),
             PluginSource::Explicit { dir } => Ok(dir.clone()),
             PluginSource::ExplicitStamped { dir } => match layout_stamp::state(dir) {
@@ -185,6 +196,10 @@ impl PluginSource {
             PluginSource::ExplicitStamped { .. } => "Check the `--plugin-dir` folder.",
         }
     }
+}
+
+fn file_name(binary: &str) -> String {
+    format!("{binary}{}", std::env::consts::EXE_SUFFIX)
 }
 
 /// Whether nothing is at `dir`. A path that cannot be looked at is not gone.
@@ -255,7 +270,7 @@ impl BundledPlugin {
         &self.path
     }
 
-    /// The folder only root can write that this plugin extracts into, if its source has one
+    /// The folder of the service's own that this plugin extracts into, if its source has one
     /// ([`PluginSource::runtime_dir`]).
     pub fn runtime_dir(&self) -> Option<&Path> {
         self.runtime_dir.as_deref()

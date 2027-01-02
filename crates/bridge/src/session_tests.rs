@@ -102,11 +102,7 @@ fn endless_chain(guard: impl Send + 'static, cancel: CancellationToken) -> crate
         stop.cancelled().await;
         garter::Result::Ok(())
     };
-    crate::proxy::plugin::PluginChain::over_task_for_test(
-        task,
-        cancel,
-        crate::proxy::config::BundledPlugin::for_test("v2ray-plugin", std::env::temp_dir().join("ex-ray")),
-    )
+    crate::proxy::plugin::PluginChain::over_task_for_test(task, cancel)
 }
 
 /// Appends its name to a log when dropped.

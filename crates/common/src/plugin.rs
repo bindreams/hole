@@ -97,6 +97,15 @@ pub fn known_plugin_names() -> impl Iterator<Item = &'static str> {
     KNOWN_PLUGINS.iter().map(|p| p.name)
 }
 
+/// The binaries of the shipped plugins, each once ([`PluginDescriptor::binary_name`]).
+pub fn binary_names() -> impl Iterator<Item = &'static str> {
+    let names = || KNOWN_PLUGINS.iter().map(|p| p.binary_name);
+    names()
+        .enumerate()
+        .filter(move |(i, name)| !names().take(*i).any(|earlier| earlier == *name))
+        .map(|(_, name)| name)
+}
+
 /// Iterator over the names of plugins the user may select — only the
 /// [`user_visible`](PluginDescriptor::user_visible) entries. `ex-ray` is
 /// an implementation detail of `v2ray-plugin` and is omitted here so the

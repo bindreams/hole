@@ -187,8 +187,8 @@ pub fn recover_cover(lock: &CoverLock, adopting: bool) {
     }
 }
 
-/// Engage the standing lockdown cover (loopback + TUN + onward-server + —on
-/// Windows— plugin/bridge App-IDs permitted, all else blocked). Returns the
+/// Engage the standing lockdown cover (loopback + TUN + onward-server +
+/// Hole's own programs permitted, all else blocked). Returns the
 /// SAME [`Cover`] wrapper the transient `engage` returns — the platform guard
 /// is kind-aware, so dropping it disengages the lockdown cover specifically.
 /// On failure the host is left uncovered; the bridge's fail-FATAL caller aborts
@@ -219,12 +219,14 @@ pub fn engage_lockdown(
 
 /// Make a standing cover that is already in force let Hole's own programs out: once recovery adopted it, before a start's
 /// first lookup or dial, and when a running bridge may have a new group. Installs none where none is in force, and on
-/// failure leaves the block as it was.
+/// failure leaves the block as it was. With `None` nothing changes.
 ///
 /// - **macOS**: adds the permit for `own` to the rules in force, unless they have it, and takes none away. An older
-///   release, or a bridge without the group, left them without it. With `None` nothing is loaded, and the rules
-///   in force still let out the server they name.
-/// - **Windows**: nothing to do. The App-ID permits in force name the bridge's file, not one run of it.
+///   release, or a bridge without the group, left them without it. The rules in force still let out the server they
+///   name.
+/// - **Windows**: the permit for `own` takes the place of every program permit in force, which may be for other files,
+///   and the filters that keep the computer on its link are loaded anew, which an older release left out. The block, the
+///   boot-time filters and the permits for the server and the tunnel stay as they are.
 pub fn admit_own_traffic(lock: &CoverLock, own: Option<&OwnPrograms>) -> Result<(), RoutingError> {
     platform::admit_own_traffic(lock, own)
 }
@@ -1105,6 +1107,11 @@ mod lockdown_privileged_tests;
 #[cfg(all(test, target_os = "macos"))]
 #[path = "failclosed/own_programs_privileged_tests.rs"]
 mod own_programs_privileged_tests;
+
+// The same of which programs the standing WFP cover lets out.
+#[cfg(all(test, target_os = "windows"))]
+#[path = "failclosed/program_permit_privileged_tests.rs"]
+mod program_permit_privileged_tests;
 
 // Privileged-lane proof that `release_all` clears both cover kinds on the real firewall and never a clean host's
 // live ruleset. Gated like `lockdown_privileged_tests`.

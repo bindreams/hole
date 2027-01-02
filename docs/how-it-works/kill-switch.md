@@ -18,8 +18,9 @@ While the block is in force, an outgoing connection is allowed only if it is one
 - traffic through Hole's own {term}`TUN` device, so [everything the tunnel carries](tun.md) flows normally;
 - traffic to your {term}`Shadowsocks` server's address, from any program, since Hole's own connection to it has to leave
   outside the tunnel;
-- on Windows, anything run from the files of Hole's own programs, the bridge and the plugin, which are identified by
-  their file. The bridge, the app and the `hole` command line are one file, so the app's own connections pass too;
+- on Windows, anything run from the files of Hole's own programs: the bridge, its plugins, and the program that the
+  {term}`galoshes` plugin unpacks. They are identified by their file, and the unpacked one is checked when the block goes
+  up. The bridge, the app and the `hole` command line are one file, so the app's own connections pass too;
 - on macOS, TCP and UDP from the bridge and the plugin, which are identified by the user and the group they run as. The
   app itself runs as you, so its own connections are blocked;
 - on Windows, the messages by which a computer gets its address and finds the devices and the router on its own network

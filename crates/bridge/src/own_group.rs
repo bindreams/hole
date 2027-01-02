@@ -6,13 +6,13 @@
 
 use std::io;
 use std::num::NonZeroU32;
-use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tracing::{info, warn};
 use tun_engine::routing::failclosed::OwnPrograms;
 
 use crate::group::GROUP_NAME;
+use crate::proxy::PluginSource;
 
 /// This process's place in the `hole` group; clones share it. The group may be made while the bridge runs
 /// (`hole bridge grant-access`), so a bridge without it [looks again](Self::look_again) before it changes the firewall
@@ -48,10 +48,11 @@ impl OwnGroup {
         Self::taken_by(|| TakeOutcome::Unneeded)
     }
 
-    /// Hole's own programs, as this system's kill switch names them: the bridge, and `plugin`, the file of one it runs.
-    /// `None`: this process has nothing to name them by.
-    pub fn own_programs(&self, plugin: Option<&Path>) -> Option<OwnPrograms> {
-        os::own_programs(self.gid(), plugin)
+    /// Hole's own programs, as this system's kill switch names them: the bridge, every plugin of `plugins`, and what a
+    /// plugin unpacks and runs. They are the same whichever plugin a server uses, so a block that stands lets the next
+    /// connect out too. `None`: this process has nothing to name them by.
+    pub fn own_programs(&self, plugins: &PluginSource) -> Option<OwnPrograms> {
+        os::own_programs(self.gid(), plugins)
     }
 
     /// Tries to take the group if this process does not run as it. It starts a program to look the group up, so call it
@@ -152,8 +153,8 @@ mod os {
         take_with(is_root, || crate::group::group_gid(GROUP_NAME), set_group)
     }
 
-    /// The group names the plugin too, which inherits it.
-    pub(super) fn own_programs(gid: Option<NonZeroU32>, _plugin: Option<&Path>) -> Option<OwnPrograms> {
+    /// The plugins inherit the group, and so does what they start.
+    pub(super) fn own_programs(gid: Option<NonZeroU32>, _plugins: &PluginSource) -> Option<OwnPrograms> {
         gid.map(OwnPrograms::of_group)
     }
 
@@ -170,24 +171,62 @@ mod os {
 
 #[cfg(target_os = "windows")]
 mod os {
+    use std::path::{Path, PathBuf};
+
+    use util::dir::{Dir, OpenFile};
+    use util::unpacked_ex_ray;
+
     use super::*;
+    use crate::own_folders::others_can_change;
 
     pub(super) fn take() -> TakeOutcome {
         TakeOutcome::Unneeded
     }
 
-    /// By path, so the permit survives a cutover's rename.
-    pub(super) fn own_programs(_gid: Option<NonZeroU32>, plugin: Option<&Path>) -> Option<OwnPrograms> {
-        let mut files: Vec<_> = plugin.map(Path::to_owned).into_iter().collect();
+    /// By path, so the permit survives a cutover's rename. What cannot be named is left out: the server's address has a
+    /// permit of its own.
+    pub(super) fn own_programs(_gid: Option<NonZeroU32>, plugins: &PluginSource) -> Option<OwnPrograms> {
+        let mut files = Vec::new();
         match std::env::current_exe() {
             Ok(exe) => files.push(exe),
-            // The bridge still reaches the server, whose address has a permit of its own.
             Err(e) => warn!(
                 error = &e as &dyn std::error::Error,
                 "the kill switch cannot let this bridge out by its file"
             ),
         }
+        match plugins.plugin_files() {
+            Ok(plugins) => files.extend(plugins),
+            Err(e) => warn!(
+                error = &e as &dyn std::error::Error,
+                "the kill switch cannot let Hole's plugins out by their files"
+            ),
+        }
+        const EFFECT: &str =
+            "so the kill switch does not let it out, and galoshes with ECH cannot connect while it blocks";
+        match plugins.runtime_dir().map(checked_ex_ray) {
+            Some(Ok(Some(ex_ray))) => files.push(ex_ray),
+            Some(Ok(None)) => warn!("another account can change the program that galoshes unpacks, {EFFECT}"),
+            Some(Err(e)) => warn!(
+                error = &e as &dyn std::error::Error,
+                "the program that galoshes unpacks could not be checked, {EFFECT}"
+            ),
+            None => {}
+        }
         Some(OwnPrograms::of_files(files))
+    }
+
+    /// The file of the ex-ray that galoshes unpacks into `runtime_dir`, which need not be there yet. `None` if another
+    /// account can change it or its folder. A missing folder is made: the kill switch knows a missing file by its folder.
+    pub(super) fn checked_ex_ray(runtime_dir: &Path) -> io::Result<Option<PathBuf>> {
+        let path = runtime_dir.join(unpacked_ex_ray::FOLDER);
+        let folder = Dir::open(&path, true, None)?;
+        let open_to_others = others_can_change(folder.file())?
+            || match folder.open_file(unpacked_ex_ray::FILE.as_ref(), OpenFile::Read) {
+                Ok(file) => others_can_change(&file)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e),
+            };
+        Ok((!open_to_others).then(|| path.join(unpacked_ex_ray::FILE)))
     }
 }
 

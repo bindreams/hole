@@ -53,14 +53,14 @@ where
         tokio::task::spawn_blocking(move || recover(routing.state_dir(), routing.owner(), routing.boot())).await;
     record_recovery_outcome(outcome, proxy).await;
 
-    let (routing, own_group) = {
+    let (routing, own_group, plugin_source) = {
         let pm = proxy.lock().await;
         if pm.known_lockdown_handle().get() != KnownLockdown::SeenOn {
             return;
         }
-        (pm.routing_handle(), pm.own_group_handle())
+        (pm.routing_handle(), pm.own_group_handle(), pm.plugin_source_handle())
     };
-    if let Err(e) = admit(&routing, &own_group, None).await {
+    if let Err(e) = admit(&routing, &own_group, &plugin_source, None).await {
         tracing::error!(
             error = &e as &dyn std::error::Error,
             "could not let Hole's own traffic through the block that an earlier run left; the next start tries again"

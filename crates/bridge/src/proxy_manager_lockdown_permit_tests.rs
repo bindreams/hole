@@ -1,5 +1,5 @@
 //! The standing cover's permit for Hole's own programs, end to end through
-//! `start_inner`: where a permit names files, it must name the plugin binary
+//! `start_inner`: where a permit names files, they include the plugin binary
 //! that actually ran. Needs the staged dist directory (`DIST_BIN`)
 //! for a real, spawnable `ex-ray`.
 
@@ -38,14 +38,13 @@ fn start_permits_the_plugin_binary_that_ran(#[fixture(dist_dir)] dist: &Path) {
         config.server.plugin = Some("ex-ray".into());
         pm.start(&config).await.unwrap();
 
-        let ex_ray = dist.canonicalize().unwrap().join(format!("ex-ray{EXE_SUFFIX}"));
         let own = routing_state
             .last_lockdown_own
             .lock()
             .unwrap()
             .clone()
             .expect("install_lockdown must have been called");
-        assert_eq!(own, programs_named(Some(501), Some(&ex_ray)));
+        assert_eq!(own, programs_named(Some(501), Some(dist)));
 
         pm.disconnect_and_open(|_| {}).await.unwrap();
     });

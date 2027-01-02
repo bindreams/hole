@@ -229,31 +229,161 @@ fn whole_cover() -> Vec<Key> {
         .into_iter()
         .filter(|key| match key.kind {
             KeyKind::Server => key.family == Family::V4,
-            KeyKind::Program(_) => false,
+            KeyKind::Programs => false,
+            KeyKind::OlderProgram(_) => false,
             _ => true,
         })
         .collect()
 }
 
-/// Load the filters of a cover to an IPv4 server whose kind is `wanted`.
+/// Load the filters of a cover to an IPv4 server whose kind is `wanted`, and for `wanted` slots of older releases the
+/// permit that they have there for one program, here this one.
 #[cfg(target_os = "windows")]
 fn load(wanted: impl Fn(&Key) -> bool) {
-    use super::platform::{boottime_probe, build_lockdown_spec};
+    use super::platform::{app_id::ProgramIds, boottime_probe, build_lockdown_spec};
 
-    let wanted: Vec<_> = lockdown_keys().into_iter().filter(wanted).map(Key::guid).collect();
-    for filter in build_lockdown_spec("192.0.2.1".parse().expect("literal"), 1, &[]).filters {
-        if wanted.contains(&filter.guid) {
-            boottime_probe::add(&filter)
-                .expect("HARNESS: open WFP")
-                .expect("HARNESS: load a filter of a cover");
-        }
+    let this = ProgramIds::of(&this_program()).expect("HARNESS: the id of this program");
+    let filters = build_lockdown_spec("192.0.2.1".parse().expect("literal"), 1, this.as_ref()).filters;
+    for key in lockdown_keys().into_iter().filter(wanted) {
+        let like = match key.kind {
+            KeyKind::OlderProgram(_) => KeyKind::Programs,
+            kind => kind,
+        };
+        let like = lockdown_keys()
+            .into_iter()
+            .find(|other| (other.kind, other.family) == (like, key.family))
+            .expect("a key of the cover");
+        // The cover is to an IPv4 server and has no permit for an IPv6 one.
+        let Some(filter) = filters.iter().find(|filter| filter.guid == like.guid()) else {
+            continue;
+        };
+        let mut filter = filter.clone();
+        filter.guid = key.guid();
+        boottime_probe::add(&filter)
+            .expect("HARNESS: open WFP")
+            .expect("HARNESS: load a filter of a cover");
     }
+}
+
+#[cfg(target_os = "windows")]
+fn this_program() -> OwnPrograms {
+    OwnPrograms::of_files(vec![std::env::current_exe().expect("HARNESS: this program's path")])
+}
+
+/// Which filter WFP holds under each of `keys`. It gives every filter an id of its own.
+#[cfg(target_os = "windows")]
+fn filter_ids(keys: Vec<Key>) -> Vec<(Key, Option<u64>)> {
+    let id = |key: Key| {
+        super::platform::boottime_probe::get_by_key(key.guid())
+            .expect("HARNESS: open WFP")
+            .1
+            .map(|held| held.filter_id)
+    };
+    keys.into_iter().map(|key| (key, id(key))).collect()
 }
 
 /// Whether releases up to 0.7.2 do not have this key.
 #[cfg(target_os = "windows")]
 fn is_newer_permit(key: &Key) -> bool {
     matches!(key.kind, KeyKind::LinkLoopback | KeyKind::Link(..))
+}
+
+#[cfg(target_os = "windows")]
+fn is_program(key: &Key) -> bool {
+    matches!(key.kind, KeyKind::Programs | KeyKind::OlderProgram(_))
+}
+
+/// A cover of release 0.7.2 with a plugin: a permit for each of two programs, and none for the link. A refresh names
+/// Hole's programs in one filter and adds what a cover of this release has for the link. The floor and the permit for
+/// the server are the same filters as before, and a second refresh changes nothing that is listed.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn windows_lockdown_adopt_and_a_refresh_bring_an_older_cover_up_to_date() {
+    use super::platform::boottime_probe::held_lockdown_filters;
+
+    let guard = EscapeGuard::with_temp_dir(&RecordSpec {
+        file_name: "hole-lockdown-adopt-refresh-recovery.txt",
+        what: "windows_lockdown_adopt_and_a_refresh",
+    });
+    let lock = CoverLock::acquire(guard.state_dir());
+    let older =
+        |key: &Key| !is_newer_permit(key) && !matches!(key.kind, KeyKind::MulticastBlock | KeyKind::OlderProgram(2));
+    load(older);
+    recover_lockdown(&lock, crate::routing::CoverRecovery::Adopt);
+    let adopted = filter_ids(lockdown_keys());
+
+    admit_own_traffic(&lock, None).expect("a refresh for no programs");
+    let after_none = filter_ids(lockdown_keys());
+    admit_own_traffic(&lock, Some(&this_program())).expect("refresh the older cover");
+    let refreshed = filter_ids(lockdown_keys());
+    let held = held_lockdown_filters();
+    admit_own_traffic(&lock, Some(&this_program())).expect("refresh the cover again");
+    let held_again = held_lockdown_filters();
+
+    let server_ip: std::net::IpAddr = "192.0.2.1".parse().expect("literal");
+    let tun = TunIdentity::synthetic(1, "hole-tun");
+    drop(
+        engage_lockdown(&lock, server_ip, &tun, Some(&this_program()), None).expect("engage over the refreshed cover"),
+    );
+    let unblocked = held_lockdown_filters();
+
+    assert_eq!(after_none, adopted, "a refresh for no programs");
+    for ((key, old), (_, new)) in adopted.iter().zip(&refreshed) {
+        let (was, is) = match key.kind {
+            KeyKind::LoopbackFlag
+            | KeyKind::LoopbackNet
+            | KeyKind::LoopbackAccept
+            | KeyKind::BlockAll
+            | KeyKind::BootTimeBlockAll => {
+                assert_eq!(new, old, "{key:?} is another filter");
+                (true, true)
+            }
+            KeyKind::Server => {
+                assert_eq!(new, old, "{key:?} is another filter");
+                (key.family == Family::V4, key.family == Family::V4)
+            }
+            KeyKind::Tun => (false, false),
+            KeyKind::Programs => {
+                assert_ne!(new, old, "{key:?} is the old filter");
+                (true, true)
+            }
+            KeyKind::OlderProgram(slot) => (slot == 1, false),
+            KeyKind::MulticastBlock | KeyKind::LinkLoopback | KeyKind::Link(..) => (false, true),
+            KeyKind::Transient(_) => panic!("{key:?} is of another cover"),
+        };
+        assert_eq!(
+            (old.is_some(), new.is_some()),
+            (was, is),
+            "{key:?}: {old:?}, then {new:?}"
+        );
+    }
+    assert_eq!(held_again, held, "a second refresh");
+    assert_eq!(unblocked, [], "the cover once it is lifted");
+}
+
+/// Without a block there is nothing to let a program out of, and what a refresh loaded would stay behind. The permits that
+/// an older release leaves are no block.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn windows_lockdown_adopt_has_nothing_to_refresh_where_no_block_stands() {
+    use super::platform::boottime_probe::held_lockdown_filters;
+
+    let guard = EscapeGuard::with_temp_dir(&RecordSpec {
+        file_name: "hole-lockdown-adopt-nothing-recovery.txt",
+        what: "windows_lockdown_adopt_has_nothing_to_refresh",
+    });
+    let lock = CoverLock::acquire(guard.state_dir());
+    admit_own_traffic(&lock, Some(&this_program())).expect("a refresh with no cover");
+    let held = held_lockdown_filters();
+
+    load(is_newer_permit);
+    let left = filter_ids(lockdown_keys());
+    admit_own_traffic(&lock, Some(&this_program())).expect("a refresh beside permits alone");
+    let after = filter_ids(lockdown_keys());
+    super::recover_cover(&lock, false);
+
+    assert_eq!(held, []);
+    assert_eq!(after, left);
 }
 
 /// A cover that a Hole before the permits for the link loaded: a start of this one leaves it as it is, and the next
@@ -270,7 +400,7 @@ fn windows_lockdown_adopt_of_an_older_cover_gets_the_link_permits_at_the_next_co
     let lock = CoverLock::acquire(guard.state_dir());
     let server_ip: std::net::IpAddr = "192.0.2.1".parse().expect("literal");
     let tun = TunIdentity::synthetic(1, "hole-tun");
-    let older = |key: &Key| !is_newer_permit(key) && key.kind != KeyKind::MulticastBlock;
+    let older = |key: &Key| !is_newer_permit(key) && !is_program(key) && key.kind != KeyKind::MulticastBlock;
     load(older);
 
     recover_lockdown(&lock, crate::routing::CoverRecovery::Adopt);
@@ -352,7 +482,7 @@ fn lockdown_link_global_net_state_permits_of_a_standing_cover_stay_at_a_start() 
 #[cfg(target_os = "windows")]
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn windows_lockdown_adopt_and_a_second_connect_replace_all_but_the_floor() {
-    use super::platform::boottime_probe::{get_by_key, held_lockdown_filters};
+    use super::platform::boottime_probe::held_lockdown_filters;
 
     let guard = EscapeGuard::with_temp_dir(&RecordSpec {
         file_name: "hole-lockdown-adopt-again-recovery.txt",
@@ -361,23 +491,14 @@ fn windows_lockdown_adopt_and_a_second_connect_replace_all_but_the_floor() {
     let lock = CoverLock::acquire(guard.state_dir());
     let servers: [std::net::IpAddr; 2] = ["192.0.2.1", "192.0.2.2"].map(|ip| ip.parse().expect("literal"));
     let tun = TunIdentity::synthetic(1, "hole-tun");
-    let filter_ids = || -> Vec<(Key, Option<u64>)> {
-        let id = |key: Key| {
-            get_by_key(key.guid())
-                .expect("HARNESS: open WFP")
-                .1
-                .map(|held| held.filter_id)
-        };
-        whole_cover().into_iter().map(|key| (key, id(key))).collect()
-    };
 
     let first = engage_lockdown(&lock, servers[0], &tun, None, None).expect("engage real WFP lockdown cover");
-    let before = filter_ids();
+    let before = filter_ids(whole_cover());
     recover_lockdown(&lock, crate::routing::CoverRecovery::Adopt);
-    let adopted = filter_ids();
+    let adopted = filter_ids(whole_cover());
     let second = engage_lockdown(&lock, servers[1], &tun, None, None).expect("engage over the standing cover");
     let held = held_lockdown_filters();
-    let after = filter_ids();
+    let after = filter_ids(whole_cover());
     drop(first);
     drop(second);
     let unblocked = held_lockdown_filters();

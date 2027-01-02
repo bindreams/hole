@@ -86,6 +86,8 @@ windows = { version = "0.62", features = [
     # FWPM filter/value/condition structs (FWPM_FILTER0, FWP_VALUE0,
     # FWP_CONDITION_VALUE0) and FwpmFilterAdd0 are gated behind Win32_Security.
     "Win32_Security",
+    # GetFinalPathNameByHandleW, for the id of a program that is not there yet (`failclosed::windows::app_id`).
+    "Win32_Storage_FileSystem",
     # RPC_C_AUTHN_WINNT for FwpmEngineOpen0's session auth.
     "Win32_System_Rpc",
     # The bypass pinger's `WSARecvMsg` (its function-pointer type names OVERLAPPED).

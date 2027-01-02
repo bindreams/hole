@@ -140,12 +140,18 @@ null. The service has no standard handles to pass on, so an inherited slot would
 
 ## Plugins that extract themselves
 
-{term}`galoshes` unpacks its embedded `ex-ray` at run time, and it needs a folder only root can write.
-`PluginSource::runtime_dir` is `SERVICE_RUNTIME_DIR` for `Managed` and none for every other source. It is outside
+{term}`galoshes` unpacks its embedded `ex-ray` at run time, and it needs a folder of the service's own.
+`PluginSource::runtime_dir` names it for the two services, and the plugin spawn passes it in `XDG_RUNTIME_DIR`. The names
+of the folder and the file that galoshes makes in it are in {src}`crates/util/src/unpacked_ex_ray.rs`, which galoshes and
+the bridge share. For a foreground bridge there is none, and the plugin uses the environment the bridge was started with.
+
+On Windows (`InstallDir`) it is the local app data folder of the service's account. It is kept between starts, and the
+[kill switch](kill-switch-windows.md#programs-that-the-cover-permits) permits the file in it.
+
+On macOS (`Managed`) it is `SERVICE_RUNTIME_DIR`, which only root can write. It is outside
 `PLUGIN_DIR` on purpose, because repair removes what it does not recognise there. `prepare_plugins` removes what is
 there and makes it anew at every service start: empty, root-owned, with mode 0700 and no access list. A plugin extracts
-itself again. The plugin spawn sets `XDG_RUNTIME_DIR` to the folder whether or not launchd supplies a `HOME`. For a
-foreground bridge the plugin uses the environment the bridge was started with.
+itself again. The spawn names it whether or not launchd supplies a `HOME`.
 
 The folder above, `/var/run`, is not judged: as macOS ships it, the system's `daemon` group can change it.
 

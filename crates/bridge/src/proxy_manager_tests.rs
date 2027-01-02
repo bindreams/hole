@@ -1847,6 +1847,7 @@ fn a_start_cancelled_at_its_pre_flight_check_reaps_recorded_plugins() {
             &MockTun::new(),
             &KnownLockdownCell::default(),
             &OwnGroup::unneeded(),
+            &source,
             &config,
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)),
             None,
@@ -2105,11 +2106,7 @@ fn controllable_chain() -> (crate::proxy::plugin::PluginChain, oneshot::Sender<(
         let _ = release_rx.await;
         Ok(())
     };
-    let chain = crate::proxy::plugin::PluginChain::over_task_for_test(
-        task,
-        CancellationToken::new(),
-        crate::proxy::BundledPlugin::for_test("v2ray-plugin", std::env::temp_dir().join("ex-ray")),
-    );
+    let chain = crate::proxy::plugin::PluginChain::over_task_for_test(task, CancellationToken::new());
     let ended = chain.ended();
     (chain, release_tx, ended)
 }
@@ -2574,10 +2571,10 @@ fn a_standing_start_that_arrives_during_an_unblock_installs_nothing() {
                 &*routing,
                 &KnownLockdownCell::default(),
                 &OwnGroup::unneeded(),
+                &PluginSource::default(),
                 Intent::On,
                 ip,
                 &Arc::downgrade(&tun),
-                None,
             )
         });
         arrived_rx.recv().unwrap();
@@ -2700,10 +2697,10 @@ fn an_unblock_waits_for_a_standing_install_in_flight_and_then_releases_it() {
                 &*routing,
                 &KnownLockdownCell::default(),
                 &OwnGroup::unneeded(),
+                &PluginSource::default(),
                 Intent::On,
                 ip,
                 &Arc::downgrade(&tun),
-                None,
             )
         });
         entered.recv().unwrap();
@@ -4444,7 +4441,6 @@ mod self_test {
         let plugin_chain = Some(crate::proxy::plugin::PluginChain::for_test(
             log,
             CancellationToken::new(),
-            crate::proxy::BundledPlugin::for_test("v2ray-plugin", std::env::temp_dir().join("ex-ray")),
         ));
 
         let writer = VecWriter::new();
