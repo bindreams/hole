@@ -110,7 +110,7 @@ The menu renders the runtime truth, never persisted config:
   arrive after that of a later request: see [what makes a report old](#what-makes-a-report-old). Until the bridge has told of Lockdown and its covers, the snapshot holds no value
   for them (`LockdownSetting::Untold`), and the Lockdown item reads **Lockdown: Unknown** and is greyed. Without a report a block is possible (`HostBlock::Untold`), and it brings Unblock Network and no Disconnect, which ends only what the
   bridge told of. Of a bridge that has told of nothing since the app started, its state decides (`may_keep_a_block`): a
-  block is possible unless the service is not installed or refuses this account. A successful Unblock is committed all
+  block is possible unless the service is not installed. A successful Unblock is committed all
   the same: Lockdown off and the block gone. The status line, the tooltip and the dashboard name each of these.
 - **Direction**, Connecting or Disconnecting, comes from [what the person asked for](#the-order-of-the-clicks) for a
   click in this app: Connecting from the click on a Connect until its outcome is known, Disconnecting while a Disconnect
@@ -337,13 +337,13 @@ The service publishes one line for every account: the connection, the block, and
 (`BridgeLink::finish_unreached`, {src}`crates/hole/src/state.rs`) and keeps it as `NoAnswer::NoAccess`. An account that the
 bridge admits never reads it, and neither does an app whose bridge is given by `HOLE_BRIDGE_SOCKET`.
 
-| The line says                               | The app shows                                                                                            |
-| ------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
-| a connection                                | that connection, with the actions that fit it                                                            |
-| `connecting`                                | **Connecting...**, also for a connection that the bridge tries again                                     |
-| a block, or that one could not be ruled out | **Unblock Network**, whatever this account was told of a block before                                    |
-| nothing that is current                     | **No access to the bridge**, and the block that was last known                                           |
-| only what is from before an answer          | the answer, or if that is no longer shown, **No access to the bridge** and the block that was last known |
+| The line says                               | The app shows                                                                        |
+| ------------------------------------------- | ------------------------------------------------------------------------------------ |
+| a connection                                | that connection, with the actions that fit it                                        |
+| `connecting`                                | **Connecting...**, also for a connection that the bridge tries again                 |
+| a block, or that one could not be ruled out | **Unblock Network**, whatever this account was told of a block before                |
+| nothing that is current                     | **No access to the bridge**, and **Unblock Network**                                 |
+| only what is from before an answer          | the answer, or if that is no longer shown, the same as if nothing current were there |
 
 While a connect or a disconnect is under way, this app's own or a published one, **Unblock Network** is there whatever the
 line says of a block: a connect under Lockdown brings its block before it ends, the line can be behind, and this account
@@ -366,11 +366,8 @@ An answer names every edition that may still be read, so the app forgets those t
 If the bridge is gone or silent after the answer, the next refusal ends that, and there is no answer left to keep: until
 another line is read, the app shows **No access to the bridge**.
 
-Once the app has known of a block or had to assume one, **Unblock Network** stays until something newer says that there is
-none: a line without a block, or the answer to an Unblock or a Disconnect that was carried out. A bridge that was gone or
-silent may have left a block, and so may a change after which only an old line can be read. Where nothing was ever known
-of a block and nothing current is published, the item is not there: a computer can stay like that and work well. After an
-elevated Unblock, neither an old line nor the lack of one brings it back (`ProxySnapshot::block_known_at`).
+**Unblock Network** is there unless what is shown says that nothing blocks: a current line with no block, of a connection
+that is not under way, or the answer to an elevated Unblock or Disconnect that was carried out.
 
 ### One question at a time
 

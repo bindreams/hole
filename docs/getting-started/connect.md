@@ -122,11 +122,8 @@ While the bridge does not answer, and from a connect until the bridge has report
 unless the bridge has told that Lockdown is off and has told of no block. The menu also offers it while the bridge has not yet answered a click that turns **Lockdown** on. A request that never reached the bridge changes nothing of this. If the bridge has not answered since the app
 started, or did not say whether it turned Lockdown on or off, the menu shows **Lockdown: Unknown**, which cannot be clicked. A stopped or disabled bridge cannot lift a block,
 and a message then names the steps that lift the block, ending with commands to run as an administrator. After you have run them, the item stays until
-the bridge answers again. If the bridge has not answered since the app started and the status is **No access to the
-bridge** or **Bridge not installed**, and Hole has known of no block, the item is not there: choose **Connect**, or use the
-commands. An account that may not use the bridge has the item whenever the bridge says that it blocks the network, or cannot
-rule that out, and while a connect or disconnect is under way. After such a block, or after the bridge did not answer, it
-keeps the item until Hole knows that the network is not blocked. The commands are in
+the bridge answers again. If the bridge has not answered since the app started and the status is **Bridge not installed**,
+the item is not there: choose **Connect**, or use the commands. The commands are in
 [Restoring internet access](troubleshooting.md#restoring-internet-access).
 
 ### An account without access to the bridge
@@ -136,8 +133,8 @@ app in such an account shows **Connecting...**, **Connected**, **Disconnecting..
 connected. A connection that Hole [keeps trying](troubleshooting.md#a-connection-that-hole-keeps-trying) reads
 **Connecting...** there.
 
-Such an account can connect, disconnect, and choose **Unblock Network** while Hole blocks the network or is connecting or
-disconnecting, and after that until Hole knows that the network is not blocked. Windows or macOS asks
+Such an account can connect and disconnect, and the menu offers it **Unblock Network** unless Hole knows that the network is
+not blocked and that no connect or disconnect is under way. Windows or macOS asks
 for an administrator each time, until the account has permanent access. Hole offers that access before the first of these
 prompts. If nobody confirms the prompt, nothing changes. The 10 seconds after which **Unblock Network** shows a message
 start once the prompt is confirmed.
