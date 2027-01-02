@@ -85,6 +85,7 @@ finds it. An update that Hole's service has already taken over is still installe
 Hole first finishes the changes you made to the settings and to **Lockdown**. If one of them fails, Hole disconnects but
 stays open and tells you why, and what else it had cancelled. A change that is waiting for your answer in an administrator
 prompt is not saved. While the prompt is for a **Disconnect**, a change of **Lockdown** made after it is not carried out.
+While the prompt is for **Unblock Network**, Hole stays open until you answer it.
 
 Closing the dashboard does not stop a change you have just made. If it then fails, Hole tells you in a message.
 
@@ -109,8 +110,8 @@ The status, also shown when you point at the icon, is **Connecting...**,
 **Disconnected** or **Blocked — connect failed** while Hole can reach its {term}`bridge`. Right after the app has started, and right
 after the bridge is back, it can be **Checking status...**. A connection that Hole was told of or asked for may still be running then, so the
 menu offers **Disconnect** beside **Connect**. When Hole cannot reach the bridge, the status says why: **Bridge not installed**,
-**Bridge stopped**, **Bridge disabled**, **Bridge needs repair**, **Bridge being changed**, **Bridge not responding**, or **No access to the bridge** when your
-account is not allowed to use it. **Connect** then offers what Hole can do about it: install, repair or enable the
+**Bridge stopped**, **Bridge disabled**, **Bridge needs repair**, **Bridge being changed**, **Bridge not responding**, or **No access to the bridge** when
+[your account is not allowed to use it](#an-account-without-access-to-the-bridge) and the bridge does not say whether it is connected. **Connect** then offers what Hole can do about it: install, repair or enable the
 bridge, or give your account access; each needs an administrator.
 
 **Bridge not responding** also appears, in the menu and on the dashboard, when the bridge has left a request unanswered for
@@ -122,8 +123,26 @@ unless the bridge has told that Lockdown is off and has told of no block. The me
 started, or did not say whether it turned Lockdown on or off, the menu shows **Lockdown: Unknown**, which cannot be clicked. A stopped or disabled bridge cannot lift a block,
 and a message then names the steps that lift the block, ending with commands to run as an administrator. After you have run them, the item stays until
 the bridge answers again. If the bridge has not answered since the app started and the status is **No access to the
-bridge** or **Bridge not installed**, the item is not there: choose **Connect**, or use the commands. They are in
+bridge** or **Bridge not installed**, the item is not there: choose **Connect**, or use the commands. An account that may not
+use the bridge has the item whenever the bridge says that it blocks the network, or cannot rule that out. They are in
 [Restoring internet access](troubleshooting.md#restoring-internet-access).
+
+### An account without access to the bridge
+
+Each account of the computer sees whether Hole is connected, also one that is not allowed to use the {term}`bridge`. The
+app in such an account shows **Connecting...**, **Connected**, **Disconnecting...** or **Disconnected**, whichever account
+connected. A connection that Hole [keeps trying](troubleshooting.md#a-connection-that-hole-keeps-trying) reads
+**Connecting...** there.
+
+Such an account can connect, disconnect, and choose **Unblock Network** while Hole blocks the network. Windows or macOS asks
+for an administrator each time, until the account has permanent access. Hole offers that access before the first of these
+prompts. If nobody confirms the prompt, nothing changes. The 10 seconds after which **Unblock Network** shows a message
+start once the prompt is confirmed.
+
+The settings page stays empty, and the menu shows **Lockdown: Unknown**. When a connection ends by itself, Hole does not say
+why, and the status can stay at **Connected** until Hole is open in an account that has access.
+
+### The Lockdown item
 
 **Lockdown** is the {term}`kill switch`. Click it to turn it on or off; it is off by default. The
 [settings page](settings.md#the-tray-menu) explains the menu item and how to lift a block.

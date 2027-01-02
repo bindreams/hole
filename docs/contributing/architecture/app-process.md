@@ -256,7 +256,8 @@ nothing else that a Stop would end. Then the person has what they asked for, and
 (`OpenDisconnect::is_done_after`, {src}`crates/hole/src/asked.rs`). For this the app keeps, over a refusal, the connection
 and the block that the bridge last told of (`ProxySnapshot::told`). It does not show that connection, which may have ended
 since. A tunnel that the app was never told of, another account's or one from before the app started, is not ended by such
-a click, and Hole does not say that it is.
+a click, and Hole does not say that it is. What the service
+[publishes for every account](#what-an-account-that-the-bridge-refuses-is-shown) is shown, and does not count as told.
 
 A change of the settings has an entry too. The dashboard hands the change itself to the app at the click
 (`change_settings`, and `set_theme` for the theme; neither is async), and the app carries it out after the changes made
@@ -301,7 +302,7 @@ person's and the helper is elevated, so the helper opens these files as
 
 The helper reports what became of the request in a file the app made ({src}`crates/hole/src/elevation/report.rs`): the
 bridge's answer, or how far the request came without one. The app treats and words each as it does for a request of its
-own, and shows the answer to a Start or a Stop at once, unless a later request has overtaken it. A helper that was started and left no readable report may have sent the request, or may still send it, so that is
+own, and shows the answer to a Start, a Stop or an Unblock at once, unless a later request has overtaken it. A helper that was started and left no readable report may have sent the request, or may still send it, so that is
 never a success, and an Unblock or a Disconnect still names the request. Windows can start a helper and give the app no
 handle to wait on. That one counts as started too.
 
@@ -309,12 +310,38 @@ The ids are optional on the wire. A bridge from before them ignores them, which 
 `unblock_generation`. Such a bridge still carries out a Start that it reads after the Stop that names it. An app from
 before them sends none.
 
-An Unblock that has no answer after `ANSWER_BOUND`, connecting included, shows a message. The request stays open, and a late
+An Unblock that the bridge refuses goes to the elevated helper as a Disconnect does. Nothing takes it back, since it is the
+way out.
+
+An Unblock that has no answer after `ANSWER_BOUND`, connecting included, shows a message. For one that an administrator
+has to allow, that time starts when the helper runs, however long the prompt was open. The request stays open, and a late
 answer still updates the menu. The message stays until the person closes it: the dialog plugin gives no handle to close it
 by.
 
 The message gives the same steps whatever state the bridge service is in, which can change while it is read. A change of
 the service comes first, because a restart during it can leave the service disabled.
+
+### What an account that the bridge refuses is shown
+
+The service publishes one line for every account: the connection, the block, and an edition, which is new with each line
+({src}`crates/bridge/src/public_status.rs`). When the bridge refuses a request for the Status, the app reads that line
+(`BridgeLink::finish_unreached`, {src}`crates/hole/src/state.rs`) and keeps it as `NoAnswer::NoAccess`. An account that the
+bridge admits never reads it, and neither does an app whose bridge is given by `HOLE_BRIDGE_SOCKET`.
+
+| The line says                               | The app shows                                                                        |
+| ------------------------------------------- | ------------------------------------------------------------------------------------ |
+| a connection                                | that connection, with the actions that fit it                                        |
+| `connecting`                                | **Connecting...**, also for a connection that the bridge tries again                 |
+| a block, or that one could not be ruled out | **Unblock Network**, whatever this account was told of a block before                |
+| nothing that is current                     | **No access to the bridge**, and the block that the bridge last told this account of |
+
+The end of a published connection is not told as one that ended by itself: nothing published says why it ended.
+
+The line can be older than the answer that an elevated helper brings back. The bridge names, on that answer, the editions
+that may still be read and are from before it (`SUPERSEDED_HEADER`, {src}`crates/common/src/protocol.rs`). The helper puts
+them in its report. The app remembers them before it shows the answer, and keeps the answer for as long as it reads one of
+them. A reading that was under way when the answer came is dropped. Any other line is newer than the answer and replaces
+it, and so does no current line.
 
 ### One question at a time
 
@@ -347,7 +374,8 @@ is open. It goes by the same record of the clicks (`Asks`), which also holds the
 
 - **A Connect** is taken back, one under way and one clicked while the Exit runs. The Exit does not wait for it.
 - **A Disconnect** is not waited for: the Exit sends a Stop of its own.
-- **A change of Lockdown and an Unblock** are waited for, also when they were clicked while the Exit runs. A change of
+- **A change of Lockdown and an Unblock** are waited for, also when they were clicked while the Exit runs. So is an Unblock
+  whose administrator prompt is open; if the person declines it, the Exit is given up as after any Unblock that failed. A change of
   Lockdown that waits for a Disconnect is taken back while that one waits for the person to let an administrator send it.
 - **A change of the settings** is waited for as well, and so are an imported file and a change of the theme. A change that
   waits for the person, in the offer to install the bridge or in an administrator prompt, is taken back, unless the
