@@ -84,7 +84,7 @@ impl Table {
         self.push(Answer::Look(Ok(seen)))
     }
 
-    fn unreadable(self) -> Self {
+    pub(crate) fn unreadable(self) -> Self {
         self.push(Answer::Look(Err(io::Error::other("no service manager"))))
     }
 
@@ -201,6 +201,8 @@ fn comes_up(
     (come_up, place)
 }
 
+const EVERY_START: [Start; 3] = [Start::IfStopped, Start::UnderWay, Start::Never];
+
 /// How [`open`] ended.
 #[derive(Debug, PartialEq, Eq)]
 enum End {
@@ -237,7 +239,7 @@ fn access_denied(call: ScmCall) -> io::Result<()> {
 #[skuld::test]
 async fn a_bridge_that_answers_is_not_looked_up() {
     for starter in [Starter::ServiceManager, Starter::Person] {
-        for start in [Start::IfStopped, Start::Never] {
+        for start in EVERY_START {
             let path = free_socket("there");
             let _bridge = LocalListener::bind(&path).unwrap();
             assert_eq!(opened(&path, start, Table::of(starter)).await, End::Open, "{starter:?}");
@@ -266,7 +268,11 @@ async fn a_stopped_service_is_started_by_a_connect() {
 async fn a_service_that_stops_is_started_after_that() {
     let path = free_socket("stopping");
     let (come_up, _bridge) = comes_up(&path);
-    let table = managed().look(pending(Observed::StopPending)).start(come_up);
+    let table = managed()
+        .look(pending(Observed::StopPending))
+        .wait(|| Ok(()))
+        .look(seen(STOPPED))
+        .start(come_up);
     assert_eq!(opened(&path, Start::IfStopped, table).await, End::Open);
 }
 
@@ -317,12 +323,12 @@ async fn a_service_that_cannot_start_is_not_asked_to() {
         ChangeInProgress,
     ] {
         let state = ServiceState::Managed(status);
-        for start in [Start::IfStopped, Start::Never] {
+        for start in EVERY_START {
             let end = opened(&path, start, managed().look(seen(state))).await;
             assert_eq!(end, End::Unavailable(state), "{start:?}");
         }
     }
-    for start in [Start::IfStopped, Start::Never] {
+    for start in EVERY_START {
         let end = opened(&path, start, managed().unreadable()).await;
         assert_eq!(end, End::Unavailable(ServiceState::Unreadable));
     }
@@ -331,7 +337,7 @@ async fn a_service_that_cannot_start_is_not_asked_to() {
 #[skuld::test]
 async fn a_refusal_while_running_by_the_same_process_is_not_admitted() {
     let (path, _bridge) = refusing_socket("refused");
-    for start in [Start::IfStopped, Start::Never] {
+    for start in EVERY_START {
         let table = managed().look(running(1)).look(running(1));
         assert_eq!(opened(&path, start, table).await, End::NotAdmitted);
     }
@@ -340,7 +346,7 @@ async fn a_refusal_while_running_by_the_same_process_is_not_admitted() {
 #[skuld::test]
 async fn a_refusal_followed_by_another_process_goes_round() {
     let (path, _bridge) = refusing_socket("another");
-    for start in [Start::IfStopped, Start::Never] {
+    for start in EVERY_START {
         let table = managed().look(running(1)).look(running(2)).look(running(2));
         assert_eq!(opened(&path, start, table).await, End::NotAdmitted);
 
@@ -367,7 +373,7 @@ async fn a_start_between_two_looks_makes_another_process() {
 
 #[skuld::test]
 async fn a_running_bridge_that_does_not_listen_is_a_failed_connection() {
-    for start in [Start::IfStopped, Start::Never] {
+    for start in EVERY_START {
         let table = managed().look(running(1)).look(running(1));
         assert_eq!(opened(&free_socket("deaf"), start, table).await, End::Io);
     }
@@ -386,7 +392,8 @@ async fn a_start_that_this_account_may_not_ask_for_is_refused() {
 async fn a_start_that_fails_leaves_the_service_unavailable() {
     let table = managed()
         .look(seen(STOPPED))
-        .start(|| Err(io::Error::other("it stopped again")));
+        .start(|| Err(io::Error::other("it stopped again")))
+        .look(seen(STOPPED));
     let end = opened(&free_socket("fails"), Start::IfStopped, table).await;
     assert_eq!(end, End::Unavailable(STOPPED));
 }
@@ -434,9 +441,178 @@ async fn a_failed_connect_where_that_starts_a_bridge_is_named_by_the_service() {
 #[skuld::test]
 async fn a_bridge_run_by_hand_is_neither_looked_up_nor_started() {
     let (refusing, _bridge) = refusing_socket("external");
-    for start in [Start::IfStopped, Start::Never] {
+    for start in EVERY_START {
         let table = || Table::of(Starter::Person);
         assert_eq!(opened(&refusing, start, table()).await, End::NotAdmitted);
         assert_eq!(opened(&free_socket("external-gone"), start, table()).await, End::Io);
     }
+}
+
+// What each answer means ==============================================================================================
+
+/// What the service manager says of the service at every look.
+#[derive(Debug, Clone, Copy)]
+enum Says {
+    NotInstalled,
+    Stopped,
+    Starting,
+    Stopping,
+    Running,
+    NeedsRepair,
+    Disabled,
+    /// Disabled while it still ends.
+    DisabledStopping,
+    BeingChanged,
+    Unreadable,
+}
+
+impl Says {
+    fn seen(self) -> Seen {
+        use BridgeInstallStatus as S;
+        let managed = |status| seen(ServiceState::Managed(status));
+        match self {
+            Self::NotInstalled => managed(S::NotInstalled),
+            Self::Stopped => managed(S::Installed),
+            Self::Starting => pending(Observed::StartPending),
+            Self::Stopping => pending(Observed::StopPending),
+            Self::Running => managed(S::Running),
+            Self::NeedsRepair => managed(S::Disabled(DisabledBy::InterruptedChange)),
+            Self::Disabled => managed(S::Disabled(DisabledBy::Elsewhere)),
+            Self::DisabledStopping => Seen {
+                observed: Some(Observed::StopPending),
+                ..managed(S::Disabled(DisabledBy::Elsewhere))
+            },
+            Self::BeingChanged => managed(S::ChangeInProgress),
+            Self::Unreadable => seen(ServiceState::Unreadable),
+        }
+    }
+}
+
+/// What every connect says.
+#[derive(Debug, Clone, Copy)]
+enum Connect {
+    Opens,
+    Refuses,
+    Fails,
+}
+
+/// What an opening comes to without anything changing meanwhile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Comes {
+    /// To a connection.
+    Open,
+    /// To a request for a start.
+    Asks,
+    /// To a wait that asks for nothing.
+    Waits,
+    NotAdmitted,
+    Io,
+    /// To the end that names the state of the service.
+    Unavailable,
+}
+
+/// No service manager is asked: what it `says` is handed over.
+fn comes(starter: Starter, start: Start, says: Says, connect: Connect) -> Comes {
+    let mut opening = at(PathBuf::new(), Table::of(starter).source()).opening(start);
+    loop {
+        let obstacle = match connect {
+            _ if opening.looks_first() => Obstacle::NotAsked,
+            Connect::Opens => return Comes::Open,
+            Connect::Refuses => Obstacle::Failed(ClientError::PermissionDenied),
+            Connect::Fails => Obstacle::Failed(crate::state::state_tests::transport_err()),
+        };
+        let step = match opening.before_a_look(obstacle) {
+            Ok(obstacle) => opening.after_a_look(obstacle, says.seen()),
+            Err(e) => Step::Fail(e),
+        };
+        return match step {
+            Step::Connect => continue,
+            Step::Run { ask: true } => Comes::Asks,
+            Step::Run { ask: false } => Comes::Waits,
+            Step::Fail(OpenError::NotAdmitted) => Comes::NotAdmitted,
+            Step::Fail(OpenError::Io(_)) => Comes::Io,
+            Step::Fail(OpenError::Unavailable(state)) => {
+                assert_eq!(state, says.seen().state, "{starter:?} {start:?} {connect:?}");
+                Comes::Unavailable
+            }
+            Step::Fail(OpenError::StartRefused) => panic!("nobody was asked for a start"),
+        };
+    }
+}
+
+/// On Windows a connect starts nothing, and on macOS it does.
+#[skuld::test]
+fn what_opening_comes_to_by_the_start_the_service_and_the_connect() {
+    use Comes::{Asks, Io, NotAdmitted, Open, Unavailable as Un, Waits};
+    use Says::*;
+    use Starter::{Connect as MacOs, ServiceManager as Windows};
+    // Per row: for IfStopped, UnderWay and Never each, what comes of a connect that opens, is refused, and fails.
+    #[rustfmt::skip]
+    let table = [
+        (Windows, NotInstalled,     [[Open, Un, Un],             [Open, Un, Un],             [Open, Un, Un]]),
+        (Windows, Stopped,          [[Open, Asks, Asks],         [Open, Un, Un],             [Open, Un, Un]]),
+        (Windows, Starting,         [[Open, Waits, Waits],       [Open, Waits, Waits],       [Open, Un, Un]]),
+        // The start is asked for once it has stopped.
+        (Windows, Stopping,         [[Open, Waits, Waits],       [Open, Un, Un],             [Open, Un, Un]]),
+        (Windows, Running,          [[Open, NotAdmitted, Io],    [Open, NotAdmitted, Io],    [Open, NotAdmitted, Io]]),
+        (Windows, NeedsRepair,      [[Open, Un, Un],             [Open, Un, Un],             [Open, Un, Un]]),
+        (Windows, Disabled,         [[Open, Un, Un],             [Open, Un, Un],             [Open, Un, Un]]),
+        (Windows, DisabledStopping, [[Open, Un, Un],             [Open, Un, Un],             [Open, Un, Un]]),
+        (Windows, BeingChanged,     [[Open, Un, Un],             [Open, Un, Un],             [Open, Un, Un]]),
+        (Windows, Unreadable,       [[Open, Un, Un],             [Open, Un, Un],             [Open, Un, Un]]),
+        // launchd tells of no start and no stop under way.
+        (MacOs,   NotInstalled,     [[Open, NotAdmitted, Un],    [Open, NotAdmitted, Un],    [Open, NotAdmitted, Un]]),
+        (MacOs,   Stopped,          [[Open, NotAdmitted, Un],    [Un, Un, Un],               [Un, Un, Un]]),
+        (MacOs,   Running,          [[Open, NotAdmitted, Io],    [Open, NotAdmitted, Io],    [Open, NotAdmitted, Io]]),
+        (MacOs,   NeedsRepair,      [[Open, NotAdmitted, Un],    [Open, NotAdmitted, Un],    [Open, NotAdmitted, Un]]),
+        (MacOs,   Disabled,         [[Open, NotAdmitted, Un],    [Open, NotAdmitted, Un],    [Open, NotAdmitted, Un]]),
+        (MacOs,   BeingChanged,     [[Open, NotAdmitted, Un],    [Open, NotAdmitted, Un],    [Open, NotAdmitted, Un]]),
+        (MacOs,   Unreadable,       [[Open, NotAdmitted, Un],    [Open, NotAdmitted, Un],    [Un, Un, Un]]),
+    ];
+    let mut wrong = Vec::new();
+    for (starter, says, by_start) in table {
+        for (start, expected) in EVERY_START.into_iter().zip(by_start) {
+            let got = [Connect::Opens, Connect::Refuses, Connect::Fails].map(|it| comes(starter, start, says, it));
+            if got != expected {
+                wrong.push(format!("{starter:?} {says:?} {start:?}: {got:?}, not {expected:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A start that was waited for and failed says nothing of whether the bridge runs by now. So the service manager is asked.
+#[skuld::test]
+async fn after_a_failed_start_the_state_of_the_service_is_what_it_is_then() {
+    let fails = || Err(io::Error::other("the wait broke off"));
+    let gone = ServiceState::Managed(BridgeInstallStatus::Disabled(DisabledBy::Elsewhere));
+    let rows = [
+        (seen(STOPPED), STOPPED),
+        (seen(gone), gone),
+        (running(1), running(1).state),
+        // It may be up at any moment.
+        (pending(Observed::StartPending), ServiceState::Unreadable),
+        (seen(ServiceState::Unreadable), ServiceState::Unreadable),
+    ];
+    for (then, expected) in rows {
+        let before = pending(Observed::StartPending);
+        for table in [
+            managed().look(before).wait(fails).look(then),
+            managed().look(seen(STOPPED)).start(fails).look(then),
+        ] {
+            let end = opened(&free_socket("broke-off"), Start::IfStopped, table).await;
+            assert_eq!(end, End::Unavailable(expected), "{then:?}");
+        }
+    }
+}
+
+/// Nobody was asked for a start, so none was refused.
+#[skuld::test]
+async fn a_wait_that_is_denied_is_no_refused_start() {
+    let table = managed()
+        .look(pending(Observed::StartPending))
+        .wait(|| access_denied(ScmCall::OpenService))
+        .look(pending(Observed::StartPending));
+    let end = opened(&free_socket("wait-denied"), Start::IfStopped, table).await;
+    assert_eq!(end, End::Unavailable(ServiceState::Unreadable));
 }

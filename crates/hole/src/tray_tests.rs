@@ -1105,7 +1105,7 @@ async fn exit_during(request: &str, reply: fn() -> axum::response::Response) -> 
     let exit = async {
         arrived.recv().await.unwrap();
         let let_out = link.asks().begin_exit(|| {}).unwrap();
-        link.stop(&let_out, Start::Never).await.unwrap();
+        crate::exit::stop_connection(&link, &let_out).await.unwrap();
         answer.notify_one();
         link.asks().exit_ended(|| "given up", || "goes").await.0
     };
@@ -1295,9 +1295,10 @@ async fn an_update_is_offered_once_lockdown_is_known_and_other_questions_open_un
     use crate::state::state_tests::poll_once;
     // What the bridge answers, what the person does, and the consent the bridge is then given.
     for (lockdown, confirms, consent) in [
-        (true, true, Some(false)),
-        (false, true, Some(true)),
-        (false, false, None),
+        (StandingCover::Expected, true, Some(false)),
+        (StandingCover::NotExpected, true, Some(true)),
+        (StandingCover::Unknown, true, Some(true)),
+        (StandingCover::NotExpected, false, None),
     ] {
         let questions = Questions::default();
         let (answer, answered) = tokio::sync::oneshot::channel();
@@ -1350,12 +1351,16 @@ async fn an_update_asks_for_consent_unless_the_bridge_expects_a_standing_cover()
             asked_tx.send(expected).unwrap();
             true
         };
-        let consent = offer_update(&Questions::default(), read_standing_cover_expected(&link), ask).await;
+        let consent = offer_update(&Questions::default(), read_standing_cover(&link), ask).await;
         assert_eq!(consent, Some(asks), "{lockdown_enabled} {standing_cover_expected}");
-        assert_eq!(asked.iter().collect::<Vec<_>>(), [!asks]);
+        let cover = match standing_cover_expected {
+            true => StandingCover::Expected,
+            false => StandingCover::NotExpected,
+        };
+        assert_eq!(asked.iter().collect::<Vec<_>>(), [cover]);
 
         // An install with no consent from an earlier dialog.
-        let decision = hole::update::tray_consent_decision(read_standing_cover_expected(&link).await);
+        let decision = hole::update::tray_consent_decision(read_standing_cover(&link).await);
         let expected = match asks {
             true => hole::update::TrayConsent::AskUser,
             false => hole::update::TrayConsent::Proceed { consent: false },
@@ -1383,13 +1388,42 @@ async fn an_update_asks_for_consent_when_the_bridge_does_not_say_what_it_expects
             asked_tx.send(expected).unwrap();
             true
         };
-        let consent = offer_update(&Questions::default(), read_standing_cover_expected(&link), ask).await;
+        let consent = offer_update(&Questions::default(), read_standing_cover(&link), ask).await;
         assert_eq!(consent, Some(true));
-        assert_eq!(asked.iter().collect::<Vec<_>>(), [false]);
+        assert_eq!(asked.iter().collect::<Vec<_>>(), [StandingCover::Unknown]);
 
-        let decision = hole::update::tray_consent_decision(read_standing_cover_expected(&link).await);
+        let decision = hole::update::tray_consent_decision(read_standing_cover(&link).await);
         assert_eq!(decision, hole::update::TrayConsent::AskUser);
     }
+}
+
+/// Somebody is waiting for the dialog, and the update starts the service in any case.
+#[skuld::test]
+async fn an_update_dialog_starts_a_stopped_service_to_learn_of_the_cover() {
+    use crate::bridge_connection::bridge_connection_tests::{at, seen, Table};
+    use crate::bridge_connection::Starter;
+    use crate::state::state_tests::{serve_router, status_response, test_link_to, test_socket_path};
+    use axum::{routing::get, Json, Router};
+    let path = test_socket_path("consent-stopped");
+    let status = hole_common::protocol::StatusResponse {
+        standing_cover_expected: true,
+        ..status_response(ConnectionState::Stopped)
+    };
+    let bridge = Router::new().route(
+        hole_common::protocol::ROUTE_STATUS,
+        get(move || std::future::ready(Json(status.clone()))),
+    );
+    let (runtime, socket) = (tokio::runtime::Handle::current(), path.clone());
+    let stopped = crate::bridge_state::ServiceState::Managed(crate::setup::BridgeInstallStatus::Installed);
+    let service = Table::of(Starter::ServiceManager).look(seen(stopped)).start(move || {
+        runtime.block_on(serve_router(&socket, bridge));
+        Ok(())
+    });
+    let link = test_link_to(at(path, service.source()));
+
+    assert_eq!(read_standing_cover(&link).await, StandingCover::Expected);
+
+    service.assert_used();
 }
 
 /// An Unblock clicked after Connect ends the Connect that has not gone out, as Cancel does.

@@ -204,38 +204,40 @@ pub fn start_via_notify<A: ScmActor>(a: &mut A) -> std::io::Result<()> {
     }
 }
 
-/// What a wait for RUNNING does about a service that is STOPPED.
+/// How [`run_via_notify`] gets to a service that runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnStopped {
-    /// Ask for a start.
+    /// Ask for a start now. If somebody else has started the service, this asks for nothing and waits for nothing.
     Start,
-    /// Ask for nothing: the wait is over.
+    /// Ask for nothing: wait until the start or the stop that is under way is over.
     Return,
 }
 
-/// Returns once the service is RUNNING. A start or a stop that is under way is waited out first, and only then is a
-/// STOPPED service started, if `on_stopped` says so. Else this returns once it is STOPPED.
+/// Returns once the service is RUNNING, or has changed without this caller: it is to be looked at again then. A start that
+/// fails is an error.
 ///
-/// A start that fails is an error, one that another caller made excepted: the service is waited for again.
+/// A start is asked for only at the call and never after a wait, so a caller that gives up before the call has asked for
+/// none.
 pub fn run_via_notify<A: ScmActor>(a: &mut A, on_stopped: OnStopped) -> std::io::Result<()> {
+    match on_stopped {
+        OnStopped::Start => match start_via_notify(a) {
+            Err(e) if call_error::is_already_running(&e) => Ok(()),
+            ended => ended,
+        },
+        OnStopped::Return => wait_out_pending(a),
+    }
+}
+
+/// Returns once the service is RUNNING or STOPPED.
+fn wait_out_pending<A: ScmActor>(a: &mut A) -> std::io::Result<()> {
+    // The first arm reports the state that the service is in.
+    a.arm(WantState::Stopped, None)?;
     loop {
-        // The first arm reports the state that the service is in.
-        a.arm(WantState::Stopped, None)?;
-        loop {
-            match a.wait_callback()? {
-                Observed::Running => return Ok(()),
-                Observed::Stopped => break,
-                pending @ Observed::StartPending => a.arm(WantState::Stopped, Some(pending))?,
-                pending @ Observed::StopPending => a.arm(WantState::Stopped, Some(pending))?,
-            }
-        }
-        match on_stopped {
-            OnStopped::Return => return Ok(()),
-            OnStopped::Start => {}
-        }
-        match start_via_notify(a) {
-            Err(e) if call_error::is_already_running(&e) => {}
-            ended => return ended,
+        match a.wait_callback()? {
+            Observed::Running => return Ok(()),
+            Observed::Stopped => return Ok(()),
+            pending @ Observed::StartPending => a.arm(WantState::Stopped, Some(pending))?,
+            pending @ Observed::StopPending => a.arm(WantState::Stopped, Some(pending))?,
         }
     }
 }

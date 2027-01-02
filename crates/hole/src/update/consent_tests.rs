@@ -3,28 +3,59 @@ use crate::update::{UpdateInfo, Withdrawal};
 
 #[skuld::test]
 fn tray_consent_gates_on_lockdown() {
-    assert_eq!(tray_consent_decision(true), TrayConsent::Proceed { consent: false });
-    assert_eq!(tray_consent_decision(false), TrayConsent::AskUser);
+    assert_eq!(
+        tray_consent_decision(StandingCover::Expected),
+        TrayConsent::Proceed { consent: false }
+    );
+    assert_eq!(tray_consent_decision(StandingCover::NotExpected), TrayConsent::AskUser);
+    assert_eq!(tray_consent_decision(StandingCover::Unknown), TrayConsent::AskUser);
 }
 
 #[skuld::test]
 fn check_update_consent_polarity() {
-    assert!(check_update_consent(false), "lockdown off ⇒ Install grants consent");
-    assert!(!check_update_consent(true), "lockdown on ⇒ consent moot (false)");
+    assert!(
+        check_update_consent(StandingCover::NotExpected),
+        "lockdown off ⇒ Install grants consent"
+    );
+    assert!(
+        check_update_consent(StandingCover::Unknown),
+        "disclosed, so Install grants consent"
+    );
+    assert!(
+        !check_update_consent(StandingCover::Expected),
+        "lockdown on ⇒ consent moot (false)"
+    );
 }
 
 #[skuld::test]
 fn check_update_dialog_body_discloses_leak_only_when_lockdown_off() {
-    let off = check_update_dialog_body("1.2.3", false, None);
+    let off = check_update_dialog_body("1.2.3", StandingCover::NotExpected, None);
     assert!(
         off.contains("1.2.3") && off.contains(CHECK_LEAK_DISCLOSURE),
         "off must disclose the leak"
     );
-    let on = check_update_dialog_body("1.2.3", true, None);
+    let on = check_update_dialog_body("1.2.3", StandingCover::Expected, None);
     assert!(
         on.contains("1.2.3") && !on.contains(CHECK_LEAK_DISCLOSURE),
         "on must not disclose a leak"
     );
+}
+
+/// That nobody knows is not that there is no cover.
+#[skuld::test]
+fn both_update_dialogs_say_that_hole_could_not_find_out_about_the_cover() {
+    let unknown = "could not find out whether Lockdown blocks your traffic meanwhile";
+    for (cover, says) in [
+        (StandingCover::Expected, false),
+        (StandingCover::NotExpected, false),
+        (StandingCover::Unknown, true),
+    ] {
+        let offer = check_update_dialog_body("1.2.3", cover, None);
+        assert_eq!(offer.contains(unknown), says, "{cover:?}: {offer}");
+    }
+    assert!(!consent_dialog_body(StandingCover::NotExpected).contains(unknown));
+    let consent = consent_dialog_body(StandingCover::Unknown);
+    assert!(consent.contains(unknown), "{consent}");
 }
 
 #[skuld::test]
@@ -46,7 +77,9 @@ fn check_leak_disclosure_names_the_leak() {
 fn no_text_about_the_leak_says_that_turning_lockdown_on_prevents_it() {
     for text in [
         CONSENT_DIALOG_BODY,
+        consent_dialog_body(StandingCover::Unknown),
         CHECK_LEAK_DISCLOSURE,
+        &check_update_dialog_body("1.2.3", StandingCover::Unknown, None),
         CONSENT_CLI_PROMPT,
         CONSENT_CLI_REFUSAL,
     ] {
@@ -98,11 +131,26 @@ fn build_apply_update_maps_every_field() {
 #[skuld::test]
 fn cli_consent_decision_carries_the_consent_value() {
     use CliConsent::*;
-    assert_eq!(cli_consent_decision(true, false, false), Proceed { consent: false });
-    assert_eq!(cli_consent_decision(true, true, true), Proceed { consent: false });
-    assert_eq!(cli_consent_decision(false, true, false), Proceed { consent: true });
-    assert_eq!(cli_consent_decision(false, false, true), Prompt);
-    assert_eq!(cli_consent_decision(false, false, false), Refuse);
+    assert_eq!(
+        cli_consent_decision(StandingCover::Expected, false, false),
+        Proceed { consent: false }
+    );
+    assert_eq!(
+        cli_consent_decision(StandingCover::Expected, true, true),
+        Proceed { consent: false }
+    );
+    assert_eq!(
+        cli_consent_decision(StandingCover::NotExpected, true, false),
+        Proceed { consent: true }
+    );
+    assert_eq!(cli_consent_decision(StandingCover::NotExpected, false, true), Prompt);
+    assert_eq!(cli_consent_decision(StandingCover::NotExpected, false, false), Refuse);
+    assert_eq!(
+        cli_consent_decision(StandingCover::Unknown, true, false),
+        Proceed { consent: true }
+    );
+    assert_eq!(cli_consent_decision(StandingCover::Unknown, false, true), Prompt);
+    assert_eq!(cli_consent_decision(StandingCover::Unknown, false, false), Refuse);
 }
 
 #[skuld::test]
@@ -171,17 +219,17 @@ fn the_withdrawn_dialog_names_the_version_and_the_reason() {
 #[skuld::test]
 fn the_update_dialog_names_a_withdrawn_running_version() {
     assert_eq!(
-        check_update_dialog_body("0.8.0", true, Some(&withdrawal())),
+        check_update_dialog_body("0.8.0", StandingCover::Expected, Some(&withdrawal())),
         "Hole 0.7.0 was withdrawn.\n\nUninstalling from Settings fails and rolls back.\n\nVersion 0.8.0 is available.\n\nWould you like to install it now?"
     );
-    let off = check_update_dialog_body("0.8.0", false, Some(&withdrawal()));
+    let off = check_update_dialog_body("0.8.0", StandingCover::NotExpected, Some(&withdrawal()));
     assert!(
         off.starts_with("Hole 0.7.0 was withdrawn.\n\nUninstalling from Settings fails and rolls back.\n\n")
             && off.contains(CHECK_LEAK_DISCLOSURE),
         "{off}"
     );
     assert_eq!(
-        check_update_dialog_body("0.8.0", true, None),
+        check_update_dialog_body("0.8.0", StandingCover::Expected, None),
         "Version 0.8.0 is available.\n\nWould you like to install it now?"
     );
 }

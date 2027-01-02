@@ -1753,6 +1753,12 @@ fn grant_access_takes_the_bridges_answer_to_a_refresh_as_its_own() {
         super::RefreshBridgeAccessOutcome::NoBridge,
         "it reads the group when it starts"
     );
+    let unknown = || ClientError::Unavailable(ServiceState::Unreadable);
+    assert_eq!(
+        outcome(Err(unknown())),
+        super::RefreshBridgeAccessOutcome::Failed(unknown().to_string()),
+        "a bridge may run that has not read the group again"
+    );
     assert_eq!(
         outcome(Err(ClientError::PermissionDenied)),
         super::RefreshBridgeAccessOutcome::Failed(ClientError::PermissionDenied.to_string())

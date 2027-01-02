@@ -296,6 +296,21 @@ impl ServiceState {
         }
     }
 
+    /// Whether no bridge runs, if none could be reached either.
+    pub fn is_without_a_bridge(self) -> bool {
+        use BridgeInstallStatus as S;
+        match self {
+            ServiceState::Managed(S::NotInstalled) => true,
+            ServiceState::Managed(S::Installed) => true,
+            ServiceState::Managed(S::Disabled(DisabledBy::InterruptedChange)) => true,
+            ServiceState::Managed(S::Disabled(DisabledBy::Elsewhere)) => true,
+            ServiceState::Managed(S::ChangeInProgress) => true,
+            ServiceState::Managed(S::Running) => false,
+            ServiceState::Unmanaged => false,
+            ServiceState::Unreadable => false,
+        }
+    }
+
     /// Why a request did not reach the bridge, as a clause without its full stop.
     pub fn unavailable_text(self) -> &'static str {
         use BridgeInstallStatus as S;

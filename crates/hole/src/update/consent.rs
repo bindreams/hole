@@ -10,8 +10,30 @@ use super::check::UpdateCheck;
 use super::withdrawals::Withdrawal;
 
 pub const CONSENT_DIALOG_TITLE: &str = "Install Update";
-pub const CONSENT_DIALOG_BODY: &str = "Installing this update restarts the VPN.\n\nYour internet traffic briefly goes out unencrypted while the VPN restarts, unless Lockdown blocks it.\n\nInstall this update?";
+const CONSENT_DIALOG_BODY: &str = "Installing this update restarts the VPN.\n\nYour internet traffic briefly goes out unencrypted while the VPN restarts, unless Lockdown blocks it.\n\nInstall this update?";
+/// For [`StandingCover::Unknown`].
+const CONSENT_DIALOG_BODY_UNKNOWN: &str = "Installing this update restarts the VPN.\n\nHole could not find out whether Lockdown blocks your traffic meanwhile. Your internet traffic briefly goes out unencrypted while the VPN restarts, unless Lockdown blocks it.\n\nInstall this update?";
 pub const CONSENT_LOCKDOWN_RACED_OFF: &str = "Lockdown changed during the update. Please try installing again.";
+
+/// Whether the bridge expects a cover that blocks the network during its restart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandingCover {
+    Expected,
+    NotExpected,
+    /// The bridge did not say.
+    Unknown,
+}
+
+impl StandingCover {
+    /// Whether an update goes on only if the person agrees to it: unless the cover is known to be there.
+    fn needs_consent(self) -> bool {
+        match self {
+            Self::Expected => false,
+            Self::NotExpected => true,
+            Self::Unknown => true,
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum TrayConsent {
@@ -19,36 +41,47 @@ pub enum TrayConsent {
     AskUser,
 }
 
-pub fn tray_consent_decision(standing_cover_expected: bool) -> TrayConsent {
-    if standing_cover_expected {
-        TrayConsent::Proceed { consent: false }
-    } else {
-        TrayConsent::AskUser
+pub fn tray_consent_decision(cover: StandingCover) -> TrayConsent {
+    match cover.needs_consent() {
+        true => TrayConsent::AskUser,
+        false => TrayConsent::Proceed { consent: false },
     }
 }
 
-/// `consent` to send when the user installs from the check dialog: with no standing cover expected the merged dialog
+/// `consent` to send when the user installs from the check dialog: unless a standing cover is expected the merged dialog
 /// disclosed the leak (true); with one it is moot (false).
-pub fn check_update_consent(standing_cover_expected: bool) -> bool {
-    !standing_cover_expected
+pub fn check_update_consent(cover: StandingCover) -> bool {
+    cover.needs_consent()
+}
+
+/// Body of the dialog that asks for consent to an update that the person has chosen already.
+pub fn consent_dialog_body(cover: StandingCover) -> &'static str {
+    match cover {
+        StandingCover::Expected => CONSENT_DIALOG_BODY,
+        StandingCover::NotExpected => CONSENT_DIALOG_BODY,
+        StandingCover::Unknown => CONSENT_DIALOG_BODY_UNKNOWN,
+    }
 }
 
 /// The leak disclosure in the check dialog when no standing cover is expected.
 const CHECK_LEAK_DISCLOSURE: &str =
     "Installing it restarts the VPN. Your traffic briefly goes out unencrypted while the VPN restarts, unless Lockdown blocks it.";
 
-/// Body for the tray "Check for Updates" dialog; with no standing cover expected it folds
+/// The same for [`StandingCover::Unknown`].
+const CHECK_LEAK_DISCLOSURE_UNKNOWN: &str =
+    "Installing it restarts the VPN. Hole could not find out whether Lockdown blocks your traffic meanwhile. Your traffic briefly goes out unencrypted while the VPN restarts, unless Lockdown blocks it.";
+
+/// Body for the tray "Check for Updates" dialog; unless a standing cover is expected it folds
 /// in the leak disclosure so that path needs only one dialog. When the running version is withdrawn, the
 /// body starts with the sentence the withdrawn-version dialog uses.
-pub fn check_update_dialog_body(
-    version: &str,
-    standing_cover_expected: bool,
-    running_withdrawn: Option<&Withdrawal>,
-) -> String {
-    let offer = if standing_cover_expected {
-        format!("Version {version} is available.\n\nWould you like to install it now?")
-    } else {
-        format!("Version {version} is available.\n\n{CHECK_LEAK_DISCLOSURE}\n\nInstall it now?")
+pub fn check_update_dialog_body(version: &str, cover: StandingCover, running_withdrawn: Option<&Withdrawal>) -> String {
+    let disclosing = |text| format!("Version {version} is available.\n\n{text}\n\nInstall it now?");
+    let offer = match cover {
+        StandingCover::Expected => {
+            format!("Version {version} is available.\n\nWould you like to install it now?")
+        }
+        StandingCover::NotExpected => disclosing(CHECK_LEAK_DISCLOSURE),
+        StandingCover::Unknown => disclosing(CHECK_LEAK_DISCLOSURE_UNKNOWN),
     };
     match running_withdrawn {
         Some(withdrawal) => format!("{}\n\n{offer}", withdrawn_dialog_body(withdrawal)),
@@ -173,8 +206,8 @@ pub enum CliConsent {
     Refuse,
 }
 
-pub fn cli_consent_decision(standing_cover_expected: bool, yes: bool, interactive: bool) -> CliConsent {
-    if standing_cover_expected {
+pub fn cli_consent_decision(cover: StandingCover, yes: bool, interactive: bool) -> CliConsent {
+    if !cover.needs_consent() {
         return CliConsent::Proceed { consent: false };
     }
     if yes {

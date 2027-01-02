@@ -219,7 +219,7 @@ pub(super) fn click(app: &Rc<App>, click: Click) -> JoinHandle<String> {
             let let_out = asks.begin_exit(|| {}).unwrap();
             spawn_local(async move {
                 assert!(
-                    app.link.stop(&let_out, Start::Never).await.is_err(),
+                    crate::exit::stop_connection(&app.link, &let_out).await.is_err(),
                     "the bridge admits nobody"
                 );
                 let mut ended = Box::pin(asks.exit_ended(|| "given up", || "goes"));

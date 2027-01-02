@@ -70,9 +70,10 @@ pub(crate) fn begin(app: &AppHandle) {
     });
 }
 
-/// The Stop of an Exit. It starts no service: one that does not run has no connection to end.
+/// The Stop of an Exit. It asks for no start of the service, and waits for one that is under way: the bridge may be about to
+/// make the connection of the system startup.
 pub(crate) async fn stop_connection(link: &BridgeLink, let_out: &[AttemptId]) -> Result<BridgeResponse, ClientError> {
-    link.stop(let_out, Start::Never).await
+    link.stop(let_out, Start::UnderWay).await
 }
 
 /// The rest of an Exit that has begun: `stop`, and the end of everything it waits for.

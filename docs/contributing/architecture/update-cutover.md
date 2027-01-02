@@ -24,7 +24,8 @@ steps in order:
 1. **Check consent.** An update for which the bridge expects no standing cover requires `consent: true` in the request
    (`consent_gate`): the gap between the old bridge stopping and the new one starting can leak, and the app asks the user
    first. The status reports the gate's own answer as `standing_cover_expected`, and the app and `hole upgrade` ask by it,
-   not by the Lockdown state they show. What a standing cover changes about that gap is on
+   not by the Lockdown state they show. Both start a stopped service for that. If they get no answer, they ask for consent
+   too, and the app's dialog says that it could not find out. What a standing cover changes about that gap is on
    [the kill switch page](kill-switch.md#transitions).
 1. **On macOS, validate the swap target** before anything is claimed: the `.app` path the app supplies must be a genuine
    `com.hole.app` bundle on a volume that can swap atomically. A bad target is a clean 400.

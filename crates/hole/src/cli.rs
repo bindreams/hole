@@ -970,8 +970,7 @@ fn handle_upgrade(yes: bool) -> i32 {
 /// Whether `hole upgrade` goes on, asks or refuses, by what the `bridge` says now.
 fn upgrade_consent_decision(bridge: &Endpoint, yes: bool, interactive: bool) -> hole::update::CliConsent {
     let status = send_bridge_request_inner_at(hole_common::protocol::BridgeRequest::Status, bridge, Start::IfStopped).0;
-    let standing_cover_expected = crate::state::standing_cover_expected(&status);
-    hole::update::cli_consent_decision(standing_cover_expected, yes, interactive)
+    hole::update::cli_consent_decision(crate::state::standing_cover(&status), yes, interactive)
 }
 
 /// Whether a start takes a folder that is not right: the service unless it was told not to, a bridge that a person runs
@@ -1473,9 +1472,9 @@ fn grant_access_at(
 enum RefreshBridgeAccessOutcome {
     /// The bridge answered: it has set its socket's access list from the group.
     Refreshed,
-    /// Nothing listens on the socket.
+    /// No bridge runs.
     NoBridge,
-    /// A bridge is there and the list was not set; the text says why.
+    /// A bridge runs, or may, and the list was not set; the text says why.
     Failed(String),
 }
 
@@ -1506,7 +1505,7 @@ fn refresh_bridge_access_outcome(
         Ok(BridgeResponse::Ack) => RefreshBridgeAccessOutcome::Refreshed,
         Ok(BridgeResponse::Error { message }) => RefreshBridgeAccessOutcome::Failed(format!("bridge error: {message}")),
         Ok(other) => unreachable!("the client answers a refresh request with Ack or Error, not {other:?}"),
-        Err(ClientError::Unavailable(_)) => RefreshBridgeAccessOutcome::NoBridge,
+        Err(e) if e.is_without_a_service() => RefreshBridgeAccessOutcome::NoBridge,
         // Refused: nothing listens, or the name was left by a dead bridge; the next start reads the group. A live bridge
         // with a full queue of unaccepted connections may refuse too; that takes 128 clients connecting at once, which
         // this command does not guard against.

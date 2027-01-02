@@ -6,6 +6,7 @@ use crate::bridge_connection::{ask_off_thread, Endpoint, Obstacle, Opening, Star
 use crate::bridge_state::{BridgeState, NoAnswer, ServiceState};
 use crate::lockdown_setting::{ChangeEnd, LockdownSetting};
 use crate::questions::Questions;
+use hole::update::StandingCover;
 use hole::user_store::UserStore;
 use hole_bridge::public_status::{PublicBlock, PublicStatus, Publication};
 use hole_common::attempt_id::AttemptId;
@@ -781,6 +782,16 @@ impl BridgeLink {
         self.conclude(exchanged).await
     }
 
+    /// Ask for the Status that a question to the person depends on. It starts a stopped service, as the Status of the
+    /// [poll](poll_status) does not.
+    pub async fn status_for_a_question(&self) -> Result<BridgeResponse, ClientError> {
+        let status = PlainRequest::Status;
+        let exchanged = self
+            .exchange(status.connection(), status.into(), Start::IfStopped, None)
+            .await;
+        self.conclude(exchanged).await
+    }
+
     /// Send what the person asked for, over a connection of its own, once the [earlier requests](Asked::earlier_over) it
     /// waits for are over. Fails with [`ClientError::WithdrawnUnsent`] as soon as they take the request back, unless it has
     /// been let out.
@@ -820,7 +831,8 @@ impl BridgeLink {
     }
 
     /// [`exchange`](Self::exchange), which runs `meanwhile` while the bridge leaves it waiting, and not while the service
-    /// manager does.
+    /// manager does. A request that the person takes back during that wait ends with it, whatever becomes of a start, and
+    /// asks for none from then on.
     async fn exchange_noticing<F: Future<Output = ()>>(
         &self,
         connection: ConnectionKind,
@@ -844,7 +856,19 @@ impl BridgeLink {
                 (start, Ok(result)) => break (start, result),
                 (start, Err(obstacle)) => (start, obstacle),
             };
-            if let Err(e) = opening.settle(obstacle).await {
+            let settled = match asked.as_deref() {
+                None => opening.settle(obstacle).await,
+                // A start may take long, and whoever took the request back is not to wait for it.
+                Some(asked) => tokio::select! {
+                    biased;
+                    () = asked.withdrawn() => Ok(()),
+                    settled = opening.settle(obstacle) => settled,
+                },
+            };
+            if asked.as_deref().is_some_and(Asked::is_withdrawn) {
+                break (start, Err(ClientError::WithdrawnUnsent));
+            }
+            if let Err(e) = settled {
                 let e = ClientError::from(e);
                 warn!(error = &e as &dyn std::error::Error, "failed to connect to bridge");
                 break (start, Err(e));
@@ -2372,24 +2396,27 @@ pub(crate) fn observed_error(result: &Result<BridgeResponse, ClientError>) -> Op
 }
 
 /// Whether the bridge expects a standing cover, going by `status`, its answer to a Status: what its `consent_gate` for an
-/// update goes by. Any other answer is logged and reads as `false`, so the person is asked for consent. The gate's 403 is
-/// the authority.
-pub fn standing_cover_expected(status: &Result<BridgeResponse, ClientError>) -> bool {
+/// update goes by. Any other answer is logged. The gate's 403 is the authority.
+pub fn standing_cover(status: &Result<BridgeResponse, ClientError>) -> StandingCover {
     match status {
         Ok(BridgeResponse::Status {
-            standing_cover_expected,
+            standing_cover_expected: true,
             ..
-        }) => *standing_cover_expected,
+        }) => StandingCover::Expected,
+        Ok(BridgeResponse::Status {
+            standing_cover_expected: false,
+            ..
+        }) => StandingCover::NotExpected,
         Ok(other) => {
-            warn!("consent gate: Status returned an unexpected reply ({other:?}); assuming no standing cover");
-            false
+            warn!("consent gate: Status returned an unexpected reply ({other:?}); the standing cover is unknown");
+            StandingCover::Unknown
         }
         Err(e) => {
             warn!(
                 error = e as &dyn std::error::Error,
-                "consent gate: Status read failed; assuming no standing cover"
+                "consent gate: Status read failed; the standing cover is unknown"
             );
-            false
+            StandingCover::Unknown
         }
     }
 }

@@ -65,16 +65,17 @@ no claim runs; the app handles the `Reopen` run event instead and reveals the da
 The app and the `hole` commands reach the bridge through one function, `Endpoint::open`
 ({src}`crates/hole/src/bridge_connection.rs`). A connection that fails says little by itself: the socket's file outlives the
 service, and the file of a stopped bridge can refuse an account that a running one admits. On Windows `open` therefore
-connects first, and asks the service manager what a failure means. Its caller says whether a stopped service is started
-(`Start`):
+connects first, and asks the service manager what a failure means. Its caller says what to do about a service that does not
+run (`Start`):
 
-| The service, after a failed connect      | `Start::IfStopped`                                        | `Start::Never`                  |
-| ---------------------------------------- | --------------------------------------------------------- | ------------------------------- |
-| stopped                                  | starts it, and connects again                             | fails: the service does not run |
-| stopping                                 | waits until it has stopped, starts it, and connects again | fails: the service does not run |
-| starting                                 | waits for that start, asks for none, and connects again   | fails: the service does not run |
-| running                                  | looks again (below)                                       | looks again (below)             |
-| disabled, being changed or not installed | fails: the service does not run                           | fails: the service does not run |
+| The service, after a failed connect      | `Start::IfStopped`                                        | `Start::UnderWay`                                       | `Start::Never`                  |
+| ---------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------- | ------------------------------- |
+| stopped                                  | starts it, and connects again                             | fails: the service does not run                         | fails: the service does not run |
+| stopping                                 | waits until it has stopped, starts it, and connects again | fails: the service does not run                         | fails: the service does not run |
+| starting                                 | waits for that start, asks for none, and connects again   | waits for that start, asks for none, and connects again | fails: the service does not run |
+| running                                  | looks again (below)                                       | looks again (below)                                     | looks again (below)             |
+| disabled, being changed or not installed | fails: the service does not run                           | fails: the service does not run                         | fails: the service does not run |
+| cannot be read                           | fails: that is not known                                  | fails: that is not known                                | fails: that is not known        |
 
 A bridge settles its socket's access list before its service is running. So a refusal counts as "this account is not
 admitted" once it fell between two looks that found the same process running. If the process changed in between, `open`
@@ -82,18 +83,28 @@ goes round again. Only such a refusal makes the app ask for an administrator. Ev
 answer and has no time limit.
 
 The app's `BridgeLink` takes the steps of `open` one by one (`Opening`). It lets go of the connection that its requests share
-while the service manager is asked, and that time does not count as a silence of the bridge.
+while the service manager is asked, and that time does not count as a silence of the bridge. A Connect or a change of
+Lockdown that the person takes back meanwhile ends at once as taken back, however the start goes on, and asks for no start
+after that.
 
 Members of the `hole` group [may start the service](overview.md). For an account that may not, `open` fails with an error of its
 own (`OpenError::StartRefused`).
 
 - **`IfStopped`** goes with what a person waits for: a Connect, a Disconnect, an Unblock, a change of Lockdown or of the
-  settings, a server test, an update, and each `hole` command that sends a request.
-- **`Never`** goes with what the app sends by itself: the Status, the metrics, the diagnostics and the settings it reads, the
-  Stop of an Exit, and what the elevated helper sends. `hole bridge grant-access` starts no service either.
+  settings, a server test, an update, the Status that the question about an update depends on, and each `hole` command that
+  sends a request.
+- **`UnderWay`** goes with the Stop of an Exit. An Exit starts nothing, but a bridge that is starting may be about to make the
+  connection of the system startup.
+- **`Never`** goes with what the app sends by itself: the Status of its poll, the metrics, the diagnostics and the settings it
+  reads, and with what the elevated helper sends. `hole bridge grant-access` starts no service either.
 
 On macOS launchd holds the socket, and a connect to it starts the service. `IfStopped` only connects, and a refusal is the
-bridge's. `Never` asks launchd first and does not connect to a service that is stopped.
+bridge's. `UnderWay` and `Never` look at the service first and do not connect if it is stopped. If its state cannot be read,
+`Never` does not connect either, since that could bring back a bridge that somebody has ended, and the app shows **Bridge not
+responding**. `UnderWay` does connect: an Exit leaves no tunnel up because of a failed look.
+
+A service whose state cannot be read is never taken for one that does not run: a Disconnect then does not end as done without
+the bridge, and `grant-access` reports that the bridge did not read the group again.
 
 A bridge named by `HOLE_BRIDGE_SOCKET` is no service: `open` connects to it once, and starts nothing.
 

@@ -590,6 +590,14 @@ async fn a_disconnect_without_the_bridge_is_done_if_all_it_took_back_was_still_i
     // (the answer, whether the Stop did not get to the bridge, whether that was because none runs)
     let answers = [
         (Err(ClientError::Unavailable(stopped)), true, true),
+        (Err(ClientError::Unavailable(ServiceState::Unreadable)), true, false),
+        (
+            Err(ClientError::Unavailable(ServiceState::Managed(
+                BridgeInstallStatus::Running,
+            ))),
+            true,
+            false,
+        ),
         (Err(ClientError::StartRefused), true, true),
         (Err(ClientError::PermissionDenied), true, false),
         (Err(connection), true, false),

@@ -496,7 +496,7 @@ fn unblock(link: &BridgeLink) -> impl std::future::Future<Output = Result<Bridge
 fn exit(link: &BridgeLink) -> impl std::future::Future<Output = Result<BridgeResponse, ClientError>> + '_ {
     let let_out = link.asks().begin_exit(|| {}).expect("no exit is under way");
     async move {
-        let answer = link.stop(&let_out, Start::Never).await;
+        let answer = link.stop(&let_out, Start::UnderWay).await;
         let _ = link.asks().exit_ended(|| panic!("given up"), || ()).await;
         answer
     }
@@ -3572,17 +3572,17 @@ fn what_a_status_says_of_lockdown_is_read_from_a_status_alone() {
     };
     let read = |answer| {
         let mut expected = None;
-        let log = garter::tracing_test::captured(|| expected = Some(super::standing_cover_expected(&answer)));
+        let log = garter::tracing_test::captured(|| expected = Some(super::standing_cover(&answer)));
         (expected.unwrap(), log)
     };
-    assert_eq!(read(status(true)), (true, String::new()));
-    assert_eq!(read(status(false)), (false, String::new()));
+    assert_eq!(read(status(true)), (StandingCover::Expected, String::new()));
+    assert_eq!(read(status(false)), (StandingCover::NotExpected, String::new()));
     for unread in [Ok(BridgeResponse::Ack), Err(ClientError::PermissionDenied)] {
         let what = format!("{unread:?}");
         let (expected, log) = read(unread);
-        assert!(!expected, "{what}");
+        assert_eq!(expected, StandingCover::Unknown, "{what}");
         assert!(
-            log.contains("WARN") && log.contains("assuming no standing cover"),
+            log.contains("WARN") && log.contains("the standing cover is unknown"),
             "{what}: {log}"
         );
     }

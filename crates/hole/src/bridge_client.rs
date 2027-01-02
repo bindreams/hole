@@ -27,7 +27,7 @@ const MAX_RESPONSE_SIZE: usize = 1024 * 1024;
 pub enum ClientError {
     #[error("permission denied: insufficient privileges to connect to the Hole bridge")]
     PermissionDenied,
-    /// The service does not run. Nothing was sent.
+    /// The service does not run, as far as this state of it says. Nothing was sent.
     #[error("{}", .0.unavailable_text())]
     Unavailable(ServiceState),
     /// The service does not run, and this account may not start it. Nothing was sent.
@@ -109,11 +109,11 @@ impl ClientError {
         }
     }
 
-    /// Whether no bridge was there to send the request to.
+    /// Whether it is known that no bridge was there to send the request to.
     pub fn is_without_a_service(&self) -> bool {
         match self {
             Self::PermissionDenied => false,
-            Self::Unavailable(_) => true,
+            Self::Unavailable(state) => state.is_without_a_bridge(),
             Self::StartRefused => true,
             Self::Connection(_) => false,
             Self::NotSent(_) => false,

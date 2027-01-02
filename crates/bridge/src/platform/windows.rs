@@ -1062,7 +1062,7 @@ pub fn service_activity() -> std::io::Result<Option<(Observed, Option<u32>)>> {
 /// Whether a connect to the bridge's socket starts the service.
 pub const A_CONNECT_STARTS_THE_SERVICE: bool = false;
 
-/// Returns once the service is RUNNING, or STOPPED if it is not to be started: see [`run_via_notify`].
+/// [`run_via_notify`] for the installed service.
 pub fn await_running(on_stopped: OnStopped) -> std::io::Result<()> {
     let mut scm = match on_stopped {
         OnStopped::Start => SystemScmActor::open(SERVICE_NAME),

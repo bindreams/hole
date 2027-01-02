@@ -281,42 +281,7 @@ fn run_over(
 #[skuld::test]
 fn a_wait_for_running_asks_for_no_start() {
     use Observed::*;
-    for on_stopped in [OnStopped::Start, OnStopped::Return] {
-        let (ended, steps) = run_over(on_stopped, vec![StartPending, Running], vec![]);
-
-        ended.unwrap();
-        assert_eq!(
-            steps,
-            [
-                "arm_stopped",
-                "wait",
-                "got_start_pending",
-                "arm_stopped_except_start_pending",
-                "wait",
-                "got_running",
-            ]
-        );
-    }
-}
-
-/// Whoever waits looks at the service again then.
-#[skuld::test]
-fn a_wait_without_a_start_is_over_when_the_start_under_way_fails() {
-    use Observed::*;
-    let (ended, steps) = run_over(OnStopped::Return, vec![StartPending, Stopped], vec![]);
-
-    ended.unwrap();
-    assert!(!steps.contains(&"start"), "{steps:?}");
-}
-
-#[skuld::test]
-fn a_start_of_a_service_that_stops_comes_after_the_stop() {
-    use Observed::*;
-    let (ended, steps) = run_over(
-        OnStopped::Start,
-        vec![StopPending, Stopped, StartPending, Running],
-        vec![],
-    );
+    let (ended, steps) = run_over(OnStopped::Return, vec![StartPending, Running], vec![]);
 
     ended.unwrap();
     assert_eq!(
@@ -324,41 +289,52 @@ fn a_start_of_a_service_that_stops_comes_after_the_stop() {
         [
             "arm_stopped",
             "wait",
-            "got_stop_pending",
-            "arm_stopped_except_stop_pending",
-            "wait",
-            "got_stopped",
-            "arm_running",
-            "start",
-            "wait",
             "got_start_pending",
-            "arm_running_except_start_pending",
+            "arm_stopped_except_start_pending",
             "wait",
             "got_running",
         ]
     );
 }
 
-/// Another start came first. What became of it is waited for, and a service that it left stopped is started.
+/// Whoever waits looks at the service again then.
 #[skuld::test]
-fn a_start_that_comes_second_waits_for_the_first() {
+fn a_wait_without_a_start_is_over_once_the_service_has_stopped() {
     use Observed::*;
+    for pending in [StartPending, StopPending] {
+        let (ended, steps) = run_over(OnStopped::Return, vec![pending, Stopped], vec![]);
+
+        ended.unwrap();
+        assert!(!steps.contains(&"start"), "{steps:?}");
+    }
+}
+
+/// The caller may have given up by the time that a wait is over.
+#[skuld::test]
+fn a_start_is_asked_for_at_once() {
+    use Observed::*;
+    let (ended, steps) = run_over(OnStopped::Start, vec![StartPending, Running], vec![]);
+
+    ended.unwrap();
+    assert_eq!(steps[..2], ["arm_running", "start"], "{steps:?}");
+}
+
+/// Another start came first, or the service still stops. Whoever asked looks at the service again.
+#[skuld::test]
+fn a_start_that_comes_second_waits_for_nothing() {
     let second = vec![call_error::ERROR_SERVICE_ALREADY_RUNNING];
 
-    let (ended, steps) = run_over(OnStopped::Start, vec![Stopped, StartPending, Running], second.clone());
-    ended.unwrap();
-    assert_eq!(steps.iter().filter(|step| **step == "start").count(), 1, "{steps:?}");
+    let (ended, steps) = run_over(OnStopped::Start, vec![], second);
 
-    let (ended, steps) = run_over(OnStopped::Start, vec![Stopped, StartPending, Stopped, Running], second);
     ended.unwrap();
-    assert_eq!(steps.iter().filter(|step| **step == "start").count(), 2, "{steps:?}");
+    assert_eq!(steps, ["arm_running", "start"]);
 }
 
 #[skuld::test]
 fn a_refused_start_is_its_error() {
     let refused = call_error::ERROR_ACCESS_DENIED;
 
-    let (ended, _) = run_over(OnStopped::Start, vec![Observed::Stopped], vec![refused]);
+    let (ended, _) = run_over(OnStopped::Start, vec![], vec![refused]);
 
     assert_eq!(call_error::scm_call_error(&ended.unwrap_err()).unwrap().code, refused);
 }
@@ -366,7 +342,7 @@ fn a_refused_start_is_its_error() {
 #[skuld::test]
 fn a_start_that_ends_in_a_stop_is_an_error() {
     use Observed::*;
-    let (ended, _) = run_over(OnStopped::Start, vec![Stopped, StartPending, Stopped], vec![]);
+    let (ended, _) = run_over(OnStopped::Start, vec![StartPending, Stopped], vec![]);
 
     ended.unwrap_err();
 }

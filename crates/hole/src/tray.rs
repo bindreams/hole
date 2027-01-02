@@ -13,6 +13,7 @@ use crate::state::{
 };
 use crate::toggle::{ToggleOutcome, ToggleResult};
 use hole::tray_icons;
+use hole::update::StandingCover;
 use hole_common::protocol::{BridgeResponse, ConnectionState, Leftover, PlainRequest, StartError, StopError};
 use hole_common::version::ReleaseVersion;
 use tauri::ipc::Channel;
@@ -1406,8 +1407,8 @@ pub(crate) async fn handle_uninstall_helper(app: AppHandle) {
 }
 
 /// Ask the bridge now whether it expects a standing cover.
-async fn read_standing_cover_expected(link: &BridgeLink) -> bool {
-    crate::state::standing_cover_expected(&link.send(PlainRequest::Status).await)
+async fn read_standing_cover(link: &BridgeLink) -> StandingCover {
+    crate::state::standing_cover(&link.status_for_a_question().await)
 }
 
 /// Open `url` in the default browser. Callers pass only validated `https` URLs; anything else is a bug.
@@ -1683,11 +1684,11 @@ async fn prepare_update(
     let consent = match precomputed_consent {
         Some(consent) => consent,
         None => {
-            let expected = read_standing_cover_expected(&app.state::<AppState>().link).await;
-            match hole::update::tray_consent_decision(expected) {
+            let cover = read_standing_cover(&app.state::<AppState>().link).await;
+            match hole::update::tray_consent_decision(cover) {
                 hole::update::TrayConsent::Proceed { consent } => consent,
                 hole::update::TrayConsent::AskUser => {
-                    if !ask_update_consent(app).await? {
+                    if !ask_update_consent(app, cover).await? {
                         info!("user declined consent to an update with no standing cover expected");
                         return Err(UpdateStop::Declined);
                     }
@@ -1742,14 +1743,14 @@ async fn update_step<T: Send + 'static, E: std::error::Error + Send + 'static>(
     }
 }
 
-/// Whether the person agrees to an update with no standing cover expected.
-async fn ask_update_consent(app: &AppHandle) -> Result<bool, UpdateStop> {
+/// Whether the person agrees to an update during which this `cover` may not block the network.
+async fn ask_update_consent(app: &AppHandle, cover: StandingCover) -> Result<bool, UpdateStop> {
     let asker = app.clone();
     let question = move || {
         use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
         asker
             .dialog()
-            .message(hole::update::CONSENT_DIALOG_BODY)
+            .message(hole::update::consent_dialog_body(cover))
             .title(hole::update::CONSENT_DIALOG_TITLE)
             .buttons(MessageDialogButtons::OkCancelCustom("Install".into(), "Cancel".into()))
             .blocking_show()
@@ -1760,18 +1761,17 @@ async fn ask_update_consent(app: &AppHandle) -> Result<bool, UpdateStop> {
 }
 
 /// Asks the person with `ask` whether to install an update. Answers the consent they give with that, or `None` if they
-/// decline. `ask` is told whether the bridge expects a standing cover. The bridge checks the consent again, in case that
-/// changes meanwhile.
+/// decline. `ask` is told of the standing `cover`. The bridge checks the consent again, in case that changes meanwhile.
 async fn offer_update(
     questions: &Questions,
-    standing_cover_expected: impl std::future::Future<Output = bool>,
-    ask: impl FnOnce(bool) -> bool + Send + 'static,
+    cover: impl std::future::Future<Output = StandingCover>,
+    ask: impl FnOnce(StandingCover) -> bool + Send + 'static,
 ) -> Option<bool> {
     // Before the turn: it asks the bridge.
-    let expected = standing_cover_expected.await;
-    let answer = questions.turn().await.show(move || ask(expected)).await;
+    let cover = cover.await;
+    let answer = questions.turn().await.show(move || ask(cover)).await;
     let confirmed = answer.unwrap_or(false);
-    confirmed.then(|| hole::update::check_update_consent(expected))
+    confirmed.then(|| hole::update::check_update_consent(cover))
 }
 
 pub(crate) async fn handle_collect_logs(app: AppHandle) {
@@ -1840,12 +1840,12 @@ pub(crate) async fn handle_check_for_updates(app: AppHandle) {
             running_withdrawn,
         }) => {
             let (asker, version) = (app.clone(), info.version().to_string());
-            let ask = move |standing_cover_expected| {
+            let ask = move |cover| {
                 asker
                     .dialog()
                     .message(hole::update::check_update_dialog_body(
                         &version,
-                        standing_cover_expected,
+                        cover,
                         running_withdrawn.as_ref(),
                     ))
                     .title("Update Available")
@@ -1853,7 +1853,7 @@ pub(crate) async fn handle_check_for_updates(app: AppHandle) {
                     .blocking_show()
             };
             let state = app.state::<AppState>();
-            match offer_update(&state.questions, read_standing_cover_expected(&state.link), ask).await {
+            match offer_update(&state.questions, read_standing_cover(&state.link), ask).await {
                 Some(consent) => {
                     let asked = state.link.asks().ask_update();
                     install_update(&app, asked, &info.version(), Some(consent)).await;

@@ -32,15 +32,24 @@ enum StartEnd {
 
 impl StartEnd {
     fn table(self) -> Table {
-        let table = Table::of(Starter::ServiceManager).look(seen(STOPPED));
-        table.start(move || match self {
+        let table = Table::of(Starter::ServiceManager)
+            .look(seen(STOPPED))
+            .start(move || self.result());
+        match self {
+            Self::Fails => table.look(seen(STOPPED)),
+            Self::IsRefused => table,
+        }
+    }
+
+    fn result(self) -> std::io::Result<()> {
+        match self {
             Self::Fails => Err(std::io::Error::other("it stopped again")),
             Self::IsRefused => Err(ScmCallError {
                 call: ScmCall::OpenService,
                 code: 5,
             }
             .into_io()),
-        })
+        }
     }
 
     /// [`table`](Self::table) for a request after which the app shows the state of the service: it asks for it if the start
@@ -246,4 +255,142 @@ async fn an_exit_starts_no_service() {
     let stopped = crate::exit::stop_connection(&app, &let_out).await;
     assert!(matches!(stopped, Err(ClientError::Unavailable(STOPPED))), "{stopped:?}");
     service.assert_used();
+}
+
+/// The bridge may be about to make the connection of the system startup.
+#[skuld::test]
+async fn an_exit_during_a_start_stops_the_bridge_that_comes_up() {
+    let path = test_socket_path("exit-starting");
+    let (router, stops) = stoppable_bridge();
+    let (runtime, socket) = (tokio::runtime::Handle::current(), path.clone());
+    let service = Table::of(Starter::ServiceManager)
+        .look(pending(Observed::StartPending))
+        .wait(move || {
+            runtime.block_on(serve_router(&socket, router));
+            Ok(())
+        });
+    let app = test_link_to(at(path, service.source()));
+    let let_out = app.asks().begin_exit(|| {}).unwrap();
+
+    let stopped = crate::exit::stop_connection(&app, &let_out).await;
+
+    assert!(matches!(stopped, Ok(BridgeResponse::Ack)), "{stopped:?}");
+    assert_eq!(stops.lock().unwrap().len(), 1);
+    service.assert_used();
+}
+
+#[skuld::test]
+async fn an_exit_during_a_start_that_fails_asks_for_no_other() {
+    let service = Table::of(Starter::ServiceManager)
+        .look(pending(Observed::StartPending))
+        .wait(|| Ok(()))
+        .look(seen(STOPPED));
+    let app = test_link_to(at(test_socket_path("exit-start-fails"), service.source()));
+    let let_out = app.asks().begin_exit(|| {}).unwrap();
+    let stopped = crate::exit::stop_connection(&app, &let_out).await;
+    assert!(matches!(stopped, Err(ClientError::Unavailable(STOPPED))), "{stopped:?}");
+    service.assert_used();
+}
+
+/// Where a connect starts the bridge, and nobody can say whether it runs: an Exit leaves no tunnel up for that, and the
+/// poll brings back no bridge that somebody has ended.
+#[skuld::test]
+async fn a_service_that_cannot_be_read_is_sent_the_stop_of_an_exit_and_no_status() {
+    let path = test_socket_path("unread");
+    let (router, stops) = stoppable_bridge();
+    let _bridge = serve_router(&path, router).await;
+    let service = Table::of(Starter::Connect).unreadable().unreadable();
+    let app = test_link_to(at(path, service.source()));
+
+    let status = app.send(PlainRequest::Status).await;
+    let unread = ServiceState::Unreadable;
+    assert!(
+        matches!(&status, Err(ClientError::Unavailable(state)) if *state == unread),
+        "{status:?}"
+    );
+    assert_eq!(app.cell().snapshot().bridge.status_text(), "Bridge not responding");
+
+    let let_out = app.asks().begin_exit(|| {}).unwrap();
+    let stopped = crate::exit::stop_connection(&app, &let_out).await;
+    assert!(matches!(stopped, Ok(BridgeResponse::Ack)), "{stopped:?}");
+    assert_eq!(stops.lock().unwrap().len(), 1);
+    service.assert_used();
+}
+
+/// What the start does that a request waits for when the person takes the request back.
+#[derive(Debug, Clone, Copy)]
+enum Fate {
+    /// The wait for it is over.
+    Ends,
+    Fails,
+    IsRefused,
+    TakesLong,
+}
+
+/// Every request that can be taken back while the service starts, with every click that does it.
+#[skuld::test]
+async fn a_request_taken_back_while_the_service_starts_ends_so_whatever_the_start_does() {
+    type TakeBack = fn(&crate::asked::Asks) -> Box<dyn std::any::Any>;
+    let a_disconnect: TakeBack = |asks| Box::new(asks.ask_disconnect());
+    let an_unblock: TakeBack = |asks| Box::new(asks.ask_unblock());
+    let an_exit: TakeBack = |asks| Box::new(asks.begin_exit(|| {}).unwrap());
+    let orders = [
+        (Ask::Connect, "disconnect", a_disconnect),
+        (Ask::Connect, "unblock", an_unblock),
+        (Ask::Connect, "exit", an_exit),
+        (Ask::LockdownOn, "unblock", an_unblock),
+    ];
+    let waits_for = [
+        seen(STOPPED),
+        pending(Observed::StartPending),
+        pending(Observed::StopPending),
+    ];
+    for (ask, click, take_back) in orders {
+        for found in waits_for {
+            for fate in [Fate::Ends, Fate::Fails, Fate::IsRefused, Fate::TakesLong] {
+                let case = format!("{ask:?}, {click}, {:?}, {fate:?}", found.observed);
+                let (begins, begun) = tokio::sync::oneshot::channel();
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                let start = move || {
+                    begins.send(()).unwrap();
+                    // Over when the test lets go of `release`.
+                    let _ = held.recv();
+                    match fate {
+                        Fate::Ends => Ok(()),
+                        Fate::Fails => StartEnd::Fails.result(),
+                        Fate::IsRefused => StartEnd::IsRefused.result(),
+                        Fate::TakesLong => Ok(()),
+                    }
+                };
+                // One request to the service manager is stated, so another one fails the test.
+                let service = Table::of(Starter::ServiceManager).look(found);
+                let service = match found.observed {
+                    Some(Observed::Stopped) => service.start(start),
+                    _ => service.wait(start),
+                };
+                let app = test_link_to(at(test_socket_path("taken-back"), service.source()));
+                let mut asked = app.asks().ask(ask);
+                let mut sent = Box::pin(app.send_asked(&mut asked));
+                tokio::select! {
+                    ended = &mut sent => panic!("{case}: {ended:?}"),
+                    begun = begun => begun.unwrap(),
+                }
+
+                let _click = take_back(app.asks());
+                let ended = match fate {
+                    Fate::TakesLong => match crate::state::state_tests::poll_once(sent.as_mut()) {
+                        std::task::Poll::Ready(ended) => ended,
+                        std::task::Poll::Pending => panic!("{case}: it waits for the start"),
+                    },
+                    Fate::Ends | Fate::Fails | Fate::IsRefused => {
+                        drop(release);
+                        sent.await
+                    }
+                };
+
+                assert!(matches!(ended, Err(ClientError::WithdrawnUnsent)), "{case}: {ended:?}");
+                service.assert_used();
+            }
+        }
+    }
 }
