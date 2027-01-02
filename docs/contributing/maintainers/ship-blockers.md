@@ -35,7 +35,30 @@ Two further effects of the failed update are worth knowing when users report it:
   stop disarm the cover instead of disengaging it ([Uninstall and the service](../architecture/kill-switch-uninstall.md)).
   The way out is [When an uninstall refuses to complete](uninstall-gate.md#getting-the-network-back).
 
+### A block filter of the standing cover gets a key that every release deletes
+
+On Windows a release deletes the kill switch's persistent filters by the keys in its own source. A block under a key that
+is new in this release would stay after someone goes back to an older one and turns the kill switch off, and again after
+each restart. So a new persistent block takes a key that every release since 0.3.0 deletes
+([which keys those are](../architecture/kill-switch-windows.md#filters-that-an-older-release-does-not-know)), and only a
+permit may be appended to `LOCKDOWN_FILTER_GUIDS`. A test holds the cover to this.
+
 ## Stated limits
+
+### Windows permits that stay after going back to an older release
+
+Releases after 0.7.2 add 14 permits to the kill switch on Windows: for the messages that keep a computer on its network,
+and for loopback packets ([Windows: filters and the boot
+window](../architecture/kill-switch-windows.md#messages-of-the-local-network)). 0.7.2 and older do not delete them. They
+stay when such a release is installed while the kill switch's block is in force, or when an update rolls back to it
+([#1242](https://github.com/bindreams/hole/issues/1242)).
+
+**Effect.** With the kill switch off, and after an uninstall of the older release, the permits have no effect: they block
+nothing. Once 0.7.0, 0.7.1 or 0.7.2 has connected with the kill switch on, its block has no separate filter for multicast
+and broadcast. For a few seconds after a permitted message, other multicast from the same port can then leave.
+
+**Way out.** Install the release that added the permits or a later one. Then turn the kill switch on and off, or uninstall
+that release.
 
 ### A stranded Windows boot-time kill-switch twin
 

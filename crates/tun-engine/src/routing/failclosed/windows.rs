@@ -60,6 +60,8 @@ pub const SUBLAYER_GUID: GUID = GUID::from_u128(0xb4e2d3c5_6c7f_58b9_ad1e_2f3a4b
 // resolver-permit filters) un-swept in the sublayer the standing cover shares, and no version-independent sweep reaches
 // them (`provider_sweep` takes boot-time filters only). They are persistent, so BFE re-adds them every boot until a
 // build that knows their GUIDs deletes them by key (docs/contributing/architecture/kill-switch.md#the-transient-cover).
+// So only a permit may get a key that older releases do not have (docs/contributing/maintainers/ship-blockers.md,
+// "A block filter of the standing cover gets a key that every release deletes").
 pub const FILTER_GUIDS: [GUID; 12] = [
     GUID::from_u128(0xc5f3e4d6_7d80_69ca_be2f_3a4b5c6d7e8f), // loopback CONNECT V4
     GUID::from_u128(0xd6041507_8e91_7adb_cf30_4b5c6d7e8f90), // loopback CONNECT V6
@@ -86,12 +88,13 @@ const IPPROTO_TCP: u8 = 6;
 //          server V4, server V6, block-all V4, block-all V6,
 //          loopback RECV_ACCEPT V4, loopback RECV_ACCEPT V6,
 //          loopback-net CONNECT V4, loopback-net CONNECT V6,
-//          loopback PACKET V4, loopback PACKET V6, group block PACKET V4, group block PACKET V6,
+//          loopback PACKET V4, loopback PACKET V6,
 //          then CONNECT and PACKET for each of `LINK_MESSAGES`]. New pairs are
 //          appended so the earlier indices referenced by
 //          LOCKDOWN_{TUN,SERVER}_GUID_INDICES stay stable. App-ID
-//          filters get per-binary dynamically-derived GUIDs (see build_lockdown_spec).
-pub const LOCKDOWN_FILTER_GUIDS: [GUID; 28] = [
+//          filters and the multicast block get keys of `appid_filter_guid`.
+// Only permits may be appended: an older release never deletes a key that was appended after it.
+pub const LOCKDOWN_FILTER_GUIDS: [GUID; 26] = [
     GUID::from_u128(0x216a841b_f264_4047_8881_39f24b4d6dce), // loopback CONNECT V4
     GUID::from_u128(0x4d9cd0a2_c48f_40cf_8225_89ce3f8a1376), // loopback CONNECT V6
     GUID::from_u128(0x04216435_0209_4b16_95c4_41f7c26af397), // TUN V4
@@ -106,8 +109,6 @@ pub const LOCKDOWN_FILTER_GUIDS: [GUID; 28] = [
     GUID::from_u128(0xd766a20f_050a_4c40_8de3_33bf259b7e34), // loopback-net CONNECT V6 (::1/128)
     GUID::from_u128(0x36df8ae8_47f6_4448_9a36_570a8a8fa736), // loopback PACKET V4
     GUID::from_u128(0xf39c2d10_5e0b_442e_a349_3002265d14d7), // loopback PACKET V6
-    GUID::from_u128(0x65b91a04_e38e_4b61_9710_7bb88579c77c), // group block PACKET V4
-    GUID::from_u128(0xfece8d00_f823_46ce_8976_d61e3894c003), // group block PACKET V6
     GUID::from_u128(0x3fe94af4_26e2_4581_8de6_6c3c242b300c), // router solicitation CONNECT
     GUID::from_u128(0x33d22aa7_b959_4457_8666_250872d43fa3), // router solicitation PACKET
     GUID::from_u128(0x753c16cb_a834_486f_8b31_82db989cedfb), // neighbour solicitation CONNECT
@@ -196,21 +197,44 @@ pub(crate) const LOCKDOWN_TUN_GUID_INDICES: [usize; 2] = [2, 3]; // TUN V4, TUN 
 /// ([`adopt_delete_guids`]).
 const LOCKDOWN_SERVER_GUID_INDICES: [usize; 2] = [4, 5]; // server V4, server V6
 /// Where the pairs for [`LINK_MESSAGES`] begin in [`LOCKDOWN_FILTER_GUIDS`].
-const LOCKDOWN_LINK_GUIDS_START: usize = 16;
+const LOCKDOWN_LINK_GUIDS_START: usize = 14;
 const _: () = assert!(LOCKDOWN_FILTER_GUIDS.len() == LOCKDOWN_LINK_GUIDS_START + 2 * LINK_MESSAGES.len());
 
 /// A deterministic App-ID filter GUID per (binary index, layer), so a re-engage over an unswept cover is idempotent and
 /// recovery can delete by key. Collision-free for the small binary counts used, asserted by
 /// `all_swept_guids_are_mutually_distinct`.
-fn appid_filter_guid(index: usize, v6: bool) -> GUID {
+const fn appid_filter_guid(index: usize, v6: bool) -> GUID {
     let base = 0xf611_568d_6af6_4127_8600_2d32_3950_0000u128;
     let salt = ((index as u128) << 8) | (v6 as u128);
     GUID::from_u128(base ^ salt)
 }
 
-/// Per-binary App-ID GUID slots recovery sweeps: the plugin and the bridge exe, with headroom. Sweeping a superset is
-/// idempotent, so an unused slot is harmless.
-const MAX_APPID_BINARIES: usize = 4;
+/// The slots of [`appid_filter_guid`] that every sweep and every engage deletes, used or not. CROSS-VERSION CONTRACT:
+/// every release from 0.3.0 on deletes these four when it lifts the cover, so a filter with one of these keys goes even
+/// if an older release is installed over the one that added it.
+const APPID_SLOTS: usize = 4;
+
+/// The slot that holds the multicast block. Not 0 or 1: 0.6.0 and older add their own permits there without deleting
+/// first, so the add would find the block and leave it in the permit's place.
+const MULTICAST_BLOCK_SLOT: usize = APPID_SLOTS - 1;
+
+/// How many programs can have App-ID permits: the plugin and the bridge exe, with one slot to spare. The slots from here
+/// on are not for programs.
+const MAX_APPID_BINARIES: usize = MULTICAST_BLOCK_SLOT;
+
+/// The block of multicast and broadcast packets, per family: its key, its layer and the name every diagnostic has for it.
+const MULTICAST_BLOCKS: [(GUID, Layer, &str); 2] = [
+    (
+        appid_filter_guid(MULTICAST_BLOCK_SLOT, false),
+        Layer::PacketV4,
+        "lockdown multicast block V4",
+    ),
+    (
+        appid_filter_guid(MULTICAST_BLOCK_SLOT, true),
+        Layer::PacketV6,
+        "lockdown multicast block V6",
+    ),
+];
 
 /// One key a sweep deletes, carrying the lifetime that decides what a `FWP_E_FILTER_NOT_FOUND` on it proves.
 ///
@@ -248,8 +272,8 @@ fn swept_transient_keys() -> Vec<SweptKey> {
         .collect()
 }
 
-/// Every lockdown filter key a full sweep must delete: the fixed lockdown GUIDs, the boot-time block-all twins
-/// and the per-binary App-ID GUIDs. The transient GUIDs are swept separately by `delete_all`.
+/// Every lockdown filter key a full sweep must delete: the fixed lockdown GUIDs, the boot-time block-all twins,
+/// the per-binary App-ID GUIDs and the multicast block. The transient GUIDs are swept separately by `delete_all`.
 ///
 /// Every key carries the lifetime of the flag `build_lockdown_spec` stamps on the filter behind it ([`SweptKey`]). A
 /// boot-time key another build installed is not here; `provider_sweep` deletes it by enumeration.
@@ -280,6 +304,12 @@ fn swept_lockdown_keys() -> Vec<SweptKey> {
             });
         }
     }
+    keys.extend(MULTICAST_BLOCKS.iter().map(|&(guid, _, label)| SweptKey {
+        guid,
+        label: label.into(),
+        lifetime: FilterLifetime::PERSISTENT,
+        role: KeyRole::Plain,
+    }));
     keys
 }
 
@@ -302,15 +332,16 @@ fn adopt_delete_guids() -> Vec<GUID> {
         .collect()
 }
 
-/// Every App-ID permit slot, not only the ones this engage will re-add.
+/// The keys of every App-ID slot, not only the ones this engage will re-add.
 ///
 /// An App-ID permit matches on a runtime value (`Condition::AppId(path)`), and its GUID comes from the slot index
 /// ([`appid_filter_guid`]), not the path. An update-cutover that moves `hole.exe` reuses slot 1's key with a new path,
 /// so a re-add over the occupied key would keep the pre-update path permitted and block the running binary. All
-/// [`MAX_APPID_BINARIES`] slots are deleted, because a config that drops its plugin shortens the list and the vacated
-/// slot's permit would otherwise stand. The surplus deletes are benign not-founds on a first engage.
+/// [`APPID_SLOTS`] are deleted, because a config that drops its plugin shortens the list and the vacated slot's permit
+/// would otherwise stand. The surplus deletes are benign not-founds on a first engage. [`MULTICAST_BLOCKS`] has the last
+/// slot; its delete and its add are in one transaction, so the block is in force throughout.
 fn appid_pre_delete_guids() -> Vec<GUID> {
-    (0..MAX_APPID_BINARIES)
+    (0..APPID_SLOTS)
         .flat_map(|i| [false, true].map(|v6| appid_filter_guid(i, v6)))
         .collect()
 }
@@ -366,8 +397,6 @@ const APPID_PRE_DELETE_LABELS: [&str; MAX_APPID_BINARIES * 2] = [
     "App-ID permit slot 1 V6",
     "App-ID permit slot 2 V4",
     "App-ID permit slot 2 V6",
-    "App-ID permit slot 3 V4",
-    "App-ID permit slot 3 V6",
 ];
 
 /// What to call a pre-delete entry ([`lockdown_pre_delete_guids`]' or [`transient_pre_delete_guids`]') in an error
@@ -383,6 +412,9 @@ fn pre_delete_label(guid: &GUID) -> &'static str {
     // From `LOCKDOWN_BOOTTIME_TWINS`, where `swept_lockdown_keys` labels them, so one key has one name.
     if let Some(twin) = LOCKDOWN_BOOTTIME_TWINS.iter().find(|t| t.guid == *guid) {
         return twin.label;
+    }
+    if let Some((_, _, label)) = MULTICAST_BLOCKS.iter().find(|(key, ..)| key == guid) {
+        return label;
     }
     for slot in 0..MAX_APPID_BINARIES {
         for (family, v6) in [false, true].into_iter().enumerate() {
@@ -555,19 +587,23 @@ pub struct FilterSpec {
 
 impl FilterSpec {
     /// Whether this filter's key must be empty when the add runs, i.e. whether `FWP_E_ALREADY_EXISTS` on it is a silent
-    /// failure and not benign idempotency. Two independent causes:
+    /// failure and not benign idempotency. Three independent causes:
     ///
     /// * the condition carries a runtime-discovered value ([`Condition::carries_runtime_value`]), so the stored object
     ///   may hold the previous value;
     /// * the lifetime is [`FilterLifetime::BOOT_TIME`], so the stored object may be a twin spent by the boot it
     ///   covered: under the "disabled" reading its key stays occupied and the re-arm silently does nothing
-    ///   ([`lockdown_pre_delete_guids`]).
+    ///   ([`lockdown_pre_delete_guids`]);
+    /// * the key is an App-ID slot's though the filter is no App-ID permit ([`MULTICAST_BLOCKS`]). Every engage deletes
+    ///   those keys ([`appid_pre_delete_guids`]), so an occupied one holds something else.
     ///
-    /// The second is why this lives on [`FilterSpec`] and not on [`Condition`]: a twin's condition is
-    /// [`Condition::Any`], which carries no value. Both [`add_filter`]'s duplicate policy and the pre-delete lists'
-    /// coverage test read this, so neither can answer differently.
+    /// The last two are why this lives on [`FilterSpec`] and not on [`Condition`]: the conditions of a twin
+    /// ([`Condition::Any`]) and of the multicast block ([`Condition::Group`]) carry no value. Both [`add_filter`]'s
+    /// duplicate policy and the pre-delete lists' coverage test read this, so neither can answer differently.
     fn requires_fresh_add(&self) -> bool {
-        self.condition.carries_runtime_value() || self.lifetime == FilterLifetime::BOOT_TIME
+        self.condition.carries_runtime_value()
+            || self.lifetime == FilterLifetime::BOOT_TIME
+            || MULTICAST_BLOCKS.iter().any(|(key, ..)| *key == self.guid)
     }
 }
 
@@ -792,15 +828,13 @@ pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, files: &[PathBuf]) 
         ),
         permit(LOCKDOWN_FILTER_GUIDS[12], Layer::PacketV4, Condition::Loopback),
         permit(LOCKDOWN_FILTER_GUIDS[13], Layer::PacketV6, Condition::Loopback),
-        FilterSpec {
-            condition: Condition::Group,
-            ..block(LOCKDOWN_FILTER_GUIDS[14], Layer::PacketV4, FilterLifetime::PERSISTENT)
-        },
-        FilterSpec {
-            condition: Condition::Group,
-            ..block(LOCKDOWN_FILTER_GUIDS[15], Layer::PacketV6, FilterLifetime::PERSISTENT)
-        },
     ];
+    for (guid, layer, _) in MULTICAST_BLOCKS {
+        filters.push(FilterSpec {
+            condition: Condition::Group,
+            ..block(guid, layer, FilterLifetime::PERSISTENT)
+        });
+    }
     for (message, keys) in LINK_MESSAGES
         .iter()
         .zip(LOCKDOWN_FILTER_GUIDS[LOCKDOWN_LINK_GUIDS_START..].as_chunks::<2>().0)
@@ -812,6 +846,10 @@ pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, files: &[PathBuf]) 
         filters.push(permit(keys[0], connect, Condition::Link(*message)));
         filters.push(permit(keys[1], packet, Condition::Link(*message)));
     }
+    debug_assert!(
+        files.len() <= MAX_APPID_BINARIES,
+        "no App-ID slot is left for the last of {files:?}"
+    );
     for (i, path) in files.iter().enumerate() {
         filters.push(permit(
             appid_filter_guid(i, false),
@@ -1058,6 +1096,7 @@ pub fn engage_lockdown(
             // Refresh every runtime-valued permit and re-arm the boot-time twins: delete their fixed keys before the
             // adds, in this transaction, so a re-engage over an adopted cover lands the current TUN LUID, server IP and
             // App-ID paths, and a twin left disabled by the boot it covered is replaced (`lockdown_pre_delete_guids`).
+            // The multicast block goes and comes back with them, since its keys are App-ID slots.
             //
             // The fatality `issue_pre_deletes` applies covers all of them. `pre_delete_label` names each key, so the
             // abort says which one failed. The cost: if a boot-time key's delete ever returns a third code, every
@@ -2175,13 +2214,16 @@ pub(crate) mod boottime_probe {
         })
     }
 
-    /// Which of [`LOCKDOWN_FILTER_GUIDS`] the firewall holds, by index.
+    /// Which of [`LOCKDOWN_FILTER_GUIDS`] and, counted on after them, [`MULTICAST_BLOCKS`] the firewall holds, by index.
     pub(crate) fn held_lockdown_filters() -> Vec<usize> {
-        (0..LOCKDOWN_FILTER_GUIDS.len())
-            .filter(|&index| {
-                let (code, filter) = get_by_key(LOCKDOWN_FILTER_GUIDS[index]).expect("HARNESS: open WFP");
+        LOCKDOWN_FILTER_GUIDS
+            .into_iter()
+            .chain(MULTICAST_BLOCKS.map(|(guid, ..)| guid))
+            .enumerate()
+            .filter_map(|(index, guid)| {
+                let (code, filter) = get_by_key(guid).expect("HARNESS: open WFP");
                 println!("[held_lockdown_filters] {index}: 0x{code:08x}");
-                filter.is_some()
+                filter.map(|_| index)
             })
             .collect()
     }

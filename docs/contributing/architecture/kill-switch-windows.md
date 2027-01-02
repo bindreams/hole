@@ -47,12 +47,13 @@ bridge left to release it. The two lifetimes are not to be unified. FWPM calls a
 {src}`clippy.toml` outside the two modules that are allowed to make them.
 
 **Every engage pre-deletes.** Inside the same transaction, `engage_lockdown` deletes the filters whose condition holds a
-runtime value (the TUN LUID, the server address, the App-ID paths) and the boot-time twins, then adds the whole set.
-Without it, an add over a leftover would short-circuit on `FWP_E_ALREADY_EXISTS` and keep the previous engage's value: the
-pre-update `hole.exe` path after a cutover, or a twin spent by the boot it covered. `add_filter` also refuses a duplicate
-on such a filter. The persistent block-all is never in the pre-delete set; it stays live through the transaction. A
-pre-delete that returns a code other than success or not-found aborts the engage, which means "cannot connect" and never
-"leaks".
+runtime value (the TUN LUID, the server address, the App-ID paths), the boot-time twins and the multicast and broadcast
+block, then adds the whole set. Without it, an add over a leftover would short-circuit on `FWP_E_ALREADY_EXISTS` and
+keep the previous engage's value: the pre-update `hole.exe` path after a cutover, or a twin spent by the boot it
+covered. `add_filter` also refuses a duplicate on such a filter. The persistent block-all is never in the pre-delete
+set; it stays live through the transaction. The multicast and broadcast block is in it because of [its
+keys](#filters-that-an-older-release-does-not-know). A pre-delete that returns a code other than success or not-found
+aborts the engage, which means "cannot connect" and never "leaks".
 
 ## Messages of the local network
 
@@ -92,8 +93,24 @@ message another would leave. The block also holds in the tunnel, where Hole
 [drops such packets](datapath.md#udp-is-dropped-never-bypassed) anyway.
 
 **A cover that an older Hole loaded has none of these filters.** A start of the bridge adopts a cover as it is. The next
-connect adds them, inside the transaction of `engage_lockdown`. Each has a key of its own in `LOCKDOWN_FILTER_GUIDS`, so
-every release deletes it.
+connect adds them, inside the transaction of `engage_lockdown`.
+
+## Filters that an older release does not know
+
+A release deletes the persistent filters whose keys it has in its own source, and no others. Each release from 0.3.0 to
+0.7.2 has the same 20 keys for the standing cover: the first 12 of `LOCKDOWN_FILTER_GUIDS`, and the keys of four slots
+for App-ID permits, an IPv4 and an IPv6 one each. It deletes all four slots when it lifts the cover, also those it never
+filled.
+
+| Filters                                                           | Keys                                        | Deleted by 0.7.2 and older |
+| ----------------------------------------------------------------- | ------------------------------------------- | -------------------------- |
+| Multicast and broadcast block                                     | the last App-ID slot                        | yes                        |
+| Link permits, at both layers, and the loopback permit for packets | `LOCKDOWN_FILTER_GUIDS`, after the first 12 | no                         |
+
+So after a return to an older release, lifting the cover leaves nothing that blocks. The 14 permits stay
+([the stated limit](../maintainers/ship-blockers.md#windows-permits-that-stay-after-going-back-to-an-older-release)).
+App-ID permits use the first three slots. The block cannot have one of the first two: 0.6.0 and older add their own permits
+there without deleting the keys first.
 
 ## The boot window
 

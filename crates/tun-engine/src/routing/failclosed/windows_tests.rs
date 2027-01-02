@@ -414,9 +414,13 @@ fn lockdown_spec_lets_the_messages_of_the_link_out_and_no_other_multicast() {
 
     for server in [v4(), v6()] {
         let spec = build_lockdown_spec(server, luid(), &[plugin_path()]);
-        let held: Vec<_> = (12..LOCKDOWN_FILTER_GUIDS.len())
-            .map(|key| {
-                let mut with_key = spec.filters.iter().filter(|f| f.guid == LOCKDOWN_FILTER_GUIDS[key]);
+        let held: Vec<_> = LOCKDOWN_FILTER_GUIDS
+            .into_iter()
+            .chain([appid_filter_guid(3, false), appid_filter_guid(3, true)])
+            .enumerate()
+            .skip(12)
+            .map(|(key, guid)| {
+                let mut with_key = spec.filters.iter().filter(|f| f.guid == guid);
                 let f = with_key.next().unwrap_or_else(|| panic!("key {key} names no filter"));
                 assert!(with_key.next().is_none(), "key {key} names two filters");
                 (key, f.layer, f.action, f.condition.clone())
@@ -427,22 +431,61 @@ fn lockdown_spec_lets_the_messages_of_the_link_out_and_no_other_multicast() {
             [
                 (12, PacketV4, Permit, Condition::Loopback),
                 (13, PacketV6, Permit, Condition::Loopback),
-                (14, PacketV4, Block, Condition::Group),
-                (15, PacketV6, Block, Condition::Group),
-                (16, ConnectV6, Permit, link(0)),
-                (17, PacketV6, Permit, link(0)),
-                (18, ConnectV6, Permit, link(1)),
-                (19, PacketV6, Permit, link(1)),
-                (20, ConnectV6, Permit, link(2)),
-                (21, PacketV6, Permit, link(2)),
-                (22, ConnectV6, Permit, link(3)),
-                (23, PacketV6, Permit, link(3)),
-                (24, ConnectV6, Permit, link(4)),
-                (25, PacketV6, Permit, link(4)),
-                (26, ConnectV4, Permit, link(5)),
-                (27, PacketV4, Permit, link(5)),
+                (14, ConnectV6, Permit, link(0)),
+                (15, PacketV6, Permit, link(0)),
+                (16, ConnectV6, Permit, link(1)),
+                (17, PacketV6, Permit, link(1)),
+                (18, ConnectV6, Permit, link(2)),
+                (19, PacketV6, Permit, link(2)),
+                (20, ConnectV6, Permit, link(3)),
+                (21, PacketV6, Permit, link(3)),
+                (22, ConnectV6, Permit, link(4)),
+                (23, PacketV6, Permit, link(4)),
+                (24, ConnectV4, Permit, link(5)),
+                (25, PacketV4, Permit, link(5)),
+                (26, PacketV4, Block, Condition::Group),
+                (27, PacketV6, Block, Condition::Group),
             ]
         );
+    }
+}
+
+#[skuld::test]
+fn every_persistent_block_of_the_lockdown_cover_has_a_key_that_every_release_deletes() {
+    // The keys that "Lockdown off" deletes in every release from 0.3.0 on, as their sources have them. A block under any
+    // other key would stay, in force at every boot, once an older release is installed over this one.
+    const DELETED_BY_EVERY_RELEASE: [u128; 20] = [
+        0x216a841b_f264_4047_8881_39f24b4d6dce,
+        0x4d9cd0a2_c48f_40cf_8225_89ce3f8a1376,
+        0x04216435_0209_4b16_95c4_41f7c26af397,
+        0x316261ca_7bd2_4949_a64b_08f6ddd66519,
+        0x38bea56b_116b_4df8_8cac_280ef661d248,
+        0xf733418b_a1c8_4365_85b5_d5ce8810b144,
+        0x4710d661_94cb_4fc7_ab52_f03f75774d3e,
+        0x20af67ac_58ec_41e6_a49d_6fd2ed55c184,
+        0xfcd09bee_0a6a_7bb7_de78_f59dcf653693,
+        0xda582b53_9a85_b667_c519_e80db74ab67e,
+        0x2f10387e_8f54_4f82_91ca_44aa862d945e,
+        0xd766a20f_050a_4c40_8de3_33bf259b7e34,
+        // The slots for programs, IPv4 and IPv6 of each.
+        0xf611568d_6af6_4127_8600_2d3239500000,
+        0xf611568d_6af6_4127_8600_2d3239500001,
+        0xf611568d_6af6_4127_8600_2d3239500100,
+        0xf611568d_6af6_4127_8600_2d3239500101,
+        0xf611568d_6af6_4127_8600_2d3239500200,
+        0xf611568d_6af6_4127_8600_2d3239500201,
+        0xf611568d_6af6_4127_8600_2d3239500300,
+        0xf611568d_6af6_4127_8600_2d3239500301,
+    ];
+    for server in [v4(), v6()] {
+        let stranded: Vec<(GUID, Layer)> = build_lockdown_spec(server, luid(), &[plugin_path(), bridge_path()])
+            .filters
+            .iter()
+            .filter(|f| f.action == Action::Block && f.lifetime == FilterLifetime::PERSISTENT)
+            .filter(|f| !DELETED_BY_EVERY_RELEASE.contains(&f.guid.to_u128()))
+            .map(|f| (f.guid, f.layer))
+            .collect();
+        assert_eq!(stranded, [], "blocks that an older release leaves in force");
     }
 }
 
@@ -591,7 +634,7 @@ fn all_swept_guids_cover_both_covers() {
     for g in LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS {
         assert!(swept.contains(&g), "boot-time block-all GUID {g:?} must be swept");
     }
-    for i in 0..MAX_APPID_BINARIES {
+    for i in 0..APPID_SLOTS {
         assert!(swept.contains(&appid_filter_guid(i, false)));
         assert!(swept.contains(&appid_filter_guid(i, true)));
     }
@@ -696,7 +739,7 @@ fn adopt_drops_server_permit_so_reengage_can_update_it() {
         !adopt.contains(&LOCKDOWN_FILTER_GUIDS[9]),
         "loopback RECV_ACCEPT V6 stays"
     );
-    for i in 0..MAX_APPID_BINARIES {
+    for i in 0..APPID_SLOTS {
         assert!(
             !adopt.contains(&appid_filter_guid(i, false)),
             "App-ID floor stays (V4 #{i})"
@@ -1617,7 +1660,7 @@ fn presence_probes_every_swept_lockdown_guid() {
     let probed = swept_lockdown_guids();
     assert_eq!(
         probed.len(),
-        LOCKDOWN_FILTER_GUIDS.len() + LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS.len() + MAX_APPID_BINARIES * 2,
+        LOCKDOWN_FILTER_GUIDS.len() + LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS.len() + APPID_SLOTS * 2,
         "the probe must cover the fixed lockdown GUIDs, the boot-time block-all pair, \
          and every App-ID slot"
     );
@@ -1637,7 +1680,7 @@ fn presence_probes_every_swept_lockdown_guid() {
         probed.contains(&LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS[1]),
         "boot-time block-all V6 must be probed"
     );
-    for i in 0..MAX_APPID_BINARIES {
+    for i in 0..APPID_SLOTS {
         assert!(probed.contains(&appid_filter_guid(i, false)), "App-ID slot {i} V4");
         assert!(probed.contains(&appid_filter_guid(i, true)), "App-ID slot {i} V6");
     }
@@ -1717,7 +1760,7 @@ fn engage_lockdown_refreshes_the_volatile_permits() {
     // dropped, including the ones this engage will not re-add — a config that
     // loses its plugin shortens `files`, and the vacated slot's permit would
     // otherwise stand for a binary this bridge no longer runs.
-    for i in 0..MAX_APPID_BINARIES {
+    for i in 0..APPID_SLOTS {
         assert!(
             spec.pre_delete.contains(&appid_filter_guid(i, false)),
             "App-ID slot {i} V4 must be dropped before the adds"
@@ -1735,6 +1778,12 @@ fn engage_lockdown_refreshes_the_volatile_permits() {
         !added.contains(&appid_filter_guid(2, false)),
         "an unused slot stays deleted, not re-added stale"
     );
+    for v6 in [false, true] {
+        assert!(
+            added.contains(&appid_filter_guid(3, v6)),
+            "the multicast block is deleted with the program slots, so the same engage must add it back (V6: {v6})"
+        );
+    }
 }
 
 #[skuld::test]
@@ -1878,6 +1927,20 @@ fn a_boot_time_twin_needs_a_fresh_add_though_its_condition_carries_nothing() {
         .find(|f| f.guid == LOCKDOWN_FILTER_GUIDS[6])
         .expect("the V4 persistent block-all");
     assert!(!floor.requires_fresh_add());
+}
+
+#[skuld::test]
+fn the_multicast_block_needs_a_fresh_add_though_its_condition_carries_nothing() {
+    // Its keys are among those every engage deletes, so an add that finds one occupied found another filter.
+    for v6 in [false, true] {
+        let block = build_lockdown_spec(v4(), luid(), &[plugin_path()])
+            .filters
+            .into_iter()
+            .find(|f| f.guid == appid_filter_guid(3, v6))
+            .expect("the multicast block");
+        assert!(!block.condition.carries_runtime_value());
+        assert!(block.requires_fresh_add(), "V6: {v6}");
+    }
 }
 
 #[skuld::test]
@@ -2048,6 +2111,16 @@ fn every_pre_delete_guid_has_its_own_label() {
     assert_eq!(pre_delete_label(&LOCKDOWN_FILTER_GUIDS[2]), "TUN-LUID permit V4");
     assert_eq!(pre_delete_label(&LOCKDOWN_FILTER_GUIDS[5]), "server-IP permit V6");
     assert_eq!(pre_delete_label(&appid_filter_guid(1, true)), "App-ID permit slot 1 V6");
+    // What is under these keys is a block, in the abort and in what `bridge release-covers` prints.
+    for (v6, label) in [
+        (false, "lockdown multicast block V4"),
+        (true, "lockdown multicast block V6"),
+    ] {
+        let key = appid_filter_guid(3, v6);
+        assert_eq!(pre_delete_label(&key), label);
+        let swept: Vec<_> = swept_lockdown_keys().into_iter().filter(|k| k.guid == key).collect();
+        assert_eq!(swept.iter().map(|k| &*k.label).collect::<Vec<_>>(), [label]);
+    }
     // The two covers are separate objects with separate GUIDs, so their
     // same-role keys are named apart: an operator reading which delete failed
     // needs to know which engage aborted.
