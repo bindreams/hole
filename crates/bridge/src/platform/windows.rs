@@ -74,6 +74,8 @@ pub use service_sid::{ServiceSid, SidRepair, SidRepairOutcome};
 pub const SERVICE_NAME: &str = "HoleBridge";
 pub const SERVICE_DISPLAY_NAME: &str = "Hole Bridge";
 pub const SERVICE_DESCRIPTION: &str = "Transparent proxy bridge for the Hole application";
+/// The exit code of a service that an update restarts. The update's own process starts it again, whatever the code.
+pub const CUTOVER_EXIT_CODE: i32 = 0;
 
 // Service entry =======================================================================================================
 

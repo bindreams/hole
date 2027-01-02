@@ -259,6 +259,24 @@ class Bridge:
             pytest.fail(failure(f"kill -9 of the bridge (pid {pid}) failed", killed), pytrace=False)
         self._wait_until_answering(runs_before)
 
+    def end_and_ask(self) -> None:
+        """Have the bridge end as asked (SIGTERM). launchd must leave it so until the person's next request, which this
+        sends; return once the bridge it starts has answered."""
+        runs_before = _job_number(read_job(), "runs")
+        ended = sudo("launchctl", "kill", "SIGTERM", f"system/{LAUNCHD_LABEL}")
+        if ended.returncode != 0:
+            pytest.fail(failure("launchctl kill SIGTERM failed", ended), pytrace=False)
+        # No event tells that launchd has collected the process; the CI step timeout bounds one that never ends.
+        while re.search(r"^\s*pid = ", job := read_job(), re.MULTILINE) is not None:
+            time.sleep(0.5)
+        found = (job_state(job), job_exit(job), _job_number(job, "runs"))
+        if found != ("not running", "exit code 0", runs_before):
+            pytest.fail(failure(f"launchd did not leave the ended bridge alone: {found}"), pytrace=False)
+        asked = self.person.app(self.folder).send("Status")
+        if asked.returncode != 0:
+            pytest.fail(self.person.report("the request that is to start the bridge failed", asked), pytrace=False)
+        self._wait_until_answering(runs_before)
+
 
 @contextmanager
 def install_bridge(app: Path, folder: Path, installer: User | None = None) -> Iterator[Bridge]:

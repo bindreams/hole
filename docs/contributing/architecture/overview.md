@@ -13,6 +13,12 @@ foreground; with `--service` the operating system's service manager (Windows SCM
 line. `handle_bridge` in {src}`crates/hole/src/cli.rs` then dispatches the `bridge` subcommands, of which `run` is one;
 `install`, `uninstall`, `unlock` and the rest do not start a bridge.
 
+On macOS launchd holds the bridge's socket. It starts the bridge at boot, on a connection while none runs, and again after
+any end but exit code 0 ({src}`crates/bridge/src/supervision.rs`). The connection waits in the socket until the new
+bridge serves it. launchd leaves at least 10 seconds between two starts of a job, and the bridge has 60 seconds to end
+before launchd kills it. An update from a release whose job has no socket takes effect in two steps: the new bridge runs
+at once in the old job, binds the socket itself and is started again however it ends, until the computer restarts.
+
 The two modes talk HTTP/1.1 with JSON bodies over an AF_UNIX socket on both platforms. The listener is
 {src}`crates/bridge/src/socket.rs` (`tokio::net::UnixListener` on macOS, `socket2` on Windows), the server is axum in
 {src}`crates/bridge/src/ipc.rs`, and the wire contract is {src}`crates/common/api/openapi.yaml`. Types shared by both

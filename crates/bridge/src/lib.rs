@@ -66,6 +66,7 @@ pub(crate) mod started_by;
 pub mod state_folder;
 pub mod state_layout;
 pub(crate) mod state_placement;
+pub mod supervision;
 pub mod target;
 mod told_once;
 pub mod traffic;
@@ -109,6 +110,8 @@ fn main() {
     public_status::public_status_tests::maybe_run();
     #[cfg(target_os = "macos")]
     status_publisher::status_publisher_tests::maybe_run();
+    #[cfg(target_os = "macos")]
+    platform::os::launchd_job_tests::maybe_run();
     test_support::reap_child::maybe_run();
     #[cfg(unix)]
     descriptor_limit::unix::unix_tests::maybe_run();

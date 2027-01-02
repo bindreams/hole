@@ -4756,6 +4756,35 @@ async fn a_shutdown_leaves_the_target_connected() {
     assert_eq!(target::load(&dir), connected);
 }
 
+/// On macOS the exit code of this end is what has launchd start the updated bridge.
+#[skuld::test]
+async fn a_served_bridge_ends_as_a_cutover_only_if_an_update_launched_one() {
+    use crate::supervision::ServiceEnd;
+    for (launched, expected) in [(false, ServiceEnd::Signal), (true, ServiceEnd::Cutover)] {
+        let path = test_socket_path("served-end");
+        let dir = tempfile::tempdir().unwrap().keep();
+        let proxy = mock_proxy_in(dir.clone());
+        #[allow(clippy::disallowed_methods)]
+        // Test-side root token; production roots live at the three entry points.
+        let shutdown = CancellationToken::new();
+        let lifecycle = Lifecycle::new(shutdown.clone(), crate::test_support::stated_boot::first_start());
+        let server = IpcServer::bind(&path, Arc::clone(&proxy), "test", lifecycle.clone()).unwrap();
+        let marker = hole_common::update_marker::MarkerInfo {
+            driver: cosca::identity::ProcessId::current().to_record().unwrap(),
+        };
+        let claim = || hole_common::update_marker::claim(&dir, &marker, None);
+        lifecycle.claim_update(claim).unwrap().unwrap();
+        if launched {
+            lifecycle.launch_cutover(|| Ok(())).unwrap().unwrap();
+        }
+
+        shutdown.cancel();
+        let end = crate::foreground::serve_until_shutdown(server, &shutdown, &proxy, &dir, |_| {}).await;
+
+        assert_eq!(end, expected);
+    }
+}
+
 /// A Disconnect waits for a start that holds the proxy, and the shutdown waits for the Disconnect. The step is named
 /// before the Disconnect's task has run, and a client that comes now gets an error at once.
 #[skuld::test]
@@ -4932,7 +4961,7 @@ async fn a_shutdown_waits_for_the_update_after_the_proxy() {
         tokio::select! {
             biased;
             Some(phase) = phases.recv() => seen.push(phase),
-            () = &mut serve => panic!("the shutdown left the update behind"),
+            _ = &mut serve => panic!("the shutdown left the update behind"),
         }
     }
     assert_eq!(

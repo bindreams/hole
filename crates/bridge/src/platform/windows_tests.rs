@@ -302,17 +302,22 @@ fn sweep_recheck_admits_an_indeterminate_marker_path() {
 }
 
 #[skuld::test]
-fn shutdown_reason_treats_an_indeterminate_marker_as_a_process_exit_not_a_user_stop() {
-    // Reporting CutoverRestart here would misattribute the shutdown to an
-    // update cutover that never happened: an indeterminate marker
-    // reads the same as an absent one: a clean exit.
-    use crate::target::SessionEvent;
+fn a_marker_that_cannot_be_read_makes_no_shutdown_a_cutover() {
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    let lifecycle = crate::lifecycle::Lifecycle::new(
+        tokio_util::sync::CancellationToken::new(),
+        crate::test_support::stated_boot::first_start(),
+    );
+    let claim = || std::io::Result::Ok(util::versioned_file::CreateOutcome::Created);
+    lifecycle.claim_update(claim).unwrap().unwrap();
+    lifecycle.launch_cutover(|| Ok(())).unwrap().unwrap();
     let base = tempfile::tempdir().unwrap();
     let dir = unprobeable_log_dir(base.path());
-    assert_eq!(
-        crate::foreground::shutdown_reason(hole_common::update_marker::is_present(&dir)),
-        SessionEvent::ProcessExiting
-    );
+
+    let end = crate::foreground::shutdown_end(&lifecycle, &dir);
+
+    assert_eq!(end, crate::supervision::ServiceEnd::Signal);
 }
 
 #[skuld::test]

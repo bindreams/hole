@@ -58,17 +58,10 @@ fn sweep_wiring_reports_and_deletes_bridge_marker() {
     assert!(!marker.exists(), "marker deleted");
 }
 
-#[skuld::test]
-fn shutdown_reason_keys_on_marker() {
-    use crate::target::SessionEvent;
-    assert_eq!(super::shutdown_reason(true), SessionEvent::CutoverRestart);
-    assert_eq!(super::shutdown_reason(false), SessionEvent::ProcessExiting);
-}
-
 /// The marker is there from the claim on, and no successor comes before the cutover is launched.
 #[skuld::test]
 fn a_shutdown_is_a_cutover_only_once_the_cutover_is_launched() {
-    use crate::target::SessionEvent;
+    use crate::supervision::ServiceEnd;
     use util::versioned_file::CreateOutcome;
 
     #[allow(clippy::disallowed_methods)]
@@ -89,24 +82,24 @@ fn a_shutdown_is_a_cutover_only_once_the_cutover_is_launched() {
             .unwrap()
             .unwrap()
     };
-    let event = || super::shutdown_event(&lifecycle, dir.path());
+    let end = || super::shutdown_end(&lifecycle, dir.path());
 
-    assert_eq!(event(), SessionEvent::ProcessExiting, "no update");
+    assert_eq!(end(), ServiceEnd::Signal, "no update");
     assert_eq!(claim(), CreateOutcome::Created);
-    assert_eq!(event(), SessionEvent::ProcessExiting, "claimed");
+    assert_eq!(end(), ServiceEnd::Signal, "claimed");
     let failed = lifecycle.launch_cutover(|| Err(io::Error::other("no child"))).unwrap();
     failed.unwrap_err();
-    assert_eq!(event(), SessionEvent::ProcessExiting, "not launched");
+    assert_eq!(end(), ServiceEnd::Signal, "not launched");
     lifecycle.launch_cutover(|| Ok(())).unwrap().unwrap();
-    assert_eq!(event(), SessionEvent::CutoverRestart, "launched");
+    assert_eq!(end(), ServiceEnd::Cutover, "launched");
     assert_eq!(claim(), CreateOutcome::Taken);
-    assert_eq!(event(), SessionEvent::CutoverRestart, "a second update is refused");
+    assert_eq!(end(), ServiceEnd::Cutover, "a second update is refused");
 
     // That cutover failed before it restarted the bridge, and another update follows.
     hole_common::update_marker::clear(dir.path()).unwrap();
-    assert_eq!(event(), SessionEvent::ProcessExiting, "failed");
+    assert_eq!(end(), ServiceEnd::Signal, "failed");
     assert_eq!(claim(), CreateOutcome::Created);
-    assert_eq!(event(), SessionEvent::ProcessExiting, "claimed again");
+    assert_eq!(end(), ServiceEnd::Signal, "claimed again");
 }
 
 #[skuld::test]

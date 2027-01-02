@@ -138,7 +138,7 @@ async fn a_stop_during_a_start_waits_for_the_teardown_of_that_start() {
     tokio::select! {
         biased;
         () = held.entered.notified() => {}
-        () = &mut serve => panic!("the stop did not wait for the start to put back what it had done"),
+        _ = &mut serve => panic!("the stop did not wait for the start to put back what it had done"),
     }
     assert!(poll_once(serve.as_mut()).is_pending());
     held.gate.notify_one();

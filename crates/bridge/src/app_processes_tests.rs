@@ -31,13 +31,13 @@ fn install(folder: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
-fn this_binary() -> PathBuf {
+pub(crate) fn this_binary() -> PathBuf {
     std::env::current_exe().expect("current_exe")
 }
 
 /// Copies `program` to `to` and signs the copy as `identifier`, with no certificate.
 #[cfg(target_os = "macos")]
-fn signed_copy(program: &Path, to: &Path, identifier: &str) -> PathBuf {
+pub(crate) fn signed_copy(program: &Path, to: &Path, identifier: &str) -> PathBuf {
     let folder = to.parent().expect("a file in a folder");
     std::fs::create_dir_all(folder).expect("create the folder");
     // Signed outside the bundle: `codesign` signs the whole bundle when given its executable.
@@ -89,6 +89,40 @@ fn lookalikes(folder: &Path) -> Vec<PathBuf> {
         // The helper is the same binary as the app, with the same signature.
         signed_copy(&this_binary(), &folder.join("com.hole.bridge"), "com.hole.app"),
     ]
+}
+
+/// Watches the installed bridge's process, `pid`, until it ends, one call at a time. A panic names the call that failed.
+/// Prints `watching` before it waits. For a process in an ordinary account: the bridge is root's.
+#[cfg(target_os = "macos")]
+pub(crate) fn watch_the_helper(pid: u32) {
+    use cosca::identity::Resolved;
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    assert_ne!(unsafe { libc::geteuid() }, 0, "precondition: an ordinary account");
+    let pids = super::os::listed_pids(1024).expect("proc_listallpids");
+    assert!(pids.contains(&pid), "proc_listallpids leaves the bridge out");
+    let identity = super::os::signing_identity(pid).expect("csops, for the signing identity");
+    assert_eq!(String::from_utf8_lossy(&identity), "com.hole.app", "csops");
+    let name = super::os::start_name(pid).expect("proc_pidinfo, for the start name");
+    assert_eq!(String::from_utf8_lossy(&name), "com.hole.bridge", "proc_pidinfo");
+    let Resolved::Found(id) = ProcessId::of(pid) else {
+        panic!("ProcessId::of (proc_pidinfo, for the start time) does not find it");
+    };
+    let opened = cosca::Process::open(id).expect("Process::open (kevent, EVFILT_PROC)");
+    let opened = opened.expect("Process::open (kevent, EVFILT_PROC) finds no process");
+    assert_eq!(opened.is_alive(), Liveness::Alive, "is_alive of the running bridge");
+    let found = super::running_helper()
+        .expect("running_helper")
+        .expect("running_helper finds none");
+    assert_eq!(found.id(), id, "running_helper");
+
+    println!("watching");
+    found.wait().expect("Process::wait (kevent, NOTE_EXIT)");
+
+    assert_eq!(
+        found.is_alive(),
+        Liveness::Dead,
+        "is_alive of the bridge that has ended"
+    );
 }
 
 /// The running apps. On Windows only the processes `pids` are looked at: the machine may run a Hole of its own, which an
@@ -378,43 +412,83 @@ fn a_program_with_no_valid_signature_is_listed_only_under_hole_s_name() {
     assert!(!pids.contains(&program.pid()), "a program of another name is listed");
 }
 
+/// A status reading asks it, and must not start or wait for anything.
+#[cfg(target_os = "macos")]
+#[skuld::test(labels = [HOLE_PROCESSES], serial = HOLE_PROCESSES)]
+fn the_installed_bridge_is_found_while_it_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = EchoChild::spawn_from(&install(dir.path()));
+    assert!(!super::helper_runs().unwrap(), "the app is taken for the bridge");
+    let helper = signed_copy(&this_binary(), &dir.path().join("com.hole.bridge"), "com.hole.app");
+    let mut bridge = EchoChild::spawn_from(&helper);
+
+    assert!(super::helper_runs().unwrap());
+    let found = super::running_helper()
+        .unwrap()
+        .expect("the running bridge is not found");
+    assert_eq!(found.id(), bridge.identity());
+
+    assert!(bridge.release_and_wait().success());
+    assert!(!super::helper_runs().unwrap(), "a bridge that has ended is found");
+    assert!(super::running_helper().unwrap().is_none());
+    assert!(app.release_and_wait().success());
+}
+
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn a_process_is_told_by_its_signature_and_the_name_it_was_started_by() {
+    use super::os::Program;
     use io::ErrorKind::{InvalidData, PermissionDenied};
     type Answer = io::Result<&'static str>;
     let code = |code| Err(io::Error::from_raw_os_error(code));
     // An answer of the kernel's that could not be parsed.
     let unparsed = || Err(InvalidData.into());
-    let rows: [(Answer, Answer, Result<bool, io::ErrorKind>); 20] = [
-        (Ok("com.hole.app"), Ok("hole"), Ok(true)),
-        (Ok("com.hole.app"), Ok("renamed"), Ok(true)),
-        (Ok("com.hole.app"), Ok("com.hole.bridge"), Ok(false)),
-        (Ok("com.hole.app"), code(libc::ESRCH), Ok(false)),
-        (Ok("com.hole.app"), code(libc::EPERM), Err(PermissionDenied)),
-        (Ok("com.example.other"), Ok("hole"), Ok(false)),
-        (code(libc::ESRCH), Ok("hole"), Ok(false)),
-        (code(libc::ERANGE), Ok("hole"), Ok(false)),
+    type Told = Result<bool, io::ErrorKind>;
+    const DENIED: Told = Err(PermissionDenied);
+    // Beside each process: whether it is the app or a `hole` command, and whether it is the installed bridge.
+    let rows: [(Answer, Answer, Told, Told); 26] = [
+        (Ok("com.hole.app"), Ok("hole"), Ok(true), Ok(false)),
+        (Ok("com.hole.app"), Ok("renamed"), Ok(true), Ok(false)),
+        (Ok("com.hole.app"), Ok("com.hole.bridge"), Ok(false), Ok(true)),
+        (Ok("com.hole.app"), code(libc::ESRCH), Ok(false), Ok(false)),
+        (Ok("com.hole.app"), code(libc::EPERM), DENIED, DENIED),
+        (Ok("com.example.other"), Ok("hole"), Ok(false), Ok(false)),
+        (Ok("com.example.other"), Ok("com.hole.bridge"), Ok(false), Ok(false)),
+        (code(libc::ESRCH), Ok("hole"), Ok(false), Ok(false)),
+        (code(libc::ESRCH), Ok("com.hole.bridge"), Ok(false), Ok(false)),
+        (code(libc::ERANGE), Ok("hole"), Ok(false), Ok(false)),
+        (code(libc::ERANGE), Ok("com.hole.bridge"), Ok(false), Ok(false)),
         // No signature that is valid: macOS 27.2 answers ENOENT, and XNU's published source also EINVAL.
-        (code(libc::ENOENT), Ok("hole"), Ok(true)),
-        (code(libc::EINVAL), Ok("hole"), Ok(true)),
-        (code(libc::ENOENT), Ok("program"), Ok(false)),
-        (code(libc::EINVAL), Ok("program"), Ok(false)),
-        (code(libc::ENOENT), code(libc::ESRCH), Ok(false)),
-        (code(libc::ENOENT), code(libc::EPERM), Err(PermissionDenied)),
+        (code(libc::ENOENT), Ok("hole"), Ok(true), Ok(false)),
+        (code(libc::EINVAL), Ok("hole"), Ok(true), Ok(false)),
+        (code(libc::ENOENT), Ok("com.hole.bridge"), Ok(false), Ok(true)),
+        (code(libc::EINVAL), Ok("com.hole.bridge"), Ok(false), Ok(true)),
+        (code(libc::ENOENT), Ok("program"), Ok(false), Ok(false)),
+        (code(libc::EINVAL), Ok("program"), Ok(false), Ok(false)),
+        (code(libc::ENOENT), code(libc::ESRCH), Ok(false), Ok(false)),
+        (code(libc::ENOENT), code(libc::EPERM), DENIED, DENIED),
         // Any other failure says nothing of the signature.
-        (code(libc::EPERM), Ok("hole"), Err(PermissionDenied)),
-        (code(libc::EPERM), Ok("program"), Ok(false)),
-        (code(libc::EPERM), code(libc::ESRCH), Ok(false)),
-        (code(libc::EPERM), code(libc::EPERM), Err(PermissionDenied)),
-        (unparsed(), Ok("hole"), Err(InvalidData)),
-        (unparsed(), Ok("program"), Ok(false)),
+        (code(libc::EPERM), Ok("hole"), DENIED, Ok(false)),
+        (code(libc::EPERM), Ok("com.hole.bridge"), Ok(false), DENIED),
+        (code(libc::EPERM), Ok("program"), Ok(false), Ok(false)),
+        (code(libc::EPERM), code(libc::ESRCH), Ok(false), Ok(false)),
+        (code(libc::EPERM), code(libc::EPERM), DENIED, DENIED),
+        (unparsed(), Ok("hole"), Err(InvalidData), Ok(false)),
+        (unparsed(), Ok("program"), Ok(false), Ok(false)),
     ];
-    let raw = |answer: Answer| answer.map(|text| text.as_bytes().to_vec());
-    for (identity, name, expected) in rows {
-        let row = format!("signed as {identity:?}, started as {name:?}");
-        let got = super::os::is_app(1, raw(identity), || raw(name));
-        assert_eq!(got.map_err(|error| error.kind()), expected, "{row}");
+    let raw = |answer: &Answer| match answer {
+        Ok(text) => Ok(text.as_bytes().to_vec()),
+        Err(error) => Err(match error.raw_os_error() {
+            Some(code) => io::Error::from_raw_os_error(code),
+            None => error.kind().into(),
+        }),
+    };
+    for (identity, name, is_app, is_helper) in rows {
+        for (program, expected) in [(Program::App, is_app), (Program::Helper, is_helper)] {
+            let row = format!("{program:?}: signed as {identity:?}, started as {name:?}");
+            let got = super::os::runs(program, 1, raw(&identity), || raw(&name));
+            assert_eq!(got.map_err(|error| error.kind()), expected, "{row}");
+        }
     }
 }
 
@@ -433,7 +507,7 @@ fn a_signature_that_cannot_be_read_is_logged_for_a_process_of_another_name() {
     let denied = io::Error::from_raw_os_error(libc::EPERM);
     let text = denied.to_string();
 
-    let got = super::os::is_app(4321, Err(denied), || Ok(b"program".to_vec()));
+    let got = super::os::runs(super::os::Program::App, 4321, Err(denied), || Ok(b"program".to_vec()));
 
     drop(guard);
     assert!(!got.expect("a process of another name failed the listing"));

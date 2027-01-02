@@ -359,9 +359,31 @@ impl IpcServer {
         Self::bind_state(state)
     }
 
+    /// [`Self::bind_with_log_dir`] for the installed service, with the `listener` it has at `path` already. Its
+    /// permissions are set as after a bind.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn of_the_service<P: Proxy + 'static, R: Routing + 'static>(
+        listener: LocalListener,
+        path: &Path,
+        proxy: Arc<Mutex<ProxyManager<P, R>>>,
+        version: &str,
+        log_dir: PathBuf,
+        lifecycle: Lifecycle,
+        service_folder: ServiceFolder,
+    ) -> Self {
+        let mut state = IpcState::new(proxy, version, log_dir, path.to_owned(), lifecycle);
+        state.service_folder = Some(service_folder);
+        Self::on_listener(listener, state)
+    }
+
     /// As [`Self::bind_with_log_dir`], from a `state` already built, at its socket path.
     pub(crate) fn bind_state<P: Proxy + 'static, R: Routing + 'static>(state: IpcState<P, R>) -> std::io::Result<Self> {
         let listener = LocalListener::bind_restricted(&state.socket_path).map_err(crate::socket::NotBound::wrap)?;
+        Ok(Self::on_listener(listener, state))
+    }
+
+    /// The server of `state` on `listener`, which is at its socket path. Sets the socket's final permissions.
+    fn on_listener<P: Proxy + 'static, R: Routing + 'static>(listener: LocalListener, state: IpcState<P, R>) -> Self {
         if let Err(e) = apply_socket_permissions(&state.socket_path) {
             warn!(error = &e as &dyn std::error::Error, "failed to set socket permissions");
         }
@@ -372,7 +394,7 @@ impl IpcServer {
         let version = state.version.clone();
         let state = Arc::new(state);
         let router = build_router(Arc::clone(&state), &version);
-        Ok(Self {
+        Self {
             listener,
             router,
             lifecycle,
@@ -385,7 +407,7 @@ impl IpcServer {
                 drop(covers);
                 state.publish_status(writer)
             }),
-        })
+        }
     }
 
     /// Makes `Status` say what was repaired of the service's folders, and an update be refused if the log folder cannot be
@@ -444,7 +466,8 @@ impl IpcServer {
 
     /// Accept connections, each handled in a task of its own, until `stop`
     /// completes. Then, in this order: close the socket, so that a new client
-    /// gets an error and not a wait (its file stays); abort the connection
+    /// gets an error and not a wait (its file stays), or, where launchd holds
+    /// the socket too, waits for the next bridge; abort the connection
     /// tasks and wait for them to finish; wait for the settings changes
     /// ([`DetachedWork::finish_settings_changes`]), then for the work that has
     /// the proxy ([`DetachedWork::finish_proxy_work`]), then for the writes of
@@ -2047,8 +2070,8 @@ pub(crate) fn build_sddl(group_sid: &str, member_sids: &[String]) -> String {
 /// Set socket file ownership to root:hole and mode 0660 on macOS.
 ///
 /// This is the second phase of socket permission setup. The first phase
-/// (`bind_restricted` in `socket.rs`) leaves the socket with mode 0600. This
-/// function then sets ownership to root:hole and widens the mode to 0660. Only
+/// (`bind_restricted` in `socket.rs`) leaves the socket with mode 0600; one
+/// that launchd made has the permissions of the plist. This function then sets ownership to root:hole and widens the mode to 0660. Only
 /// the bridge calls it, on its own socket: at each bind, and when a client asks
 /// it to refresh ([`handle_refresh_access`]). A socket left root-only is an error, except where there is no `hole` group:
 /// then it is set to mode 0600 and that is `Ok`. A group that cannot be looked up is an error and the socket is left as

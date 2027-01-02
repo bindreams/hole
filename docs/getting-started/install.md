@@ -125,6 +125,8 @@ The service is installed the first time you connect. Hole shows a dialog titled 
 bridge is not installed and offers **Install** or **Later**. Choose **Install**, then enter your Mac's administrator
 password when macOS asks. After that, connecting asks for nothing. **Later** leaves Hole unable to connect.
 
+macOS starts the service with the Mac, and again when Hole needs it.
+
 To remove the helper, choose **Uninstall Helper...** from the **Hole** menu.
 ```
 ````

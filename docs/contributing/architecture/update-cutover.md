@@ -99,8 +99,9 @@ The actor runs inline in the bridge, on a task spawned before the handler sends 
 running after the response: the marker is already written. It swaps first, and then runs `launchctl kill SIGTERM`
 against its own service. SIGTERM takes the graceful shutdown (`pm.stop_with()`); the routes and DNS tear down, and what
 the shutdown does to a cover while the marker is set is on [the kill switch page](kill-switch.md#transitions). It does
-not wait and does not start anything: it cannot return past its own SIGTERM. launchd's `KeepAlive=true` respawns the
-now-swapped binary.
+not wait and does not start anything: it cannot return past its own SIGTERM. The bridge ends with exit code 75
+(`ServiceEnd::Cutover` in {src}`crates/bridge/src/supervision.rs`), and launchd starts the now-swapped binary after any
+exit code but 0. A start that comes less than 10 seconds after the last one waits for the rest of them.
 ```
 ````
 
@@ -115,7 +116,7 @@ does two jobs:
   build does not read, as 0.6.0, 0.7.0 and 0.7.1 write: an app started during an update from one of them shows the
   failure until the new bridge's sweep, and the first reply after the sweep retracts it.
 - The bridge's shutdown reads it to name its cause: with a marker set and the cutover launched the event is
-  `CutoverRestart`, otherwise `ProcessExiting` (`shutdown_event` in {src}`crates/bridge/src/foreground.rs`). Only the *transient* cover's fate
+  `CutoverRestart`, otherwise `ProcessExiting` (`shutdown_end` in {src}`crates/bridge/src/foreground.rs`). Only the *transient* cover's fate
   depends on the choice: `transient_cover_disposition` keeps it for `CutoverRestart` and releases it for
   `ProcessExiting`. The standing cover goes through `cover_step` for either event, as T10 of the [kill switch
   Transitions table](kill-switch.md#transitions) says.

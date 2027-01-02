@@ -219,6 +219,6 @@ fn macos_sequence_is_swap_then_graceful_shutdown() {
     // then triggers its OWN graceful shutdown (SIGTERM rides pm.stop_with(), so the
     // marker-conditional disarm fires). It does NOT wait-for-exit or start: the
     // inline actor SIGTERMs its own process, so a self-wait + explicit start are
-    // unreachable — launchd's KeepAlive=true respawns the now-swapped binary.
+    // unreachable: launchd starts the now-swapped binary after exit code 75.
     assert_eq!(*os.calls.borrow(), ["swap", "trigger_graceful_shutdown"]);
 }

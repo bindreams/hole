@@ -568,7 +568,7 @@ pub fn install_bridge() -> Result<(), Box<dyn std::error::Error>> {
         },
         hole_bridge::platform::os::install_as,
         hole_bridge::platform::os::repair_interrupted_change,
-        // On macOS, install() already bootstraps with RunAtLoad=true, so the bridge starts automatically.
+        // On macOS the install has launchd load the job, which starts the bridge.
         // On Windows, we need to explicitly start the service.
         || {
             #[cfg(target_os = "windows")]

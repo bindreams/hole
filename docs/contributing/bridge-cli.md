@@ -27,7 +27,11 @@ Options of `bridge run`:
   service's own directory (`/var/db/hole/state` on macOS). While your bridge runs there, `hole bridge uninstall` removes
   the service but cannot lift the kill switch's block and fails: end your bridge and uninstall again. After a reinstall
   the new service does not answer until your bridge has ended. On macOS a bridge run this way refuses an update: an
-  update needs the installed service. A bridge run without elevation cannot make its socket in the default location: on
+  update needs the installed service. Where Hole is installed on a Mac, launchd holds the default socket, and a bridge
+  run by hand there takes its name over: after it ends, nothing reaches the installed bridge until the job is loaded
+  again. Take the job out first with `sudo launchctl bootout system/com.hole.bridge`, and load it again afterwards with
+  `sudo launchctl bootstrap system /Library/LaunchDaemons/com.hole.bridge.plist`, or name another place with
+  `--socket-path`. A bridge run without elevation cannot make its socket in the default location: on
   Windows once the folder of Hole's service exists, on macOS never. Run it elevated, or name another place with
   `--socket-path`. `hole proxy` and `ipc-send` use the default socket only; the app reaches another through
   `HOLE_BRIDGE_SOCKET`.

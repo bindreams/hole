@@ -75,7 +75,7 @@ pub async fn end_left_plugins(state_dir: &Path) -> LeftPluginsEnded {
 }
 
 /// Recover the routes a previous bridge left behind, then run `serve` and, in a task of its own, the reconcile of the
-/// persisted target. Runs once, after the IPC socket is bound, and returns when both have ended.
+/// persisted target. Runs once, after the IPC socket is bound, and returns what `serve` did once both have ended.
 ///
 /// Whatever must be done before a client is answered comes before this call. `serve` ends with the root token of
 /// `lifecycle`, which also ends the reconcile's start.
@@ -85,12 +85,13 @@ pub async fn end_left_plugins(state_dir: &Path) -> LeftPluginsEnded {
 /// runs at once, and the reconcile takes the proxy when the system tells. The same task applies the choice at each start
 /// of the computer that this process lives through, and from the moment the bridge serves tries again a connection that
 /// failed to start: no two starts of the bridge's own begin at once.
-pub async fn recover_then_reconcile<P, R, D>(
+pub async fn recover_then_reconcile<P, R, D, T>(
     proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
     lifecycle: &Lifecycle,
     left_plugins: LeftPluginsEnded,
-    serve: impl Future<Output = ()>,
-) where
+    serve: impl Future<Output = T>,
+) -> T
+where
     P: Proxy + 'static,
     R: Routing + 'static,
     D: Dns + 'static,
@@ -102,18 +103,19 @@ pub async fn recover_then_reconcile<P, R, D>(
         serve,
         crate::route_recovery::recover_bridge_routes,
     )
-    .await;
+    .await
 }
 
 /// [`recover_then_reconcile`] with the route-recovery verdict injected, for
 /// tests: the real one finds a live cover only with elevation.
-pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
+pub(crate) async fn recover_then_reconcile_with<P, R, D, F, T>(
     proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
     lifecycle: &Lifecycle,
     _left_plugins: LeftPluginsEnded,
-    serve: impl Future<Output = ()>,
+    serve: impl Future<Output = T>,
     recover: F,
-) where
+) -> T
+where
     P: Proxy + 'static,
     R: Routing + 'static,
     D: Dns + 'static,
@@ -155,8 +157,9 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
             keep_connected(&proxy, &lifecycle, &boot, driver, unanswered, startups, pending).await;
         }
     });
-    serve.await;
+    let served = serve.await;
     reconcile.await.expect("it catches the panic of each reconcile");
+    served
 }
 
 /// What Status tells when a start of the bridge's own has panicked and no session runs.

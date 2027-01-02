@@ -1085,7 +1085,8 @@ fn handle_bridge(started_file: Option<&std::path::Path>, action: BridgeAction, f
 
             let socket_path = socket_path.unwrap_or_else(hole_common::protocol::default_bridge_socket_path);
 
-            let result: Result<(), Box<dyn std::error::Error>> = match folders {
+            // The exit code of the end it came to.
+            let result: Result<i32, Box<dyn std::error::Error>> = match folders {
                 #[cfg(target_os = "macos")]
                 StartFolders::Service { outer, state_dir } => hole_bridge::platform::os::run(
                     &socket_path,
@@ -1095,10 +1096,12 @@ fn handle_bridge(started_file: Option<&std::path::Path>, action: BridgeAction, f
                     own_group,
                     crate::embedded_plugins::PLUGINS,
                     *outer,
-                ),
+                )
+                .map(hole_bridge::supervision::ServiceEnd::exit_code),
                 #[cfg(target_os = "windows")]
                 StartFolders::Service { outer, state_dir } => {
                     hole_bridge::platform::os::run(&socket_path, &state_dir, &log_dir, hole::version::VERSION, *outer)
+                        .map(|()| 0)
                         .map_err(|e| Box::new(e) as _)
                 }
                 StartFolders::Own(state) => match foreground_source(plugin_dir, hole_bridge::proxy::BridgeExe::Running)
@@ -1112,16 +1115,19 @@ fn handle_bridge(started_file: Option<&std::path::Path>, action: BridgeAction, f
                         owner_ids,
                         own_group,
                         plugin_source,
-                    ),
+                    )
+                    .map(|()| 0),
                     Err(e) => Err(format!("cannot use the --plugin-dir folder: {e}").into()),
                 },
             };
 
-            if let Err(e) = result {
-                report_run_failure(service, &*e);
-                return 1;
+            match result {
+                Ok(code) => code,
+                Err(e) => {
+                    report_run_failure(service, &*e);
+                    1
+                }
             }
-            0
         }
         BridgeAction::Install {
             log_dir: _, // consumed by `resolve_cli_log_dir` already

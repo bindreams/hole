@@ -34,7 +34,7 @@ pub trait ServiceHold {
 /// from a detached child (a service cannot restart itself), so it needs both
 /// `stop_service_wait_stopped` and `start_service_wait_running`. macOS runs the
 /// actor INLINE in the bridge, so the stop step SIGTERMs its own process and the
-/// restart is launchd's `KeepAlive` respawn — the start method is never called.
+/// restart is launchd's, after the exit code of `ServiceEnd::Cutover` — the start method is never called.
 pub trait CutoverOs {
     /// Swap the bare binaries into place by rename (running images keep their
     /// old inode; the canonical path flips, which `same_file::Handle` identity
@@ -50,7 +50,7 @@ pub trait CutoverOs {
     /// waits for a real STOPPED. On macOS this `launchctl kill SIGTERM`s its own
     /// process — a graceful shutdown that rides `pm.stop_with()` so the
     /// marker-conditional disarm fires; it does not wait (a self-wait is
-    /// unreachable) and `KeepAlive` respawns the new binary.
+    /// unreachable) and launchd starts the new binary.
     fn stop_service_wait_stopped(&mut self) -> std::io::Result<()>;
     /// Put the service's start type right for the start that follows, and say
     /// what was found: an interrupted uninstall's or update's Disabled start type is reset,
@@ -59,7 +59,7 @@ pub trait CutoverOs {
     fn repair_start_type(&mut self) -> std::io::Result<RepairStep>;
     /// Start the bridge service and wait until it is really running
     /// (`StartService` + `NotifyServiceStatusChange(RUNNING)`). WINDOWS ONLY —
-    /// macOS restart is `KeepAlive`-driven and never calls this.
+    /// the macOS restart is launchd's and never calls this.
     #[cfg(target_os = "windows")]
     fn start_service_wait_running(&mut self) -> std::io::Result<()>;
 }
@@ -100,8 +100,8 @@ impl CutoverOutcome {
 /// - macOS: swap both images FIRST, then trigger the bridge's own graceful
 ///   shutdown (SIGTERM rides `pm.stop_with()`, so the marker-conditional disarm
 ///   fires). It returns there: the inline actor SIGTERMs its own process, so a
-///   self-wait + explicit start would be unreachable. launchd's `KeepAlive=true`
-///   respawns the now-swapped binary (swap precedes shutdown), and the standing
+///   self-wait + explicit start would be unreachable. launchd starts the
+///   now-swapped binary after exit code 75 (swap precedes shutdown), and the standing
 ///   pf cover + Adopt hold the gap.
 pub fn run_cutover<O: CutoverOs>(os: &mut O) -> std::io::Result<CutoverOutcome> {
     #[cfg(target_os = "windows")]

@@ -3,13 +3,20 @@
 use std::path::{Path, PathBuf};
 use tracing::info;
 
+use crate::app_processes;
 use crate::boot_session::macos::record_for_the_service;
 use crate::dir_ops::{read_vouched_file, OwnedFile};
+use crate::disable_record::{DisabledBy, DisabledState};
+use crate::group::{group_gid, GROUP_NAME};
 use crate::own_folders::service::{OuterFolders, ServiceFolders};
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
 use crate::proxy::PluginSource;
 use crate::public_status::StatusWriter;
 use crate::service_start::{InstallNotice, InstallStart};
+use crate::supervision::ServiceEnd;
+
+#[path = "macos/launchd_socket.rs"]
+mod launchd_socket;
 
 // Constants ===========================================================================================================
 
@@ -30,6 +37,8 @@ pub const PLUGIN_DIR: &str = "/Library/Application Support/Hole";
 /// A folder only root can write, where a plugin that extracts itself at run time puts what it extracts. Outside
 /// [`PLUGIN_DIR`] on purpose: repair removes what it does not recognize there.
 pub const SERVICE_RUNTIME_DIR: &str = "/var/run/hole";
+/// The exit code of a service that an update restarts: `EX_TEMPFAIL`, for [`generate_plist`]'s `KeepAlive`.
+pub const CUTOVER_EXIT_CODE: i32 = 75;
 
 /// The service's plugin folder and its owner, root.
 fn plugin_dir_layout() -> PluginDirLayout {
@@ -57,7 +66,12 @@ pub fn explicit_plugin_source(dir: PathBuf) -> std::io::Result<PluginSource> {
 
 // Plist generation ====================================================================================================
 
-/// Generate the launchd plist XML for the bridge.
+/// Generate the launchd plist XML for the bridge. `hole_gid` is the group whose members may connect: without one only
+/// root may, until the bridge sets the socket's permissions itself ([`crate::ipc`]).
+///
+/// launchd starts the job at boot, on a connection to its socket, and again after any end but exit code 0
+/// ([`ServiceEnd::exit_code`]). It sends SIGKILL `ExitTimeOut` seconds after it told a bridge to stop, which must cover
+/// the teardown with its wait of up to 30 s for the plugins.
 ///
 /// Note: we deliberately do NOT set `StandardOutPath` / `StandardErrorPath`.
 /// The bridge installs an FD-level stdio redirect in
@@ -65,7 +79,15 @@ pub fn explicit_plugin_source(dir: PathBuf) -> std::io::Result<PluginSource> {
 /// `tracing` pipeline and writes them to the rolling daily file under
 /// `{log_dir}/bridge.log`. A launchd-side capture would only produce
 /// duplicate files.
-pub fn generate_plist(binary_path: &str) -> String {
+pub fn generate_plist(binary_path: &str, hole_gid: Option<u32>) -> String {
+    // A plist has no octal numbers.
+    let (mode, group) = match hole_gid {
+        Some(gid) => (
+            0o660,
+            format!("\n            <key>SockPathGroup</key>\n            <integer>{gid}</integer>"),
+        ),
+        None => (0o600, String::new()),
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -88,7 +110,24 @@ pub fn generate_plist(binary_path: &str) -> String {
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <true/>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ExitTimeOut</key>
+    <integer>60</integer>
+    <key>Sockets</key>
+    <dict>
+        <key>{socket_key}</key>
+        <dict>
+            <key>SockPathName</key>
+            <string>{socket_path}</string>
+            <key>SockPathMode</key>
+            <integer>{mode}</integer>
+            <key>SockPathOwner</key>
+            <integer>0</integer>{group}
+        </dict>
+    </dict>
 </dict>
 </plist>
 "#,
@@ -96,8 +135,12 @@ pub fn generate_plist(binary_path: &str) -> String {
         binary_path = binary_path,
         log_dir = SERVICE_LOG_DIR,
         state_dir = SERVICE_STATE_DIR,
+        socket_key = launchd_socket::SOCKET_KEY.to_str().expect("an ASCII constant"),
+        socket_path = hole_common::protocol::default_bridge_socket_path().display(),
     )
 }
+
+const PLIST_MODE: u32 = 0o644;
 
 // launchctl helper ====================================================================================================
 
@@ -167,10 +210,11 @@ fn bootout(label: &str, logged: &mut Option<std::process::Output>) -> std::io::R
 
 // Install/uninstall ===================================================================================================
 
-/// What [`install_as`] writes: the new binary, already read, and the helper's and the plist's places, in folders only
-/// root can change, held open since the check.
+/// What [`install_as`] writes: the new binary and the id of the `hole` group, already read, and the helper's and the
+/// plist's places, in folders only root can change, held open since the check.
 pub struct InstallTarget {
     binary: Vec<u8>,
+    hole_gid: Option<u32>,
     helper: OwnedFile,
     plist: OwnedFile,
 }
@@ -300,20 +344,32 @@ impl ServiceFiles {
     pub(crate) fn open_target(&self, source_binary: &Path) -> std::io::Result<InstallTarget> {
         let [helper, plist] = OwnedFile::open([&self.helper, &self.plist], self.owner)?;
         let binary = read_vouched_file(source_binary)?;
-        Ok(InstallTarget { binary, helper, plist })
+        let hole_gid = group_gid(GROUP_NAME)?;
+        Ok(InstallTarget {
+            binary,
+            hole_gid,
+            helper,
+            plist,
+        })
+    }
+
+    /// The text of the plist of these files.
+    fn plist_text(&self, hole_gid: Option<u32>) -> String {
+        let helper = self
+            .helper
+            .to_str()
+            .expect("the helper path is UTF-8: a constant outside tests");
+        generate_plist(helper, hole_gid)
     }
 }
 
 /// Writes the helper and the plist to `target` ([`ServiceFiles::open_target`]) as new files given to `files.owner`
 /// before they take their names.
 pub(crate) fn write_service_files(files: &ServiceFiles, target: &InstallTarget) -> std::io::Result<()> {
-    let helper_path = files
-        .helper
-        .to_str()
-        .expect("the helper path is UTF-8: a constant outside tests");
-    let plist = generate_plist(helper_path);
     target.helper.write(&target.binary, 0o755)?;
-    target.plist.write(plist.as_bytes(), 0o644)
+    target
+        .plist
+        .write(files.plist_text(target.hole_gid).as_bytes(), PLIST_MODE)
 }
 
 /// launchd's "could not find the specified service" status, as `launchctl`
@@ -392,8 +448,8 @@ fn probe_registration() -> Registration {
 /// answer; why is in the stop step of "The order of an uninstall" in
 /// `docs/contributing/architecture/kill-switch-uninstall.md`.
 ///
-/// `bootout`, not [`stop`]'s SIGTERM: the plist sets `KeepAlive`, so launchd
-/// relaunches a bare-signalled daemon.
+/// `bootout`, not [`stop`]'s SIGTERM: launchd starts a job it still has again,
+/// on the next connection to its socket if not at once.
 pub fn ensure_stopped() -> std::io::Result<()> {
     let system_label = format!("system/{LAUNCHD_LABEL}");
     let mut logged = None;
@@ -600,13 +656,23 @@ pub fn repair_interrupted_change() -> std::io::Result<crate::service_start::Repa
 }
 
 /// launchd has no start type to disable, so the bridge is never disabled.
-pub fn disabled_by() -> std::io::Result<Option<crate::disable_record::DisabledBy>> {
+pub fn disabled_by() -> std::io::Result<Option<DisabledBy>> {
     Ok(None)
 }
 
-/// [`disabled_by`] for the GUI's status.
-pub fn disabled_state() -> std::io::Result<crate::disable_record::DisabledState> {
-    Ok(crate::disable_record::DisabledState::NotDisabled)
+/// What keeps a bridge that is installed and not running from being started, for the GUI's status. launchd starts one
+/// whose job it has on a connect. A plist without a job is what a cut-short install or uninstall leaves until the
+/// computer restarts, and installing again repairs it.
+pub fn disabled_state() -> std::io::Result<DisabledState> {
+    is_loaded().map(startable)
+}
+
+/// [`disabled_state`]'s answer from [`is_loaded`]'s.
+fn startable(loaded: bool) -> DisabledState {
+    match loaded {
+        true => DisabledState::NotDisabled,
+        false => DisabledState::By(DisabledBy::InterruptedChange),
+    }
 }
 
 /// launchd has no disabled start type to undo, so `hole bridge enable` has no
@@ -618,15 +684,18 @@ pub fn enable() -> std::io::Result<()> {
     ))
 }
 
-/// Whether launchd has the bridge's job loaded. The plist sets `RunAtLoad` and `KeepAlive`, so launchd runs a loaded
-/// job: loaded is how launchd reports the service started, as `SERVICE_RUNNING` is on Windows. It does not say a
-/// bridge process exists at this moment; launchd may be restarting it.
+/// Whether a process of the installed bridge runs. It asks the kernel and never connects, which would start one.
 pub fn is_running() -> std::io::Result<bool> {
-    running_verdict(probe_registration())
+    app_processes::helper_runs()
 }
 
-/// [`is_running`]'s answer from a [`Registration`]. Pure, so the arm that must not answer is testable without launchd.
-fn running_verdict(registration: Registration) -> std::io::Result<bool> {
+/// Whether launchd has the bridge's job, and so starts a bridge on a connect. It does not say that one runs.
+pub fn is_loaded() -> std::io::Result<bool> {
+    loaded_verdict(probe_registration())
+}
+
+/// [`is_loaded`]'s answer from a [`Registration`]. Pure, so the arm that must not answer is testable without launchd.
+fn loaded_verdict(registration: Registration) -> std::io::Result<bool> {
     match registration {
         Registration::Loaded => Ok(true),
         Registration::Absent => Ok(false),
@@ -636,7 +705,7 @@ fn running_verdict(registration: Registration) -> std::io::Result<bool> {
     }
 }
 
-/// Run the bridge directly (called by launchd).
+/// Run the bridge directly (called by launchd). Returns why it ended, which is the process's exit code.
 ///
 /// `log_dir` is the directory the crash-marker sweep reads (markers land
 /// next to `bridge.log`).
@@ -651,10 +720,12 @@ pub fn run(
     own_group: crate::own_group::OwnGroup,
     plugins: &'static [EmbeddedPlugin],
     folders: OuterFolders,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<ServiceEnd, Box<dyn std::error::Error>> {
     let folders = folders.root_usable()?;
     let rt = crate::boot::runtime()?;
     rt.block_on(async {
+        // First: no child may inherit the socket, and the bridge starts some below.
+        let activated = launchd_socket::activated_listener()?;
         // The repair of this start writes it; the plugin source reads it.
         let verdict = RepairVerdict::default();
         let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(
@@ -681,19 +752,22 @@ pub fn run(
         let boot = crate::boot_session::macos::ServiceBootSession::in_folder(state_dir);
         let lifecycle = crate::lifecycle::Lifecycle::new(shutdown.clone(), std::sync::Arc::new(boot));
 
-        // The bind keeps no second bridge out: it takes the path over. The
+        // A bind keeps no second bridge out: it takes the path over. The
         // liveness lock below does, before any recovery.
         // Recovery that runs external commands is offloaded via
         // spawn_blocking so a hung command cannot wedge the runtime while the IPC
         // socket is bound but not yet serving.
-        let server = crate::ipc::IpcServer::bind_with_log_dir(
+        let (listener, supervision) = launchd_socket::listener_at(activated, socket_path)?;
+        info!(?supervision, "the service listens");
+        let server = crate::ipc::IpcServer::of_the_service(
+            listener,
             socket_path,
             proxy,
             version,
             log_dir.to_path_buf(),
             lifecycle,
-            Some(crate::cutover::extract::ServiceFolder::system()),
-        )?;
+            crate::cutover::extract::ServiceFolder::system(),
+        );
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
@@ -762,15 +836,15 @@ pub fn run(
         // `shutdown_signal()` handles SIGINT *and* SIGTERM (foreground.rs).
         let lifecycle = server.lifecycle.clone();
         let serve = crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {});
-        crate::boot::recover_then_reconcile(&proxy_shutdown, &lifecycle, left_plugins, serve).await;
+        let end = crate::boot::recover_then_reconcile(&proxy_shutdown, &lifecycle, left_plugins, serve).await;
         crate::status_publisher::end(status).await;
         // The lock last: the proxy manager uses files in the state folder.
         crate::service_stop::drop_last_handle(proxy_shutdown);
         drop(state_folder);
 
-        Ok::<(), Box<dyn std::error::Error>>(())
-    })?;
-    Ok(())
+        info!(?end, "the service ends");
+        Ok(end)
+    })
 }
 
 /// Makes the plugin folder hold what `hole` carries and the runtime folder exist, on a blocking thread, and records
@@ -852,3 +926,7 @@ fn test_marker() -> hole_common::update_marker::MarkerInfo {
 #[cfg(test)]
 #[path = "macos_tests.rs"]
 mod macos_tests;
+
+#[cfg(test)]
+#[path = "macos/launchd_job_tests.rs"]
+pub(crate) mod launchd_job_tests;

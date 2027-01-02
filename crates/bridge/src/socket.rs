@@ -13,6 +13,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 #[cfg(target_os = "macos")]
 mod imp {
     use std::io;
+    use std::os::fd::{AsRawFd as _, OwnedFd};
     use std::path::Path;
     use std::pin::Pin;
     use std::task::{Context, Poll};
@@ -51,6 +52,18 @@ mod imp {
                 return Err(io::Error::last_os_error());
             }
             Ok(listener)
+        }
+
+        /// `socket`, which listens already: somebody else bound it. A child that starts from now on does not inherit it.
+        pub(crate) fn from_listening(socket: OwnedFd) -> io::Result<Self> {
+            // SAFETY: `socket` is open for the whole call.
+            if unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            let listener = std::os::unix::net::UnixListener::from(socket);
+            listener.set_nonblocking(true)?;
+            let inner = tokio::net::UnixListener::from_std(listener)?;
+            Ok(Self { inner })
         }
 
         pub async fn accept(&self) -> io::Result<LocalStream> {

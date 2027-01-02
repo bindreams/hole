@@ -1,41 +1,72 @@
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 use super::*;
 
+/// The plist for a helper at `/opt/hole`, with the lines `socket` in the place of the socket's permissions.
+///
+/// It names no `StandardOutPath` and no `StandardErrorPath`: the bridge logs what it prints itself.
+fn expected_plist(socket: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.hole.bridge</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/opt/hole</string>
+        <string>bridge</string>
+        <string>run</string>
+        <string>--service</string>
+        <string>--log-dir</string>
+        <string>/var/log/hole</string>
+        <string>--state-dir</string>
+        <string>/var/db/hole/state</string>
+        <string>--chown-dirs</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ExitTimeOut</key>
+    <integer>60</integer>
+    <key>Sockets</key>
+    <dict>
+        <key>Listeners</key>
+        <dict>
+            <key>SockPathName</key>
+            <string>/var/run/hole-bridge.sock</string>
+{socket}
+        </dict>
+    </dict>
+</dict>
+</plist>
+"#
+    )
+}
+
+/// The members of `hole` may connect before the bridge has run once.
 #[skuld::test]
-fn plist_contains_label() {
-    let plist = generate_plist("/usr/local/bin/hole");
-    assert!(plist.contains("com.hole.bridge"), "missing label in plist");
+fn the_plist_opens_the_socket_to_the_hole_group() {
+    let socket = r#"            <key>SockPathMode</key>
+            <integer>432</integer>
+            <key>SockPathOwner</key>
+            <integer>0</integer>
+            <key>SockPathGroup</key>
+            <integer>701</integer>"#;
+    assert_eq!(generate_plist("/opt/hole", Some(701)), expected_plist(socket));
 }
 
 #[skuld::test]
-fn plist_contains_binary_path() {
-    let plist = generate_plist("/opt/hole/hole");
-    assert!(plist.contains("/opt/hole/hole"), "missing binary path in plist");
-}
-
-#[skuld::test]
-fn plist_has_bridge_run_args() {
-    let plist = generate_plist("/usr/local/bin/hole");
-    // ProgramArguments should include "bridge" and "run" as separate entries
-    assert!(plist.contains("<string>bridge</string>"), "missing 'bridge' arg");
-    assert!(plist.contains("<string>run</string>"), "missing 'run' arg");
-    assert!(
-        plist.contains("<string>--chown-dirs</string>"),
-        "missing '--chown-dirs'"
-    );
-}
-
-#[skuld::test]
-fn plist_has_run_at_load() {
-    let plist = generate_plist("/usr/local/bin/hole");
-    assert!(plist.contains("<key>RunAtLoad</key>"), "missing RunAtLoad");
-    assert!(plist.contains("<true/>"), "RunAtLoad should be true");
-}
-
-#[skuld::test]
-fn plist_has_keep_alive() {
-    let plist = generate_plist("/usr/local/bin/hole");
-    assert!(plist.contains("<key>KeepAlive</key>"), "missing KeepAlive");
+fn the_plist_keeps_the_socket_root_s_where_there_is_no_hole_group() {
+    let socket = r#"            <key>SockPathMode</key>
+            <integer>384</integer>
+            <key>SockPathOwner</key>
+            <integer>0</integer>"#;
+    assert_eq!(generate_plist("/opt/hole", None), expected_plist(socket));
 }
 
 #[skuld::test]
@@ -122,10 +153,10 @@ fn an_unanswerable_probe_is_never_a_stopped_bridge() {
 }
 
 #[skuld::test]
-fn a_running_probe_answers_only_from_launchds_own_words() {
-    assert!(running_verdict(Registration::Loaded).unwrap());
-    assert!(!running_verdict(Registration::Absent).unwrap());
-    let err = running_verdict(Registration::Unknown("launchctl not found".into()))
+fn a_probe_of_the_job_answers_only_from_launchds_own_words() {
+    assert!(loaded_verdict(Registration::Loaded).unwrap());
+    assert!(!loaded_verdict(Registration::Absent).unwrap());
+    let err = loaded_verdict(Registration::Unknown("launchctl not found".into()))
         .expect_err("a probe launchd did not answer says nothing about the job");
     assert!(format!("{err}").contains("launchctl not found"), "{err}");
 }
@@ -344,23 +375,6 @@ fn the_start_clears_what_a_cutover_cut_short_left() {
     assert_eq!(left, ["com.hole.bridge"]);
 }
 
-#[skuld::test]
-fn plist_does_not_set_standard_paths() {
-    // The FD-level stdio redirect in hole_common::logging::init captures
-    // stdout/stderr into bridge.log; a launchd-side capture would only
-    // produce duplicate files. If StandardOutPath or StandardErrorPath is
-    // reintroduced, this test fails and catches the regression.
-    let plist = generate_plist("/usr/local/bin/hole");
-    assert!(
-        !plist.contains("StandardErrorPath"),
-        "plist must not set StandardErrorPath — the FD redirect already captures stderr",
-    );
-    assert!(
-        !plist.contains("StandardOutPath"),
-        "plist must not set StandardOutPath — the FD redirect already captures stdout",
-    );
-}
-
 /// The bootout's own output is the only account of WHY a stop was refused, and
 /// `ensure_stopped_verdict(Loaded)` reports that refusal with no cause of its
 /// own. The bridge's default filter is a global `info`, so a record below it
@@ -466,7 +480,7 @@ fn anything_left_at_a_path_counts_as_installed_for_the_uninstall_and_nothing_doe
 }
 
 /// [`InstalledFiles`] under `root`, as `system()` lays them out under `/`.
-fn installed_files_in(root: &Path) -> InstalledFiles {
+pub(super) fn installed_files_in(root: &Path) -> InstalledFiles {
     InstalledFiles {
         folders: vec![
             (
@@ -686,6 +700,36 @@ fn a_reinstall_that_cannot_deregister_tells_why_and_goes_on() {
     assert!(steps[2].contains("no deregister"), "{steps:?}");
 }
 
+/// The service's files under `root`.
+pub(super) fn files_in(root: &Path, owner: (u32, u32)) -> ServiceFiles {
+    ServiceFiles {
+        helper: root.join("PrivilegedHelperTools").join("com.hole.bridge"),
+        plist: root.join("LaunchDaemons").join("com.hole.bridge.plist"),
+        owner,
+    }
+}
+
+/// Takes the bridge's job from launchd again, and the socket launchd leaves.
+pub(super) struct LoadedJob;
+
+impl Drop for LoadedJob {
+    fn drop(&mut self) {
+        let stopped = ensure_stopped();
+        let removed = crate::socket::remove(&hole_common::protocol::default_bridge_socket_path());
+        if !std::thread::panicking() {
+            stopped.expect("take the job from launchd");
+            removed.expect("remove the socket");
+        }
+    }
+}
+
+/// A plist without a job is what a cut-short install leaves, and nothing but a repair or a restart starts that bridge.
+#[skuld::test]
+fn a_bridge_whose_job_launchd_does_not_have_needs_a_repair() {
+    assert_eq!(startable(true), DisabledState::NotDisabled);
+    assert_eq!(startable(false), DisabledState::By(DisabledBy::InterruptedChange));
+}
+
 // The files `install` writes ==========================================================================================
 
 mod service_files {
@@ -704,14 +748,6 @@ mod service_files {
         fs::write(&source, SOURCE_BYTES).unwrap();
         fs::set_permissions(&source, fs::Permissions::from_mode(0o777)).unwrap();
         source
-    }
-
-    fn files_in(root: &Path, owner: (u32, u32)) -> ServiceFiles {
-        ServiceFiles {
-            helper: root.join("PrivilegedHelperTools").join("com.hole.bridge"),
-            plist: root.join("LaunchDaemons").join("com.hole.bridge.plist"),
-            owner,
-        }
     }
 
     /// What `install_as` does before it registers the job.
@@ -738,7 +774,7 @@ mod service_files {
         assert_eq!(mode(&files.helper), 0o755);
         assert_eq!(
             fs::read_to_string(&files.plist).unwrap(),
-            generate_plist(files.helper.to_str().unwrap())
+            generate_plist(files.helper.to_str().unwrap(), group_gid(GROUP_NAME).unwrap())
         );
         assert_eq!(mode(&files.plist), 0o644);
     }
@@ -846,16 +882,6 @@ mod service_files {
             assert!(!installed.any_present());
         }
 
-        /// Takes the bridge's job from launchd again.
-        struct Registration;
-
-        impl Drop for Registration {
-            fn drop(&mut self) {
-                let job = format!("system/{LAUNCHD_LABEL}");
-                let _ = run_launchctl("bootout", &["bootout", &job]);
-            }
-        }
-
         /// The program launchd starts copies out the record it finds.
         #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
         fn cutover_global_net_state_an_install_records_the_boot_before_the_bridge_can_start() {
@@ -879,7 +905,7 @@ mod service_files {
             let installed = installed_files_in(&system);
             let target = files.open_target(&source).unwrap();
 
-            let _registration = Registration;
+            let _loaded = LoadedJob;
             install_in(&files, &installed, &service.own, &target, false, &|notice| {
                 panic!("{notice:?}")
             })

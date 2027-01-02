@@ -97,6 +97,12 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'test(/cutover_global_net_state_/)'
 slow-timeout = { period = "60s", terminate-after = 2 }
 
+# `crates/bridge/src/platform/macos/launchd_job_tests.rs`: each waits on the real launchd with no bound of its own, for a
+# start it may never make. A test takes up to 10 s, launchd's wait between two starts of a job.
+[[profile.default.overrides]]
+filter = 'test(/^(an_ordinary_account_sees_the_end_of_the_root_service|launchd_starts_the_job_on_a_connect_and_leaves_a_clean_end_alone|a_bridge_that_ends_with_75_is_started_again|an_idle_loaded_job_is_installed_and_not_running)$/)'
+slow-timeout = { period = "60s", terminate-after = 2 }
+
 # `driver_dns_tests.rs` / `driver_udp_tests.rs` / `driver_lifecycle_tests.rs`
 # (crates/tun-engine/src/engine/) drive the whole engine over an in-memory
 # `sim::SimWire` — no real TUN device, no real network, no real timer besides

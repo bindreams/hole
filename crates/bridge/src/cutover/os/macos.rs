@@ -4,9 +4,9 @@
 //! The actor runs INLINE in the bridge, so its stop step SIGTERMs its own
 //! process. SIGTERM rides `foreground::shutdown_signal` -> `pm.stop_with()`, so the
 //! marker-conditional `stop_with(Cutover)` disarms the standing cover (it
-//! persists) and routes/DNS tear down. The process then exits and launchd's
-//! `KeepAlive=true` respawns the now-swapped binary (the swap precedes the
-//! shutdown); the persistent pf cover + the new bridge's `Adopt` hold the gap.
+//! persists) and routes/DNS tear down. The process then exits
+//! with code 75 (`ServiceEnd::Cutover`), after which launchd starts the
+//! now-swapped binary (the swap precedes the shutdown); the persistent pf cover + the new bridge's `Adopt` hold the gap.
 //! There is deliberately no self-wait-for-exit and no explicit `launchctl start`
 //! — both would be unreachable past the self-SIGTERM.
 //!
@@ -46,8 +46,8 @@ impl CutoverOs for MacosCutoverOs {
         // Graceful SIGTERM (NOT `kickstart -k`'s SIGKILL): rides
         // `shutdown_signal` -> `pm.stop_with()`, so the marker-conditional disarm
         // fires and routes/DNS tear down. This SIGTERMs THIS process, so there
-        // is no return past it to wait on or to issue a start — KeepAlive=true
-        // respawns the swapped binary.
+        // is no return past it to wait on or to issue a start: launchd starts
+        // the swapped binary once this process has exited with code 75.
         Self::launchctl(&["kill", "SIGTERM", &format!("system/{LAUNCHD_LABEL}")])
     }
 }

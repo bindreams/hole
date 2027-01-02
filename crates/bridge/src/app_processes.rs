@@ -19,7 +19,21 @@ pub fn running_apps() -> io::Result<Vec<cosca::Process>> {
     os::running_apps()
 }
 
-/// Why the apps could not be listed: a process that is one of them, or may be.
+/// Whether the installed bridge's process runs. Only the kernel is asked: nothing is opened, and no connection is made. An
+/// error if a process that may be it cannot be told.
+#[cfg(target_os = "macos")]
+pub fn helper_runs() -> io::Result<bool> {
+    os::processes_of(os::Program::Helper).map(|found| !found.is_empty())
+}
+
+/// The installed bridge's process, held open to wait for its end. `None` if none runs. Any account may ask.
+#[cfg(target_os = "macos")]
+pub fn running_helper() -> io::Result<Option<cosca::Process>> {
+    // The installed bridge is one process: launchd runs one of a job.
+    os::opened(os::processes_of(os::Program::Helper)?).map(|helpers| helpers.into_iter().next())
+}
+
+/// Why the processes could not be listed: one that is wanted, or may be.
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 #[derive(Debug, thiserror::Error)]
 enum AppError {
@@ -83,7 +97,7 @@ mod os {
 
 #[cfg(target_os = "macos")]
 mod os {
-    use std::ffi::{c_int, c_uint, c_void, OsStr};
+    use std::ffi::{c_int, c_uint, c_void};
     use std::io;
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::Path;
@@ -94,16 +108,53 @@ mod os {
     use crate::cutover::app_dest::HOLE_BUNDLE_ID;
     use crate::platform::os::HELPER_PATH;
 
-    /// The file name of the app and of a `hole` command.
-    const HOLE_NAME: &[u8] = b"hole";
+    /// A program of Hole's. Both are the same binary with the same signature, so only the name it was started by tells
+    /// them apart.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum Program {
+        /// The app, or a `hole` command.
+        App,
+        /// The installed bridge.
+        Helper,
+    }
+
+    impl Program {
+        /// The file name it is installed under.
+        fn file_name(self) -> &'static [u8] {
+            match self {
+                Program::App => b"hole",
+                Program::Helper => helper_name(),
+            }
+        }
+
+        /// Whether a process signed as Hole that was started as `name` is it. The app may have been renamed.
+        fn is_signed_one_named(self, name: &[u8]) -> bool {
+            match self {
+                Program::App => name != helper_name(),
+                Program::Helper => name == helper_name(),
+            }
+        }
+    }
+
+    fn helper_name() -> &'static [u8] {
+        let name = Path::new(HELPER_PATH).file_name().expect("the helper is a file");
+        name.as_bytes()
+    }
 
     /// How many ids the first try to list the processes has room for.
     const FIRST_LIST: usize = 1024;
 
+    pub(super) fn running_apps() -> io::Result<Vec<cosca::Process>> {
+        opened(processes_of(Program::App)?)
+    }
+
+    /// The processes that run `program`, but the calling one, each with its identity as it was before it was asked what it
+    /// runs.
+    ///
     /// The kernel is asked and no file is opened: a person owns their copy of the app and can put anything there. It
     /// answers for any account, and after the file is moved or deleted.
-    pub(super) fn running_apps() -> io::Result<Vec<cosca::Process>> {
-        let mut apps = Vec::new();
+    pub(super) fn processes_of(program: Program) -> io::Result<Vec<(u32, Resolved<ProcessId>)>> {
+        let mut found = Vec::new();
         for pid in listed_pids(FIRST_LIST)? {
             // Asked about process 0, the kernel's own, `csops` answers for the caller.
             if pid == 0 || pid == std::process::id() {
@@ -111,10 +162,18 @@ mod os {
             }
             // Read before the questions, and checked again by the open: a pid that changes hands in between is not opened.
             let id = ProcessId::of(pid);
-            let app = is_app(pid, signing_identity(pid), || start_name(pid));
-            if !app.map_err(|source| AppError::Untold { pid, source })? {
-                continue;
+            let runs_it = runs(program, pid, signing_identity(pid), || start_name(pid));
+            if runs_it.map_err(|source| AppError::Untold { pid, source })? {
+                found.push((pid, id));
             }
+        }
+        Ok(found)
+    }
+
+    /// The `found` processes that still run, each held open.
+    pub(super) fn opened(found: Vec<(u32, Resolved<ProcessId>)>) -> io::Result<Vec<cosca::Process>> {
+        let mut processes = Vec::new();
+        for (pid, id) in found {
             let id = match id {
                 Resolved::Found(id) => id,
                 // No process had the pid then, so this one started after the listing.
@@ -124,17 +183,18 @@ mod os {
                     return Err(AppError::Unopened { pid, source }.into());
                 }
             };
-            apps.extend(cosca::Process::open(id).map_err(|error| AppError::Unopened {
+            processes.extend(cosca::Process::open(id).map_err(|error| AppError::Unopened {
                 pid,
                 source: io::Error::other(error),
             })?);
         }
-        Ok(apps)
+        Ok(processes)
     }
 
-    /// Whether process `pid` is Hole's app or a `hole` command, by the answers of [`signing_identity`] and
-    /// [`start_name`]. An error only if it may be one and that cannot be told.
-    pub(super) fn is_app(
+    /// Whether process `pid` runs `program`, by the answers of [`signing_identity`] and [`start_name`]. An error only if
+    /// it may and that cannot be told.
+    pub(super) fn runs(
+        program: Program,
         pid: u32,
         identity: io::Result<Vec<u8>>,
         name: impl FnOnce() -> io::Result<Vec<u8>>,
@@ -153,18 +213,19 @@ mod os {
             Err(error) => return Err(error),
         };
         let unread = match identity {
-            Ok(_) => return Ok(Some(OsStr::from_bytes(&name)) != Path::new(HELPER_PATH).file_name()),
+            Ok(_) => return Ok(program.is_signed_one_named(&name)),
             Err(error) => error,
         };
         match unread.raw_os_error() {
             // It has no valid signature: its file was written over, or its volume is gone. Only the name is left to go by.
-            Some(libc::ENOENT | libc::EINVAL) => Ok(name == HOLE_NAME),
-            _ if name == HOLE_NAME => Err(unread),
+            Some(libc::ENOENT | libc::EINVAL) => Ok(name == program.file_name()),
+            _ if name == program.file_name() => Err(unread),
             _ => {
                 tracing::debug!(
                     pid,
                     error = &unread as &dyn std::error::Error,
-                    "the signature of a process not named as Hole could not be read"
+                    ?program,
+                    "the signature of a process not named as the program could not be read"
                 );
                 Ok(false)
             }
@@ -221,7 +282,7 @@ mod os {
     const IDENTITY_HEADER: usize = 8;
 
     /// The identifier the program of `pid` was signed with. The signer chose it, so any program can carry any.
-    fn signing_identity(pid: u32) -> io::Result<Vec<u8>> {
+    pub(super) fn signing_identity(pid: u32) -> io::Result<Vec<u8>> {
         let mut answer = [0u8; 1024];
         // SAFETY: `answer` is writable for the length passed.
         if unsafe {
@@ -245,7 +306,7 @@ mod os {
     }
 
     /// The name of the file `pid` was started from, cut to 15 bytes. It stays when the file is renamed or deleted.
-    fn start_name(pid: u32) -> io::Result<Vec<u8>> {
+    pub(super) fn start_name(pid: u32) -> io::Result<Vec<u8>> {
         // SAFETY: all-zero is a valid `proc_bsdshortinfo`.
         let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
         let size = size_of_val(&info) as c_int;

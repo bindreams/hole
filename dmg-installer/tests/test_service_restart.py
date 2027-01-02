@@ -1,9 +1,9 @@
-"""What the person's connection does when launchd starts the bridge again: after a restart, and after the bridge was
-killed.
+"""What the person's connection does when launchd starts the bridge again: after a restart, after the bridge was killed,
+and on the person's next request after it has ended as asked.
 
 The person, not root, adds a server with the app's requests and connects with the one the Connect button sends. A
 restart is `launchctl kickstart -k`, the kill a SIGKILL of the bridge's process, after which launchd starts the job
-again by itself (`KeepAlive`). The new bridge goes on as the old one was, whatever "On system startup" says: the computer
+again by itself (`KeepAlive`). A bridge that ends with exit code 0 it leaves alone until something connects. The new bridge goes on as the old one was, whatever "On system startup" says: the computer
 was not turned on. The steps are `service_journeys`, shared with the Windows installer suite.
 """
 
@@ -71,6 +71,19 @@ def test_a_connected_person_is_connected_again_when_launchd_restarts_the_bridge(
 ) -> None:
     connects_again_journey(
         person.app(bridge.folder), far_side, server_id, MacMachine(), bridge.restart, on_startup=on_startup
+    )
+
+
+def test_a_connected_person_is_connected_again_by_their_request_after_the_bridge_ended(
+    bridge: Bridge, person: User, far_side: SsServer, server_id: str
+) -> None:
+    connects_again_journey(
+        person.app(bridge.folder),
+        far_side,
+        server_id,
+        MacMachine(),
+        bridge.end_and_ask,
+        on_startup="restore_last_state",
     )
 
 
