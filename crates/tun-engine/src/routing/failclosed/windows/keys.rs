@@ -91,9 +91,8 @@ const fn link_guids(message: MessageKind) -> [GUID; 2] {
     }
 }
 
-/// A deterministic App-ID filter GUID per (binary index, layer), so a re-engage over an unswept cover is idempotent and
-/// recovery can delete by key. Collision-free for the small binary counts used, asserted by
-/// `all_swept_guids_are_mutually_distinct`.
+/// A deterministic filter GUID per (App-ID slot, IP version), so recovery can delete by key. Collision-free for the
+/// slots used, asserted by `all_swept_guids_are_mutually_distinct`.
 pub(crate) const fn appid_filter_guid(index: usize, v6: bool) -> GUID {
     let base = 0xf611_568d_6af6_4127_8600_2d32_3950_0000u128;
     let salt = ((index as u128) << 8) | (v6 as u128);

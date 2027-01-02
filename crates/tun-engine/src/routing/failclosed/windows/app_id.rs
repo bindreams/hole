@@ -20,7 +20,7 @@ pub struct AppId(Vec<u16>);
 impl AppId {
     /// The id of the program in `file`, which need not be there yet: a block that stands must let out what galoshes
     /// unpacks later. Nor need the system be able to open it. `None` if its folder is not there either, so no program can
-    /// be. The name of the file is taken as it is given, so it must not be a short one.
+    /// be. The name of the file is taken as it is given: see [`OwnPrograms::of_files`] for what it must be.
     ///
     /// Not from `FwpmGetAppIdFromFileName0`: it keeps the short names of a path (`PROGRA~1`), and the firewall knows a
     /// running program by the long ones.

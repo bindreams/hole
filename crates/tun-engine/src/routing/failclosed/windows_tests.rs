@@ -1753,9 +1753,15 @@ fn a_refresh_is_for_the_families_whose_block_all_stands() {
 /// A bridge without elevation starts in socks-only mode while Lockdown is recorded as on.
 #[skuld::test]
 fn a_refresh_by_a_process_that_may_not_change_the_firewall_changes_nothing() {
-    assert!(may_change(ERROR_SUCCESS.0).unwrap());
-    assert!(!may_change(ERROR_ACCESS_DENIED_DWORD).unwrap());
-    let error = may_change(FWP_E_FILTER_NOT_FOUND_DWORD).unwrap_err().to_string();
+    let refused = |code| {
+        if_permitted::<()>(Err(Refused {
+            call: "FwpmTransactionBegin0",
+            code,
+        }))
+    };
+    assert_eq!(if_permitted(Ok(())).unwrap(), Some(()));
+    assert_eq!(refused(ERROR_ACCESS_DENIED_DWORD).unwrap(), None);
+    let error = refused(FWP_E_FILTER_NOT_FOUND_DWORD).unwrap_err().to_string();
     assert!(error.contains("FwpmTransactionBegin0"), "{error}");
 }
 

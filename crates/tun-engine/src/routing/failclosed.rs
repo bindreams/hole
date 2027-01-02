@@ -222,8 +222,7 @@ pub fn engage_lockdown(
 /// failure leaves the block as it was. With `None` nothing changes.
 ///
 /// - **macOS**: adds the permit for `own` to the rules in force, unless they have it, and takes none away. An older
-///   release, or a bridge without the group, left them without it. The rules in force still let out the server they
-///   name.
+///   release, or a bridge without the group, left them without it.
 /// - **Windows**: the permit for `own` takes the place of every program permit in force, which may be for other files,
 ///   and the filters that keep the computer on its link are loaded anew, which an older release left out. The block, the
 ///   boot-time filters and the permits for the server and the tunnel stay as they are.

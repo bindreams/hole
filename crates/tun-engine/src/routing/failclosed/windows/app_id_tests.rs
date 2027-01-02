@@ -89,6 +89,28 @@ fn every_path_to_a_program_gives_the_id_of_its_long_path() {
     }
 }
 
+/// The path of a volume's root ends in a separator, and that of any other folder does not.
+#[skuld::test]
+fn a_program_at_the_root_of_a_volume_has_one_separator_before_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = long(dir.path());
+    let root = dir.ancestors().last().unwrap();
+    let text = |id: &AppId| String::from_utf16(&id.0).unwrap();
+    let in_the_folder = text(&id_of(&dir.join("program.exe")));
+    let below_the_root = dir.strip_prefix(root).unwrap().join("program.exe");
+    let volume = in_the_folder
+        .strip_suffix(&format!(
+            "\\{}\0",
+            below_the_root.to_str().unwrap().to_ascii_lowercase()
+        ))
+        .expect("the id ends in the path below the volume");
+
+    assert_eq!(
+        text(&id_of(&root.join("no-such-program.exe"))),
+        format!("{volume}\\no-such-program.exe\0")
+    );
+}
+
 #[skuld::test]
 fn the_blob_of_an_id_holds_its_nul() {
     let id = AppId(vec![u16::from(b'a'), 0]);
