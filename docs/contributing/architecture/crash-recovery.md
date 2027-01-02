@@ -79,7 +79,8 @@ over any other target, or with no usable settings to connect from, fails once, a
 the process: a bridge that starts goes by the saved target.
 
 `Driver` ({src}`crates/bridge/src/reconciler/driver.rs`) makes the tries, in the same task as the reconcile, so the two never
-start at once. Each try reads the settings as they are then. A try that loses its TUN device counts as failed.
+start at once, and it does so from the moment the bridge serves, also while the operating system has not yet said whether the
+computer has just started. Each try reads the settings as they are then. A try that loses its TUN device counts as failed.
 
 Every look reads the machine's default routes and decides with `net_step`
 ({src}`crates/bridge/src/reconciler/net_step.rs`), whatever woke it:
@@ -94,13 +95,14 @@ Every look reads the machine's default routes and decides with `net_step`
   {src}`crates/tun-engine/src/net_change.rs`), the end of the wait, and, for a full tunnel, 30 seconds since the last
   look, because macOS does not announce every change.
 - **A SOCKS-only connection** reads no routes and only follows the wait.
-- **The routes are first read before the try**, so a change during the try counts as one.
+- **The first read of the routes begins with the first try**, so a change during the try counts as one.
 - **Nobody waits for a read of the routes**, which the operating system may never answer. `NetworkReader`
   ({src}`crates/bridge/src/network_reader.rs`) reads on a thread of its own, one read at a time. `Driver` does not hold the
-  proxy meanwhile, and makes the look again if the connection changes before it can act. A first try holds the proxy, and a
-  cancel ends its wait. After 10 seconds without an answer, both go on as if the routes could not be read.
+  proxy meanwhile, and makes the look again if the connection changes before it can act. After 10 seconds without an answer
+  it goes on as if the routes could not be read. A first try begins a read and does not wait for it: the routes are taken
+  from it if it has ended before the try changes any. Otherwise the next look reads them for the first time.
 - **A person's connection that comes up on a later try is saved as the target**, by the function that saves a first success
-  (`ProxyManager::persist_after_start`), unless an Unblock came after the first try.
+  (`ProxyManager::persist_after_start`).
 - **A change of the settings** is tried at once, unless the command line gave the connection a config of its own.
 - **A connection that was made** resets the wait only if it still runs at the next look, 30 seconds later.
 - **A Disconnect ends the tries**, and so does a startup choice that is applied. A Connect is refused with

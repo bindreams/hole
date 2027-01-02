@@ -26,28 +26,28 @@ fn only_a_persons_start_runs_again_after_a_lost_device() {
 
 #[skuld::test]
 fn a_persons_failed_start_is_tried_again_only_for_a_connection_that_is_on_record() {
+    use StartFailure::{Cancelled, Failed, NoConfig, Refused};
     let connected = Target::Connected {
         source: SessionSource::Settings,
     };
-    for (started_by, target, expected) in [
-        (StartedBy::Person, &connected, true),
-        (StartedBy::Person, &Target::Off, false),
-        (StartedBy::Person, &Target::Unreadable, false),
-        (StartedBy::Boot, &connected, true),
+    for (started_by, target, tried_again) in [
+        (StartedBy::Person, &connected, vec![Failed]),
+        (StartedBy::Person, &Target::Off, vec![]),
+        (StartedBy::Person, &Target::Unreadable, vec![]),
+        (StartedBy::Boot, &connected, vec![NoConfig, Failed]),
         // An Unblock came meanwhile.
-        (StartedBy::Boot, &Target::Off, true),
-        (StartedBy::Boot, &Target::Unreadable, true),
-        (StartedBy::Retry, &connected, true),
-        (StartedBy::Retry, &Target::Off, true),
-        (StartedBy::Retry, &Target::Unreadable, true),
+        (StartedBy::Boot, &Target::Off, vec![NoConfig, Failed]),
+        (StartedBy::Boot, &Target::Unreadable, vec![NoConfig, Failed]),
+        (StartedBy::Retry, &connected, vec![NoConfig, Failed]),
+        (StartedBy::Retry, &Target::Off, vec![NoConfig, Failed]),
+        (StartedBy::Retry, &Target::Unreadable, vec![NoConfig, Failed]),
     ] {
-        let tried_again = |had_config| started_by.is_tried_again(target, had_config);
-        assert_eq!(tried_again(true), expected, "{started_by:?} over {target:?}");
-        let without_config = expected && started_by != StartedBy::Person;
-        assert_eq!(
-            tried_again(false),
-            without_config,
-            "{started_by:?} over {target:?}, without a config"
-        );
+        for failure in [Cancelled, NoConfig, Refused, Failed] {
+            assert_eq!(
+                started_by.is_tried_again(target, failure),
+                tried_again.contains(&failure),
+                "{started_by:?} over {target:?}: {failure:?}"
+            );
+        }
     }
 }

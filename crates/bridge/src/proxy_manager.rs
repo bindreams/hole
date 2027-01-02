@@ -49,7 +49,7 @@ use hole_common::protocol::{Leftover, ProxyConfig, SessionSource, TunnelMode};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use tun_engine::device::interface::{condition, Condition, Missing, SessionEnd};
-use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayInfo, ServerRoute, Upstream};
+use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayInfo, ServerRoute};
 use tun_engine::routing::failclosed::lockdown_state::{self, Intent};
 use tun_engine::routing::failclosed::{CoverLock, ReleaseError};
 use tun_engine::routing::state as route_state;
@@ -61,7 +61,7 @@ use crate::coverage::{CoverPlan, Coverage};
 use crate::dispatcher::{Dispatcher, Tun, TunSpec};
 use crate::filter::rules::{LiveRules, RuleSet};
 use crate::known_lockdown::{intent_at_install, KnownLockdown, KnownLockdownCell};
-use crate::network_reader::NetworkReader;
+use crate::network_reader::{NetworkBefore, NetworkReader};
 use crate::own_group::OwnGroup;
 use crate::reconciler::{
     failed_start_cover_disposition, teardown_cover_disposition, transient_cover_disposition, CoverDisposition,
@@ -80,7 +80,7 @@ use crate::dns::self_test::{
     SelfTestOutcome,
 };
 use crate::dns::system::{Dns, DnsError, SystemDns};
-use crate::proxy::{build_ss_config, Proxy, ProxyError, RunningProxy, ShadowsocksProxy};
+use crate::proxy::{build_ss_config, Proxy, ProxyError, RunningProxy, ShadowsocksProxy, StartFailure};
 use crate::traffic::TrafficMeter;
 use util::versioned_file::StoreError;
 
@@ -825,38 +825,41 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         started_by: StartedBy,
         cancel: CancellationToken,
     ) -> Result<(), ProxyError> {
-        let found = retry::network_before_a_try(&self.network, source, &cancel).await;
-        self.start_over(connecting, source, coverage, started_by, found, cancel)
+        let network = retry::network_before_a_try(&self.network, source);
+        self.start_over(connecting, source, coverage, started_by, network, cancel)
             .await
     }
 
-    /// [`Self::start_begun`] over the network that was `found` before it.
+    /// [`Self::start_begun`] over `network`, as it was before.
     ///
     /// If it fails, and the connection should exist ([`StartedBy::is_tried_again`]), the next try is due after the pace.
-    /// A start that panics has failed too. One that was cancelled changes nothing about that.
+    /// A start that panics has failed too. A cancelled one leaves the tries as they were.
     async fn start_over(
         &mut self,
         connecting: ChangeUnderWay,
         source: &SessionSource,
         coverage: Coverage,
         started_by: StartedBy,
-        found: Option<Upstream>,
+        mut network: NetworkBefore,
         cancel: CancellationToken,
     ) -> Result<(), ProxyError> {
-        let start = self.start_once(source, coverage, started_by, cancel);
+        let start = self.start_once(source, coverage, started_by, &mut network, cancel);
         let outcome = AssertUnwindSafe(start).catch_unwind().await;
         // Before `connecting` ends: the state goes from a try to the wait for the next one.
-        match &outcome {
-            // A panic can come after the session is made.
-            _ if self.posture.session().is_some() => self.retry = None,
-            Ok(Err(ProxyError::Cancelled)) => {}
-            Ok(_) | Err(_) => {
-                let had_config = !matches!(outcome, Ok(Err(ProxyError::NoConfig(_))));
-                // Before the target: an Unblock that this does not count has left `Off` in it.
-                let unblocks = self.unblock_generation.load(std::sync::atomic::Ordering::SeqCst);
-                if started_by.is_tried_again(&target::load(self.routing.state_dir()), had_config) {
-                    self.await_next_try(source, started_by.unsaved(unblocks, self.unsaved()), found);
-                }
+        if self.posture.session().is_some() {
+            // Also after a panic, which can come once the session is made.
+            self.retry = None;
+        } else {
+            let failure = match &outcome {
+                Ok(Ok(())) => unreachable!("a start that succeeds has made a session"),
+                Ok(Err(error)) => error.start_failure(),
+                Err(_panic) => StartFailure::Failed,
+            };
+            // Before the target: an Unblock that this does not count has left `Off` in it.
+            let unblocks = self.unblock_generation.load(std::sync::atomic::Ordering::SeqCst);
+            if started_by.is_tried_again(&target::load(self.routing.state_dir()), failure) {
+                let unsaved = started_by.unsaved(unblocks, self.unsaved());
+                self.await_next_try(source, coverage, unsaved, network.found());
             }
         }
         drop(connecting);
@@ -869,6 +872,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         source: &SessionSource,
         coverage: Coverage,
         started_by: StartedBy,
+        network: &mut NetworkBefore,
         cancel: CancellationToken,
     ) -> Result<(), ProxyError> {
         // `handle_unblock` takes no `state.proxy` lock, so it may have released every OS-level cover while this
@@ -1119,6 +1123,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 transient_pending,
                 lockdown,
                 plugin.as_ref(),
+                network,
                 &cancel,
             )
             .await;
@@ -1404,6 +1409,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // The plugin the caller admitted before any start work, if the config
         // names one.
         plugin: Option<&AdmittedPlugin<'_>>,
+        // Settled before the first route is changed.
+        network: &mut NetworkBefore,
         cancel: &CancellationToken,
     ) -> Result<(Session<R, D, P::Running>, RunMeta), ProxyError> {
         debug!("start_inner entered");
@@ -1422,6 +1429,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             transient_pending,
             lockdown,
             plugin,
+            network,
             cancel,
         )
         .await;
@@ -1490,6 +1498,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         transient_pending: bool,
         lockdown: Intent,
         plugin: Option<&AdmittedPlugin<'_>>,
+        network: &mut NetworkBefore,
         cancel: &CancellationToken,
     ) -> Result<RunMeta, ProxyError> {
         // Before any exit: a start that fails anywhere, even cancelled before its first phase, reaps what a
@@ -1625,6 +1634,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         #[cfg(target_os = "windows")]
         tun_engine::device::wintun::ensure_loaded()?;
 
+        // From here on a read of the routes can find what this start did to them.
+        network.settle();
         routing.delete_leftover_routes()?;
 
         // The route to the server feeds the server bypass; each family's default interface feeds Bypass flows.

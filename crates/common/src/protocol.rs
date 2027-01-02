@@ -321,7 +321,7 @@ pub enum StartError {
     Cancelled,
     /// The proxy was already running — idempotent success GUI-side.
     AlreadyRunning,
-    /// Hole tries to connect again by itself, and only a Disconnect ends that.
+    /// Hole tries to connect again by itself: Disconnect before connecting to something else.
     Reconnecting,
     /// The network reset/dropped the server handshake (DPI / censorship).
     NetworkBlocked,

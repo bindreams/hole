@@ -13,6 +13,10 @@ impl<B, F> Measurements<B, F> {
         self.turns.receiver_count() != 0
     }
 
+    pub(crate) fn is_under_way(&self) -> bool {
+        self.turns.borrow().under_way.is_some()
+    }
+
     /// Waits until no measurement is under way.
     pub(crate) async fn ended(&self) {
         let mut turns = self.turns.subscribe();

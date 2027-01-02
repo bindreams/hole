@@ -48,7 +48,7 @@ states the case exactly.
 | The bridge is restarted by an update                                 | Stays in force, and the new bridge takes it over                                                                                     | T10, T16    |
 | A connect fails before it installs the block                         | A block already in force stays                                                                                                       | T3          |
 | A connect fails while it installs the block                          | Windows: a block already in force stays. macOS: lifted                                                                               | T4          |
-| A connect you started fails after the block went up                  | Lifted, also while Hole tries the connect again. On Windows, if the check that the boot-time part is in place fails, the block stays | T5, T6      |
+| Your first connect fails after the block went up                     | Lifted, also while Hole tries the connect again. On Windows, if the check that the boot-time part is in place fails, the block stays | T5, T6      |
 | Hole is reconnecting, and a try fails after the block went up        | Stays in force until Hole connects or you disconnect                                                                                 | T6          |
 | You click **Disconnect**, or the power button to disconnect          | Lifted, whether or not a connection is running, also while Hole is still connecting. If it cannot be lifted, Hole says so            | T7, T8      |
 | The Shadowsocks client or the plugin stops on its own                | Lifted when the app next asks for the status, because Hole gives up and disconnects then                                             | T9          |
@@ -63,7 +63,7 @@ tunnel Hole has abandoned. Hole notices a Shadowsocks client or plugin that stop
 for its status. With no app running, for instance after a boot-time connect with the tray gone, the block stays until one
 does.
 
-Three rows read against what a kill switch is for: a connect you started lifts its block when it fails, **Unblock Network** does not
+Three rows read against what a kill switch is for: your first connect lifts its block when it fails, **Unblock Network** does not
 disconnect although its label says it does, and with **Do not connect** the start of the computer lifts it. Hole does all three today. Open
 issues track the last two: [#1282](https://github.com/bindreams/hole/issues/1282) and
 [#1294](https://github.com/bindreams/hole/issues/1294).

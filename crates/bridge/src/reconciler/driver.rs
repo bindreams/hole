@@ -1,4 +1,4 @@
-//! Tries a connection that should exist and failed to start again, until it holds or the person disconnects.
+//! Tries again a connection that should exist and failed to start, until it holds or the person disconnects.
 
 use std::future::pending;
 use std::sync::Arc;
@@ -15,9 +15,12 @@ use crate::connection::{Connection, Facts, Need, NextTry};
 use crate::dns::system::Dns;
 use crate::lifecycle::Lifecycle;
 use crate::network_reader::NetworkReader;
-use crate::proxy::Proxy;
+use crate::proxy::{Proxy, ProxyError};
 use crate::proxy_manager::ProxyManager;
 use crate::reconciler::net_step::NetStep;
+
+/// What Status tells when a try has panicked and no session runs.
+const TRY_PANICKED: &str = "a try to connect again ended unexpectedly";
 
 /// How often the network and the session are looked at without a sign of a change: the system announces not every one
 /// ([`NetChanges`](tun_engine::net_change::NetChanges)).
@@ -32,7 +35,7 @@ pub(crate) struct Driver<P: Proxy, R: Routing, D: Dns> {
     network: NetworkReader<R>,
     connection: Connection,
     facts: watch::Receiver<Facts>,
-    /// Held while a network that arrives is waited for.
+    /// Subscribed while a full tunnel is to be tried again.
     net_changes: Option<R::NetChanges>,
     /// What [`Self::due`] saw last.
     need: Need,
@@ -75,6 +78,10 @@ where
         }
     }
 
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
     /// Waits until there is something to look at, and looks. Cancel-safe: a look that is given up is made again. So is one
     /// that a change of the connection overtakes.
     pub(crate) async fn due(&mut self) -> Look {
@@ -115,7 +122,6 @@ where
 
     /// Waits until the connection has changed, or `need` is to be looked after.
     async fn wake(&mut self) {
-        // A paced re-check: each look reads the real state again.
         let look = match self.need {
             Need::Nothing => None,
             Need::Watch { .. } => Some(self.looked + LOOK_EVERY),
@@ -141,7 +147,7 @@ where
         }
     }
 
-    /// Does what follows from `look`. Runs to its end: it can hold a start.
+    /// Does what follows from `look`. Not cancel-safe: it can run a start.
     pub(crate) async fn act(&mut self, look: Look) {
         let proxy = Arc::clone(&self.proxy);
         let mut pm = proxy.lock().await;
@@ -171,20 +177,27 @@ where
     }
 
     async fn retry(&mut self, pm: &mut ProxyManager<P, R, D>, live: Option<Upstream>) {
-        match pm.next_step(live.as_ref()) {
+        let why = match pm.next_step(live.as_ref()) {
             NetStep::Wait => return,
-            NetStep::Start => tracing::info!("trying to connect again"),
-            NetStep::StartAfresh => tracing::info!("the network changed: trying to connect again"),
-        }
+            NetStep::Start => "trying to connect again",
+            NetStep::StartAfresh => "the network changed: trying to connect again",
+        };
         // Admitted with the proxy taken: a Disconnect before that has ended the retries, and one after it ends this try.
         let Ok(cancel) = self.lifecycle.admit_start() else {
-            // An Exit is under way, and it can fail.
+            // The Exit can fail.
+            tracing::info!("Hole is exiting: the next try to connect is put off");
             pm.put_off_next_try();
             return;
         };
-        let tried = crate::boot::told_if_it_panics(&self.connection, pm.try_again(live, cancel)).await;
-        if let Some(Err(error)) = tried {
-            tracing::warn!(error = &error as &dyn std::error::Error, "could not connect again");
+        tracing::info!("{why}");
+        let again = pm.try_again(live, cancel);
+        match crate::boot::told_if_it_panics(&self.connection, TRY_PANICKED, again).await {
+            Some(Ok(())) => {}
+            Some(Err(ProxyError::Cancelled)) => tracing::debug!("the try to connect again was cancelled"),
+            Some(Err(error)) => {
+                tracing::warn!(error = &error as &dyn std::error::Error, "could not connect again");
+            }
+            None => {}
         }
     }
 }

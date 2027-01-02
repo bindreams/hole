@@ -1133,7 +1133,7 @@ pub(crate) fn covered_now<P: Proxy, R: Routing, D: Dns>(pm: &ProxyManager<P, R, 
 /// multi-thread runtime. For tests that drive the DNS self-test gate against
 /// a closed/black-holed real socket, where the gate's own bound is seconds,
 /// not milliseconds, and this box's `rt()` tests must not grow by it.
-fn current_thread_rt() -> tokio::runtime::Runtime {
+pub(super) fn current_thread_rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1877,6 +1877,7 @@ fn a_start_cancelled_at_its_pre_flight_check_reaps_recorded_plugins() {
             false,
             Intent::Unset,
             plugin.as_ref(),
+            &mut NetworkBefore::Known(None),
             &cancel,
         )
         .await

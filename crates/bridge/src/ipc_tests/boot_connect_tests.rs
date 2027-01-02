@@ -68,6 +68,11 @@ impl Starting {
 
     /// [`Self::boot`] under a clock that is paused from here on, and that moves only once the bridge has nothing else to do.
     pub(super) fn boot_on_a_paused_clock(self) -> Booted {
+        self.boot_in_on_a_paused_clock(EveryStart::default())
+    }
+
+    /// [`Self::boot_in`] under a clock as in [`Self::boot_on_a_paused_clock`].
+    pub(super) fn boot_in_on_a_paused_clock(self, boot: impl BootSession + 'static) -> Booted {
         tokio::time::pause();
         let network = self
             .manager
@@ -75,7 +80,7 @@ impl Starting {
             .expect("nothing runs yet")
             .network_reader_handle();
         tokio::spawn(async move { network.keep_a_paused_clock().await });
-        self.boot()
+        self.boot_in(boot)
     }
 
     pub(super) fn boot_in(self, boot: impl BootSession + 'static) -> Booted {
@@ -175,8 +180,13 @@ pub(super) fn held_proxy() -> (ManagerProxy, Arc<tokio::sync::Notify>, oneshot::
 
 /// `proxy`, whose first start panics.
 pub(super) fn panics_once(proxy: ManagerProxy) -> ManagerProxy {
-    let first = AtomicBool::new(true);
-    proxy.with_start_hook(move || assert!(!first.swap(false, Ordering::SeqCst), "a mock panic"))
+    panics_at(1, proxy)
+}
+
+/// `proxy`, whose start numbered `start` panics.
+pub(super) fn panics_at(start: u32, proxy: ManagerProxy) -> ManagerProxy {
+    let begun = AtomicU32::new(0);
+    proxy.with_start_hook(move || assert_ne!(begun.fetch_add(1, Ordering::SeqCst) + 1, start, "a mock panic"))
 }
 
 /// A connect of the bridge's own has panicked, and a client hears of it. It has failed, and is tried again.

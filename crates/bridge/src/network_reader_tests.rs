@@ -6,6 +6,11 @@ impl<R: Routing> NetworkReader<R> {
         self.reads.is_waited_for()
     }
 
+    /// [`Measurements::is_under_way`]
+    pub(crate) fn is_under_way(&self) -> bool {
+        self.reads.is_under_way()
+    }
+
     /// [`Measurements::ended`]
     pub(crate) async fn ended(&self) {
         self.reads.ended().await;

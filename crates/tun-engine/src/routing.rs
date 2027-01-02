@@ -1300,7 +1300,6 @@ pub trait Routing: Send + Sync + 'static {
     /// [`upstream`](Self::upstream). One family's failed read is an error only when the other has no route.
     fn has_default_route(&self) -> Result<bool, RoutingError>;
 
-    /// What [`net_changes`](Self::net_changes) gives.
     type NetChanges: NetWatch;
 
     /// Subscribes to the changes after which [`upstream`](Self::upstream) can answer otherwise

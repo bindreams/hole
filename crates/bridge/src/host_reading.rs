@@ -24,7 +24,7 @@ pub(crate) struct Host<R> {
     pub(crate) measurements: BlockMeasurements,
 }
 
-/// Each forks `pfctl` on macOS, and opens the WFP engine on Windows.
+/// Measurements of the block. One can hang for ever: it forks `pfctl` on macOS and opens the WFP engine on Windows.
 pub(crate) type BlockMeasurements = Measurements<Beginning, Measured>;
 
 /// What one finds of the block.

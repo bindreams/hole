@@ -5102,6 +5102,8 @@ mod blocked_ipv6_test_tests;
 mod overlapped_test_tests;
 #[path = "ipc_tests/system_startup_tests.rs"]
 mod system_startup_tests;
+#[path = "ipc_tests/unanswered_boot_tests.rs"]
+mod unanswered_boot_tests;
 
 #[path = "ipc_tests/update_log_tests.rs"]
 mod update_log_tests;

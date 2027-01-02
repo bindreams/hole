@@ -617,7 +617,7 @@ components:
         `disconnecting` until the bridge has cleaned up after it. A restart of
         the session is `connecting` throughout. `reconnecting` is every try
         after a failed one to make a connection that should exist, and the
-        wait before it: only a Disconnect ends it, and a Connect is refused.
+        wait before it. A Connect is refused meanwhile.
       enum:
         - stopped
         - connecting

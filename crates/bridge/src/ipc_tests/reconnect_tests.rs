@@ -1,19 +1,22 @@
 //! A connection that should exist and failed to start, over a bridge that serves.
 //!
-//! The clock is paused, so that it moves only once the bridge has nothing else to do: the time between two tries is the
-//! exact wait.
+//! The clock is paused: the time between two tries is the exact wait.
 
+use std::future::Future;
 use std::time::Duration;
 
 use tokio::time::Instant;
 
-use super::boot_connect_tests::{held_proxy, one_thread, Booted, Starting};
+use super::boot_connect_tests::{held_proxy, one_thread, panics_at, Booted, Starting};
 use super::ownership_tests::connected;
 use super::settings_connect_tests::one_server;
 use super::*;
+use crate::boot_session::StartupChoice::Due;
 use crate::connection::Need;
 use crate::proxy_manager::proxy_manager_tests::{test_config, MockProxy as ManagerProxy};
 use crate::test_support::frozen_clock::FrozenClock;
+use crate::test_support::log_capture::logs_of;
+use crate::test_support::stated_boot::{stated_boot, BootCall};
 use crate::test_support::upstream::{none, over_ipv4};
 use hole_common::protocol::TunnelMode;
 
@@ -104,6 +107,8 @@ fn a_failed_boot_start_is_tried_again_when_the_network_arrives() {
         let booted = starting.boot_on_a_paused_clock();
         booted.failed(&tries, 1).await;
         assert_eq!(booted.state(), ConnectionState::Reconnecting);
+        // That of the first try, and the look after it.
+        booted.reads(2).await;
 
         set_network(&booted, over_ipv4(7));
         let_starts_work(&booted);
@@ -217,6 +222,7 @@ fn a_network_that_arrives_while_one_look_finds_nothing_out_is_tried_at_once() {
         *starting.routing.upstream.lock().unwrap() = Some(none());
         let booted = starting.boot_on_a_paused_clock();
         booted.failed(&tries, 1).await;
+        booted.reads(2).await;
 
         *booted.routing.upstream.lock().unwrap() = None;
         booted.failed(&tries, 2).await;
@@ -467,6 +473,37 @@ fn a_connect_and_an_unblock_while_reconnecting_decide_in_their_order_what_is_sav
     }
 }
 
+/// The bridge ended the command, and nobody took back the connection.
+#[skuld::test]
+fn a_connect_that_is_cancelled_while_reconnecting_does_not_get_the_connection_saved() {
+    one_thread().block_on(async {
+        let clock = FrozenClock::new();
+        let (proxy, tries) = Tries::of_a_failing_proxy();
+        let (boot, mut side) = stated_boot([Due]);
+        let booted = Starting::new("net-connect-cancelled", proxy).boot_in(boot);
+        booted.failed(&tries, 1).await;
+        let mut client = TestClient::without_socket(booted.router.clone()).await;
+        assert_eq!(consume(post_unblock(&mut client).await).await, 200);
+        side.calls();
+        let proxy = booted.manager.lock().await;
+        let connect = tokio::spawn(async move { consume(post_start(&mut client, &test_config(), "A").await).await });
+        assert_eq!(side.next_call().await, BootCall::Command, "the Connect is admitted");
+
+        let connect_ends = booted.lifecycle.begin_exit(|| false).unwrap();
+        connect_ends.end().await;
+        drop(proxy);
+        assert_eq!(connect.await.unwrap(), 500);
+        booted.lifecycle.abort_exit();
+        let_starts_work(&booted);
+        clock.advance(Duration::from_secs(5)).await;
+        booted.until(|| booted.state() == ConnectionState::Connected).await;
+        drop(booted.manager.lock().await);
+
+        assert_eq!(booted.target(), Target::Off);
+        booted.stop_from(clock).await;
+    });
+}
+
 /// It is no Disconnect.
 #[skuld::test]
 fn an_unblock_while_reconnecting_lifts_the_block_and_the_tries_go_on() {
@@ -532,6 +569,27 @@ fn a_settings_change_is_tried_at_once() {
     });
 }
 
+/// The new settings are another connection, so its failures are counted from the first.
+#[skuld::test]
+fn a_settings_change_starts_the_pace_over() {
+    one_thread().block_on(async {
+        let (proxy, tries) = Tries::of_a_failing_proxy();
+        let starting = Starting::new("net-settings-pace", proxy);
+        target::apply(starting.dir.path(), &crate::test_support::OWN, |_| FROM_SETTINGS).unwrap();
+        save_settings(starting.dir.path(), one_server());
+        let booted = starting.boot_on_a_paused_clock();
+        booted.failed(&tries, 4).await;
+        let mut client = TestClient::without_socket(booted.router.clone()).await;
+
+        let change = SettingsChange::SetDnsEnabled(false);
+        assert_eq!(consume(post_settings(&mut client, &change).await).await, 200);
+        booted.failed(&tries, 7).await;
+
+        assert_eq!(tries.waits(1), [5, 10, 20, 0, 5, 10]);
+        booted.stop().await;
+    });
+}
+
 /// The command line gave its whole config.
 #[skuld::test]
 fn a_settings_change_is_nothing_to_a_connection_with_a_config_of_its_own() {
@@ -543,9 +601,83 @@ fn a_settings_change_is_nothing_to_a_connection_with_a_config_of_its_own() {
 
         assert_eq!(consume(post_settings(&mut client, &change).await).await, 200);
 
-        // It had the proxy before this.
+        // The settings change has had its turn at the proxy by now.
         drop(booted.manager.lock().await);
         assert_eq!((booted.need(), tries.count()), (waiting, 1));
         booted.stop_from(clock).await;
     });
+}
+
+// What is told of a try ===============================================================================================
+
+/// What the bridge logs on this thread while `scenario` runs.
+fn logged_by(scenario: impl Future<Output = ()>) -> String {
+    logs_of(|| one_thread().block_on(scenario))
+}
+
+#[skuld::test]
+fn a_try_that_panics_is_told_as_one_and_the_tries_go_on() {
+    let logged = logged_by(async {
+        let clock = FrozenClock::new();
+        let (proxy, tries) = Tries::of_a_failing_proxy();
+        let proxy = panics_at(2, proxy);
+        let booted = Starting::new("net-panic", proxy).boot();
+        booted.until(|| booted.waits_to_try_again()).await;
+        drop(tries);
+        let_starts_work(&booted);
+        let waiting = booted.need();
+        clock.advance(Duration::from_secs(5)).await;
+        booted
+            .until(|| booted.waits_to_try_again() && booted.need() != waiting)
+            .await;
+
+        let mut client = TestClient::without_socket(booted.router.clone()).await;
+        let status = get_status(&mut client).await;
+        assert_eq!(
+            (status.state, status.error.as_deref()),
+            (
+                ConnectionState::Reconnecting,
+                Some("a try to connect again ended unexpectedly")
+            )
+        );
+
+        clock.advance(Duration::from_secs(10)).await;
+        booted.until(|| booted.state() == ConnectionState::Connected).await;
+        assert_eq!(get_status(&mut client).await.error, None);
+        booted.stop_from(clock).await;
+    });
+    assert!(logged.contains("a try to connect again ended unexpectedly"), "{logged}");
+    assert!(!logged.contains("the connect at startup"), "{logged}");
+}
+
+/// The person asked for that.
+#[skuld::test]
+fn a_try_that_a_disconnect_ends_is_logged_as_no_failure() {
+    let logged = logged_by(async {
+        let (booted, _gate, clock) = held_in_a_try("net-cancel-log").await;
+        let mut client = TestClient::without_socket(booted.router.clone()).await;
+        assert_eq!(consume(post_stop(&mut client).await).await, 200);
+        booted.stop_from(clock).await;
+    });
+    assert!(logged.contains("trying to connect again"), "{logged}");
+    assert!(!logged.contains("could not connect again"), "{logged}");
+}
+
+#[skuld::test]
+fn a_try_that_an_exit_holds_back_is_logged_as_put_off() {
+    let logged = logged_by(async {
+        let (booted, _tries, clock) = reconnecting("net-exit-log").await;
+        let waiting = booted.need();
+        booted.lifecycle.begin_exit(|| false).unwrap().end().await;
+        clock.advance(Duration::from_secs(5)).await;
+        booted
+            .until(|| booted.waits_to_try_again() && booted.need() != waiting)
+            .await;
+        booted.stop_from(clock).await;
+    });
+    assert!(
+        logged.contains("Hole is exiting: the next try to connect is put off"),
+        "{logged}"
+    );
+    assert!(!logged.contains("trying to connect again"), "{logged}");
 }

@@ -24,7 +24,6 @@ pub(crate) trait Finding: Clone + PartialEq + Send + Sync + 'static {
 #[derive(Clone)]
 pub(crate) struct Measurement<B, F> {
     pub(crate) number: u64,
-    /// What was taken as it began.
     pub(crate) beginning: B,
     pub(crate) measured: F,
 }
@@ -108,6 +107,24 @@ impl<B: Clone + Send + Sync + 'static, F: Finding> Measurements<B, F> {
         let ended = turns.wait_for(|turns| newer(turns).is_some()).await;
         let ended = ended.expect("`self` is a sender");
         newer(&ended).expect("it was waited for")
+    }
+
+    /// Begins one, unless one is under way, and waits for none. Returns what [`Self::ended_since`] is to be asked: how many
+    /// had begun before this call.
+    pub(crate) fn begin(&self, beginning: B, measure: impl FnOnce() -> F + Send + 'static) -> u64 {
+        let (before, free) = {
+            let turns = self.turns.borrow();
+            (turns.begun, turns.under_way.is_none())
+        };
+        if free && self.begin_after(before) {
+            self.run(before + 1, beginning, measure);
+        }
+        before
+    }
+
+    /// The latest measurement that has ended, if it began after the first `before`.
+    pub(crate) fn ended_since(&self, before: u64) -> Option<Measurement<B, F>> {
+        self.turns.borrow().last.clone().filter(|last| last.number > before)
     }
 
     fn begin_after(&self, before: u64) -> bool {

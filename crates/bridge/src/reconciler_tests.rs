@@ -1116,6 +1116,34 @@ fn teardown_keeps_a_cover_only_while_the_intent_and_the_target_authorise_it() {
     }
 }
 
+/// What was put up for a connection on record is settled as at a teardown, and what was put up for any other goes.
+#[skuld::test]
+fn a_failed_start_keeps_its_block_only_for_a_connection_on_record() {
+    use CoverDisposition::{KeepEngaged, ReleaseNow};
+    use CoverPresence::{Absent, Live, Unreachable};
+    let connected = connected();
+    for (intent, presence, target, expected) in [
+        (Intent::On, Live, &connected, KeepEngaged),
+        (Intent::Unreadable, Live, &connected, KeepEngaged),
+        // Lockdown was turned off meanwhile.
+        (Intent::Off, Live, &connected, ReleaseNow),
+        (Intent::Unset, Live, &connected, ReleaseNow),
+        (Intent::Off, Absent, &connected, KeepEngaged),
+        (Intent::Off, Unreachable, &connected, KeepEngaged),
+        (Intent::On, Live, &Target::Off, ReleaseNow),
+        (Intent::On, Absent, &Target::Off, ReleaseNow),
+        (Intent::On, Unreachable, &Target::Off, ReleaseNow),
+        (Intent::On, Live, &Target::Unreadable, ReleaseNow),
+        (Intent::Off, Unreachable, &Target::Unreadable, ReleaseNow),
+    ] {
+        assert_eq!(
+            failed_start_cover_disposition(intent, presence, target),
+            expected,
+            "intent={intent:?} presence={presence:?} target={target:?}"
+        );
+    }
+}
+
 // Contract guards =====================================================================================================
 
 /// Whether `line` DECIDES from a value rather than merely naming or

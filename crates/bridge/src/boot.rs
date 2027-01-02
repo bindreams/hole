@@ -82,8 +82,9 @@ pub async fn end_left_plugins(state_dir: &Path) -> LeftPluginsEnded {
 ///
 /// The boot session of `lifecycle` says whether the startup choice is due at this start. If the system has told by then
 /// which start of the computer this is, the reconcile has the proxy and has decided before `serve` runs. Otherwise `serve`
-/// runs at once, and the reconcile takes the proxy when the system tells. The same task then applies the choice at each
-/// start of the computer that this process lives through, and tries a connection that failed to start again.
+/// runs at once, and the reconcile takes the proxy when the system tells. The same task applies the choice at each start
+/// of the computer that this process lives through, and from the moment the bridge serves tries again a connection that
+/// failed to start: no two starts of the bridge's own begin at once.
 pub async fn recover_then_reconcile<P, R, D>(
     proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
     lifecycle: &Lifecycle,
@@ -123,8 +124,8 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     let (startups_tx, startups) = mpsc::unbounded_channel();
     let (answered_tx, mut answered) = oneshot::channel();
     boot.watch(startups_tx, answered_tx);
-    let connection = proxy.lock().await.connection_handle();
-    let pending = connection.await_startup_choice();
+    let driver = Driver::new(proxy, lifecycle).await;
+    let pending = driver.connection().await_startup_choice();
     let ready = match answered.try_recv() {
         // Decided before the first request can be read, so that none comes before this start.
         Ok(()) | Err(TryRecvError::Closed) => {
@@ -138,26 +139,20 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     let reconcile = tokio::spawn({
         let (proxy, lifecycle) = (Arc::clone(proxy), lifecycle.clone());
         async move {
-            let (planned, pending) = match ready {
-                Ok(planned) => planned,
+            let (unanswered, pending) = match ready {
+                Ok((planned, pending)) => {
+                    planned.carry_out().await;
+                    (None, pending)
+                }
                 Err(pending) => {
-                    let stop = lifecycle.shutdown_token();
                     tracing::info!(
                         "waiting for the system to tell which start of the computer this is; \"On system startup\" is not \
                          decided before that"
                     );
-                    tokio::select! {
-                        // A start that can save the startup choice does, also when it is asked to stop.
-                        biased;
-                        _said_or_failed = answered => tracing::info!("the system has answered, or failed to"),
-                        () = stop.cancelled() => return,
-                    }
-                    let start = OwnStart::take(&proxy, &lifecycle).await;
-                    start.plan(&boot, Occasion::BridgeStart, pending).await
+                    (Some(answered), Some(pending))
                 }
             };
-            planned.carry_out().await;
-            keep_connected(&proxy, &lifecycle, &boot, startups, &connection, pending).await;
+            keep_connected(&proxy, &lifecycle, &boot, driver, unanswered, startups, pending).await;
         }
     });
     serve.await;
@@ -205,7 +200,9 @@ where
         let awaits_the_system = boot.awaits_the_system();
         let connection = pm.connection_handle();
         let plan = crate::reconciler::plan_reconcile(&mut pm, boot, occasion, admitted);
-        let plan = told_if_it_panics(&connection, plan).await.flatten();
+        let plan = told_if_it_panics(&connection, STARTUP_CONNECT_PANICKED, plan)
+            .await
+            .flatten();
         (PlannedStart { pm, plan }, awaits_the_system.then_some(pending))
     }
 }
@@ -227,17 +224,22 @@ where
         let Self { mut pm, plan } = self;
         let Some(plan) = plan else { return };
         let connection = pm.connection_handle();
-        told_if_it_panics(&connection, crate::reconciler::reconcile_once(&mut pm, plan)).await;
+        let done = crate::reconciler::reconcile_once(&mut pm, plan);
+        told_if_it_panics(&connection, STARTUP_CONNECT_PANICKED, done).await;
     }
 }
 
-/// Runs `step` of a start that has the proxy. If it panics, the bridge serves on, so that the person keeps Unblock. That is
-/// recorded before the proxy is let go: the next start forgets it.
-pub(crate) async fn told_if_it_panics<T>(connection: &Connection, step: impl Future<Output = T>) -> Option<T> {
+/// Runs `step` of a start that has the proxy. If it panics, the bridge serves on, so that the person keeps Unblock, and
+/// Status tells `told`. That is recorded before the proxy is let go: the next start forgets it.
+pub(crate) async fn told_if_it_panics<T>(
+    connection: &Connection,
+    told: &'static str,
+    step: impl Future<Output = T>,
+) -> Option<T> {
     let done = AssertUnwindSafe(step).catch_unwind().await;
     if done.is_err() {
-        tracing::error!("{STARTUP_CONNECT_PANICKED}: it panicked");
-        connection.record_broken_start(STARTUP_CONNECT_PANICKED);
+        tracing::error!("{told}: it panicked");
+        connection.record_broken_start(told);
     }
     done.ok()
 }
@@ -264,14 +266,16 @@ fn admit_before_serving(lifecycle: &Lifecycle) -> Result<CancellationToken, Admi
     admitted
 }
 
-/// Applies the startup choice at each of `startups`, and tries a connection that failed to start again, until the process
-/// is asked to stop. `pending`: the choice that an earlier start could not decide.
+/// Makes every later start of the bridge's own, until the process is asked to stop: applies the startup choice once the
+/// system has answered what was `unanswered`, and at each of `startups`, and tries again a connection that failed to start.
+/// `pending`: the choice that an earlier start could not decide.
 async fn keep_connected<P, R, D>(
     proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
     lifecycle: &Lifecycle,
     boot: &SharedBootSession,
+    mut driver: Driver<P, R, D>,
+    mut unanswered: Option<oneshot::Receiver<()>>,
     mut startups: mpsc::UnboundedReceiver<SystemStartup>,
-    connection: &Connection,
     mut pending: Option<PendingStartupChoice>,
 ) where
     P: Proxy,
@@ -279,23 +283,39 @@ async fn keep_connected<P, R, D>(
     D: Dns,
 {
     let stop = lifecycle.shutdown_token();
-    let mut driver = Driver::new(proxy, lifecycle).await;
     loop {
-        tokio::select! {
+        let occasion = tokio::select! {
+            // A start that can save the startup choice does, also when it is asked to stop.
             biased;
+            () = said_or_failed(&mut unanswered) => {
+                unanswered = None;
+                tracing::info!("the system has answered, or failed to");
+                Occasion::BridgeStart
+            }
             () = stop.cancelled() => return,
-            // No branch once no more can come.
-            Some(SystemStartup) = startups.recv() => {}
+            // A closed channel disables this branch; the tries go on.
+            Some(SystemStartup) = startups.recv(), if unanswered.is_none() => Occasion::SystemStartup,
             look = driver.due() => {
                 driver.act(look).await;
                 continue;
             }
-        }
-        let choice = pending.take().unwrap_or_else(|| connection.await_startup_choice());
+        };
+        let choice = pending.take();
+        let choice = choice.unwrap_or_else(|| driver.connection().await_startup_choice());
         let start = OwnStart::take(proxy, lifecycle).await;
-        let (planned, still_pending) = start.plan(boot, Occasion::SystemStartup, choice).await;
+        let (planned, still_pending) = start.plan(boot, occasion, choice).await;
         pending = still_pending;
         planned.carry_out().await;
+    }
+}
+
+/// Waits until the system has answered or failed to. Never ends if nothing is `unanswered`.
+async fn said_or_failed(unanswered: &mut Option<oneshot::Receiver<()>>) {
+    match unanswered {
+        Some(answer) => {
+            let _said_or_failed = answer.await;
+        }
+        None => std::future::pending().await,
     }
 }
 

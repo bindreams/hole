@@ -378,8 +378,8 @@ version-skewed.
 ECH-config resolver on TCP port 443. `ProxyManager` can hold one for a "covered" start, which `Coverage::plan` in
 {src}`crates/bridge/src/coverage.rs` decides. But nothing in production constructs `Coverage::Covered`: the IPC start
 handler always passes `Uncovered`, and the boot reconcile starts uncovered on purpose, so a failed boot connect installs
-no block of its own ([#1270](https://github.com/bindreams/hole/issues/1270)). The host stays reachable unless a standing
-cover is already in force, which a start that fails before its own install leaves as it is. The tray's "Blocked -
+no transient cover ([#1270](https://github.com/bindreams/hole/issues/1270)). The host stays reachable unless a standing
+cover is in force: one that was there already, or with Lockdown on the one that the failed start installed (T6). The tray's "Blocked -
 connect failed" state depends on a held transient cover, and so cannot be reached.
 
 What is still live is the sweep. `recover_routes` removes a transient cover left behind by an older bridge on every
