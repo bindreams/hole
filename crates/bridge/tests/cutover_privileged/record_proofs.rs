@@ -45,7 +45,7 @@ fn helper() -> &'static Path {
 fn os_actor() -> WindowsCutoverOs {
     WindowsCutoverOs {
         images: vec![],
-        target_version: "test".into(),
+        target_version: semver::Version::new(9, 9, 9),
     }
 }
 

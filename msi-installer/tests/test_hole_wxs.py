@@ -1016,7 +1016,7 @@ def test_update_leftover_folders_are_the_ones_an_update_writes(package: ET.Eleme
     declared = {d.get("Id"): d.get("Name") for d in leftovers.findall("wix:Directory", NS)}
     assert set(declared) == {"UpdateStagingFolder", "UpdatePayloadFolder"}
     extract = "crates/bridge/src/cutover/extract.rs"
-    assert declared["UpdateStagingFolder"] == _rust_string_constant(extract, "STAGING_NAME")
+    assert declared["UpdateStagingFolder"] == _rust_string_constant(extract, "IMAGES_NAME")
     assert declared["UpdatePayloadFolder"] == _rust_string_constant(extract, "PAYLOAD_NAME")
     named = re.findall(r'"(\.update-[^"]+)"', _rust_module_sources("crates/bridge/src/cutover"))
     assert set(declared.values()) == set(named)

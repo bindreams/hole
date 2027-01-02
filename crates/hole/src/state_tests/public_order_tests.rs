@@ -1,0 +1,303 @@
+//! Every order of what an account without access hears of the bridge: the refusals of its own requests, what the
+//! service publishes for every account, and the answers that an elevated run of Hole brings back.
+//!
+//! The rule is the order in which things became so at the bridge. Nothing that was so before an answer that the app has
+//! is shown after it, and a whole reading after everything else shows the newest.
+
+use super::report_orders::{interleaved, Tray};
+use super::*;
+use hole_bridge::public_status::{PublicBlock, PublicConnection};
+
+const CHECKING: &str = "Checking status...";
+const NO_ACCESS: &str = "No access to the bridge";
+
+/// What the service publishes: this, or no more.
+type Line = Option<PublicStatus>;
+
+const LINES: [Line; 4] = [
+    Some(PublicStatus {
+        connection: PublicConnection::Connected,
+        block: PublicBlock::On,
+    }),
+    // A connection that is tried again is published so too.
+    Some(PublicStatus {
+        connection: PublicConnection::Connecting,
+        block: PublicBlock::Unknown,
+    }),
+    Some(PublicStatus {
+        connection: PublicConnection::Disconnected,
+        block: PublicBlock::Off,
+    }),
+    None,
+];
+
+/// What is shown of the connection, and whether Unblock Network is offered.
+type Shown = (&'static str, bool);
+
+fn shown_of(line: Line) -> Shown {
+    let Some(PublicStatus { connection, block }) = line else {
+        return (NO_ACCESS, false);
+    };
+    let text = match connection {
+        PublicConnection::Connected => "Connected",
+        PublicConnection::Connecting => "Connecting...",
+        PublicConnection::Disconnecting => "Disconnecting...",
+        PublicConnection::Disconnected => "Disconnected",
+    };
+    (text, block != PublicBlock::Off)
+}
+
+/// What the bridge answers an elevated run, and what that tells of the connection and the block.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Elevated {
+    Connected,
+    TriedAgain,
+    ConnectFailed,
+    /// Another Connect is under way.
+    ConcurrentConnect,
+    Disconnected,
+    DisconnectFailed,
+    Unblocked,
+    UnblockFailed,
+}
+
+impl Elevated {
+    const EVERY: [Self; 8] = [
+        Self::Connected,
+        Self::TriedAgain,
+        Self::ConnectFailed,
+        Self::ConcurrentConnect,
+        Self::Disconnected,
+        Self::DisconnectFailed,
+        Self::Unblocked,
+        Self::UnblockFailed,
+    ];
+
+    fn connection(self) -> Option<&'static str> {
+        match self {
+            Self::Connected => Some("Connected"),
+            Self::TriedAgain => Some("Reconnecting..."),
+            Self::ConnectFailed => Some("Disconnected"),
+            Self::ConcurrentConnect => None,
+            Self::Disconnected => Some("Disconnected"),
+            Self::DisconnectFailed => None,
+            Self::Unblocked => None,
+            Self::UnblockFailed => None,
+        }
+    }
+
+    fn is_connect(self) -> bool {
+        matches!(
+            self,
+            Self::Connected | Self::TriedAgain | Self::ConnectFailed | Self::ConcurrentConnect
+        )
+    }
+
+    fn start_answer(self) -> Result<BridgeResponse, ClientError> {
+        let failed =
+            |error: StartError, tried_again| Ok(BridgeResponse::StartFailed(FailedStart { error, tried_again }));
+        match self {
+            Self::Connected => Ok(BridgeResponse::Ack),
+            Self::TriedAgain => failed(StartError::Failed { message: "m".into() }, true),
+            Self::ConnectFailed => failed(StartError::Failed { message: "m".into() }, false),
+            Self::ConcurrentConnect => Err(ClientError::ConcurrentStart),
+            other => unreachable!("{other:?} is no Connect"),
+        }
+    }
+
+    fn commit_other(self, link: &BridgeLink) {
+        let message = || "m".to_owned();
+        match self {
+            Self::Disconnected => link.stop_answered_to_elevated_run(BridgeResponse::Ack),
+            Self::DisconnectFailed => {
+                let failed = StopError::Failed { message: message() };
+                link.stop_answered_to_elevated_run(BridgeResponse::StopFailed(failed));
+            }
+            Self::Unblocked => link.unblock_answered_to_elevated_run(BridgeResponse::Ack),
+            Self::UnblockFailed => {
+                link.unblock_answered_to_elevated_run(BridgeResponse::Error { message: message() });
+            }
+            connect => unreachable!("{connect:?}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Step {
+    /// The service publishes this one of the lines.
+    Published(usize),
+    /// A request of the app's own is refused.
+    Refused,
+    /// What is published then is read.
+    Read,
+    /// The app takes note of it.
+    Noted,
+    /// The person allows the helper, or has allowed it.
+    Sent,
+    /// The app has the answer to the helper. It names what is still published from before it.
+    Answered,
+}
+
+const POLL: [Step; 3] = [Step::Refused, Step::Read, Step::Noted];
+
+struct Case<'a> {
+    told: Option<ConnectionState>,
+    lines: [Line; 2],
+    elevated: Elevated,
+    steps: &'a [Step],
+}
+
+impl Case<'_> {
+    /// The first step after which a rule is broken, and how.
+    fn broken(&self, tray: &Tray) -> Option<String> {
+        let nowhere = PathBuf::new;
+        let link = BridgeLink::with_service_log_dir(
+            nowhere(),
+            nowhere(),
+            noop_hook(),
+            stopped_service(),
+            nothing_published(),
+        );
+        if let Some(told) = self.told {
+            link.cell()
+                .commit_status(told, None, false, standing(CoverPresence::Absent), false);
+        }
+        let shown = || {
+            let menu = (tray.menu)(&link.cell().snapshot());
+            (menu.status, menu.offers_unblock())
+        };
+        let begin = |kind| link.begin_under(kind, CutoverDecision::PassThrough);
+        let refused = || Err(ClientError::PermissionDenied);
+
+        let mut place: Option<Publication> = None;
+        let (mut unreached, mut read, mut connect) = (None, None, None);
+        // Once the answer is there, what may be shown.
+        let mut allowed: Option<(Vec<&'static str>, Vec<bool>)> = None;
+        // The edition that the answer names.
+        let mut named: Option<Publication> = None;
+        let mut kept = None;
+        let steps = self.steps.iter().chain(&POLL);
+        for (at, step) in steps.enumerate() {
+            match *step {
+                Step::Published(i) => {
+                    place = self.lines[i].map(|status| Publication {
+                        status,
+                        edition: format!("e{i}").parse().unwrap(),
+                    });
+                    if let Some((texts, unblocks)) = &mut allowed {
+                        let (text, unblock) = shown_of(self.lines[i]);
+                        texts.push(text);
+                        unblocks.push(unblock);
+                    }
+                }
+                Step::Refused => unreached = link.record(ReqKind::Status, begin(ReqKind::Status), &refused(), None),
+                Step::Read => read = Some(place.clone()),
+                Step::Noted => {
+                    let exchange = unreached.take().unwrap().exchange;
+                    link.finish_refused(exchange, read.take().unwrap());
+                }
+                Step::Sent if self.elevated.is_connect() => {
+                    let mut asked = link.asks().ask(Ask::Connect);
+                    asked.let_out().unwrap();
+                    connect = Some((asked, link.begin_elevated_run()));
+                }
+                Step::Sent => {}
+                Step::Answered => {
+                    // Beside what its own Connect shows.
+                    let before = link.cell().snapshot().bridge;
+                    named = place.clone();
+                    link.supersede(named.iter().map(|named| named.edition.clone()).collect());
+                    match connect.take() {
+                        Some((mut asked, began)) => {
+                            let answer = self.elevated.start_answer();
+                            link.start_answered_to_elevated_run(began, &asked, &answer);
+                            asked.came_back(SendEnd::of(&answer));
+                            asked.settle();
+                        }
+                        None => self.elevated.commit_other(&link),
+                    }
+                    // What is published stays. Otherwise the answer may make doubtful what was known.
+                    let stays = match before.published_block() {
+                        Some(_) => vec![before.status_text()],
+                        None => vec![before.status_text(), CHECKING],
+                    };
+                    let (text, unblock) = match (self.elevated, self.elevated.connection()) {
+                        (Elevated::Unblocked, _) => (stays, vec![false]),
+                        (_, Some(text)) => (vec![text], vec![false, true]),
+                        (_, None) => (stays, vec![false, true]),
+                    };
+                    // Nothing is published from before it.
+                    let mut now = (text, unblock);
+                    if place.is_none() {
+                        now.0.push(NO_ACCESS);
+                        now.1.push(false);
+                    }
+                    allowed = Some(now);
+                    kept = Some(shown());
+                }
+            }
+            // While its Connect is under way, the app shows that.
+            if connect.is_some() {
+                continue;
+            }
+            let now = shown();
+            if let Some((texts, unblocks)) = &allowed {
+                if !texts.contains(&now.0) || !unblocks.contains(&now.1) {
+                    return Some(format!(
+                        "after step {at} {now:?} is shown, which is from before the answer"
+                    ));
+                }
+            }
+        }
+        // The last poll is whole, and nothing came during it.
+        let is_named = place.is_some() && place == named;
+        let newest = match kept {
+            Some(kept) if is_named => kept.0,
+            _ => shown_of(place.as_ref().map(|published| published.status)).0,
+        };
+        (shown().0 != newest).then(|| format!("{:?} is shown in the end, not {newest:?}", shown()))
+    }
+}
+
+/// A reading, two publications and an elevated request, in each order.
+pub(crate) fn a_refused_account(tray: &Tray) {
+    let publications = [Step::Published(0), Step::Published(1)];
+    let request = [Step::Sent, Step::Answered];
+    let mut orders = Vec::new();
+    for order in interleaved(&POLL, &publications) {
+        orders.extend(interleaved(&order, &request));
+    }
+    let mut wrong = Vec::new();
+    let is_sent_late = |steps: &[Step]| steps.windows(2).any(|two| two == [Step::Sent, Step::Answered]);
+    for told in [None, Some(ConnectionState::Connected)] {
+        for first in LINES {
+            for second in LINES {
+                for elevated in Elevated::EVERY {
+                    // Before its answer, only a Connect shows.
+                    let orders = orders
+                        .iter()
+                        .filter(|steps| elevated.is_connect() || is_sent_late(steps));
+                    for steps in orders {
+                        let case = Case {
+                            told,
+                            lines: [first, second],
+                            elevated,
+                            steps,
+                        };
+                        if let Some(why) = case.broken(tray) {
+                            let lines = case.lines;
+                            wrong.push(format!("told {told:?}, {lines:?}, {elevated:?}, {steps:?}: {why}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let count = wrong.len();
+    wrong.truncate(5);
+    assert!(
+        wrong.is_empty(),
+        "{count} orders break the rules, e.g.\n{}",
+        wrong.join("\n")
+    );
+}

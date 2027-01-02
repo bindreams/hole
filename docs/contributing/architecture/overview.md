@@ -13,6 +13,24 @@ foreground; with `--service` the operating system's service manager (Windows SCM
 line. `handle_bridge` in {src}`crates/hole/src/cli.rs` then dispatches the `bridge` subcommands, of which `run` is one;
 `install`, `uninstall`, `unlock` and the rest do not start a bridge.
 
+On macOS launchd holds the bridge's socket. It starts the bridge at boot, on a connection while none runs, and again after
+any end but exit code 0 ({src}`crates/bridge/src/supervision.rs`). The connection waits in the socket until the new
+bridge serves it. launchd leaves at least 10 seconds between two starts of a job, and gives the bridge 60 seconds to end
+before it kills it.
+
+launchd keeps the socket when a bridge ends, so a start that fails has to end the requests that wait there. The bridge
+takes the socket before it does anything that can fail. If it then ends before it serves, by an error or a panic, it first
+closes every connection that waits (`WaitingClients` in {src}`crates/bridge/src/platform/macos/launchd_socket.rs`). The
+client sees a broken connection, as from any bridge that ends. A request that comes later is ended by the next start, about
+10 seconds on. Where the program cannot run at all, or ends before it has the socket or by a crash that does not unwind,
+nothing closes the connections, and the app shows the bridge as not responding. If a person ends the app or the command
+while its request waits, the next bridge may still carry that request out; a Disconnect undoes it.
+
+launchd reads the job's plist when the Mac starts or the service is installed. An update replaces only the program, so
+each start of the bridge compares the plist with the one it would install, and writes it anew if they differ. Until the
+Mac restarts, the updated bridge runs in the job launchd has. Where that job is from a release without the socket, the
+bridge binds the socket itself and launchd starts it again however it ends.
+
 The two modes talk HTTP/1.1 with JSON bodies over an AF_UNIX socket on both platforms. The listener is
 {src}`crates/bridge/src/socket.rs` (`tokio::net::UnixListener` on macOS, `socket2` on Windows), the server is axum in
 {src}`crates/bridge/src/ipc.rs`, and the wire contract is {src}`crates/common/api/openapi.yaml`. Types shared by both
@@ -36,8 +54,8 @@ file: layers.svg
 
 - **`hole`** ({src}`crates/hole/`) is the binary: the Tauri app, the command line, and the entry points of the bridge.
 - **`hole-bridge`** ({src}`crates/bridge/`) is the bridge as a library. {src}`crates/bridge/src/ipc.rs` answers the app;
-  {src}`crates/bridge/src/proxy_manager.rs` owns at most one session; {src}`crates/bridge/src/boot.rs` runs recovery and
-  reconciliation once at startup, after the socket is bound and before it is served.
+  {src}`crates/bridge/src/proxy_manager.rs` owns at most one session; {src}`crates/bridge/src/boot.rs` runs recovery once at
+  startup, after the socket is bound and before it is served, and then the reconciliation while the bridge serves.
 - **`tun-engine`** ({src}`crates/tun-engine/`) holds the TUN device, the packet loop, route installation and the
   firewall covers.
 - **`hole-common`** ({src}`crates/common/`) holds the protocol types, the config and the log setup both modes use.
@@ -71,18 +89,38 @@ The field order of `Session` is the release order.
 A teardown never observes a cancel token: a cancelled start still runs it to the end ([cancellation and
 teardown](cancellation.md#every-exit-of-a-start-ends-in-one-teardown)).
 
+## What Status answers from
+
+A start or a stop holds the proxy lock until it ends, which can be never. The app must be able to ask what is
+going on meanwhile, so the handlers of Status, Metrics and Diagnostics take no proxy lock. What only `ProxyManager`
+knows, it writes into a `Connection` ({src}`crates/bridge/src/connection.rs`), a `watch` cell that the handlers read. A
+fact that something else can change, such as the Lockdown setting or whether a block is in force, is not in the cell: the
+handler asks for it each time.
+
+| `state`         | When                                                                                                                                                                 |
+| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stopped`       | There is no session, and none is being made or ended                                                                                                                 |
+| `connecting`    | The first try of a connection is under way: a person's Connect, or the connect at system startup from the moment the bridge has decided on it                        |
+| `reconnecting`  | A connection that should exist failed to start: a later try is under way, or the wait before it ([trying again](crash-recovery.md#trying-a-failed-connection-again)) |
+| `connected`     | A session runs                                                                                                                                                       |
+| `disconnecting` | A stop is under way, or the session died by itself and its teardown has not ended                                                                                    |
+
+It is the current state and not the target. The counters, the uptime and the capabilities are those of a session that is
+`connected`.
+
 ## The trait seams
 
-Everything in the bridge that changes the machine goes through one of three traits, and `ProxyManager` is generic over
-them:
+Everything in the bridge that changes the machine goes through one of four traits, which `ProxyManager` is given
+when it is built:
 
 | Trait     | Defined in                              | Owns                                                                        |
 | --------- | --------------------------------------- | --------------------------------------------------------------------------- |
 | `Proxy`   | {src}`crates/bridge/src/proxy.rs`       | Starting the Shadowsocks client; a single-use `RunningProxy` handle         |
 | `Routing` | {src}`crates/tun-engine/src/routing.rs` | The route table and the kill-switch covers                                  |
 | `Dns`     | {src}`crates/bridge/src/dns/system.rs`  | Pointing the operating system's resolvers at the TUN device, and undoing it |
+| `Tun`     | {src}`crates/bridge/src/dispatcher.rs`  | Opening the TUN device, and the packet engine that runs over it             |
 
-The reason is test isolation: a unit test that reached the real `netsh`, `route` or `pfctl` would change the machine it
+The reason is test isolation: a unit test that reached the real route table or firewall would change the machine it
 runs on, so tests substitute a mock. [The seams](test-isolation.md) is the full contract and says what keeps it closed.
 
 Resource guards are RAII: a `Routing::Splits` or `Routing::Bypass` removes its routes on drop and a `Routing::Cover`
@@ -102,14 +140,14 @@ Cancellation is cooperative; see [cancellation and teardown](cancellation.md).
   - [The DNS forwarder](dns-forwarder.md): carrying DNS over the tunnel, and the check before a connection starts.
 - Plugins: [where the plugin binaries come from](plugin-binaries.md) and [the galoshes transport](galoshes-transport.md).
 - Routes: [what a failed route command does](route-failure-policy.md), and [which routes Hole may delete](route-ownership.md).
-- State and recovery: [crash recovery](crash-recovery.md) of what a killed bridge left behind, [config
-  recovery](config-recovery.md) for the app's own file, and [native crashes](native-crashes.md).
+- State and recovery: [crash recovery](crash-recovery.md) of what a killed bridge left behind, [the
+  account's own settings](account-settings.md), and [native crashes](native-crashes.md).
 - Privilege: [folders a user may own](privileged-folders.md), [the file lock and state files](file-lock.md), [system
   tools](system-tools.md) and [the update cutover](update-cutover.md).
 - Windows service: [stop reporting](windows-service-stop.md). Test infrastructure: [spawn contention and
   ports](contention-and-ports.md).
 - The app and the rules that cross the process boundary:
   - [The app process](app-process.md): single instance, the tray menu, and the app and bridge version handoff.
-  - [The seams](test-isolation.md): the `Proxy`, `Routing` and `Dns` traits, in full.
+  - [The seams](test-isolation.md): the `Proxy`, `Routing`, `Dns` and `Tun` traits, in full.
   - [Cancellation and teardown](cancellation.md) and [the proxy shutdown contract](proxy-shutdown.md).
 - Logs: [logging and diagnostics](logging.md), and [server-address redaction](redaction.md).

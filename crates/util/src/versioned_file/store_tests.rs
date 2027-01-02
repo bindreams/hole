@@ -15,7 +15,7 @@ use crate::versioned_file::fixtures::{
     dir, names, put, unreadable_bytes, ConfigFile, DecisionFile, DroppedFile, LegacyRecordFile, NotAnObject, NoteV3,
     OsRecordFile, OwnsVersionKey, TopEnum, Wide, WithFloat,
 };
-use crate::versioned_file::{CannotRead, Loaded, VersionedState};
+use crate::versioned_file::{CannotRead, Change, Loaded, VersionedState};
 
 const BOTH: [CannotRead; 2] = [CannotRead::Newer, CannotRead::Corrupt];
 
@@ -68,6 +68,22 @@ fn store_writes_a_flat_object_with_the_version_first() {
         serde_json::json!({"version": 3, "title": "t", "tags": ["a"], "pinned": true})
     );
     assert_eq!(names(&dir), ["note.json"], "no temp file may stay behind");
+}
+
+#[skuld::test]
+fn a_file_with_a_name_of_its_own_is_stored_read_backed_up_and_removed_under_it() {
+    let dir = dir();
+    let file = VersionedFile::<NoteV3>::named(dir.path(), "note.7.json".to_owned());
+
+    file.store(&note(), &plain()).unwrap();
+
+    assert_eq!(names(&dir), ["note.7.json"]);
+    assert_eq!(file.load().into_actionable().unwrap(), Some(note()));
+    file.update(&plain(), |_| (Change::MoveAside, ())).unwrap();
+    assert_eq!(names(&dir), ["note.7.json.unreadable.bak"]);
+    file.store(&note(), &plain()).unwrap();
+    file.update(&plain(), |_| (Change::Remove, ())).unwrap();
+    assert_eq!(names(&dir), ["note.7.json.unreadable.bak"]);
 }
 
 #[skuld::test]

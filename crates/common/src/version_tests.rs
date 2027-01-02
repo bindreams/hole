@@ -55,39 +55,30 @@ fn parse_rejects_garbage() {
     assert!(ReleaseVersion::parse("not-a-version").is_err());
 }
 
-// from_build_version ==================================================================================================
+// BuildVersion ========================================================================================================
 
 #[skuld::test]
-fn from_build_version_release() {
-    let (v, is_snapshot) = ReleaseVersion::from_build_version("0.1.0").unwrap();
-    assert_eq!(v, ReleaseVersion::parse("0.1.0").unwrap());
-    assert!(!is_snapshot);
+fn a_build_version_gives_its_release_and_whether_it_is_a_snapshot() {
+    for (text, release, is_snapshot) in [
+        ("0.1.0", "0.1.0", false),
+        ("0.1.0.dirty", "0.1.0", false),
+        ("0.1.0-snapshot+git.abc123def456", "0.1.0", true),
+        ("0.1.0-snapshot+git.abc123def456.dirty", "0.1.0", true),
+        ("0.1.0-dev+git.abc123def456", "0.1.0", false),
+        ("0.0.0-unknown", "0.0.0", false),
+    ] {
+        let build = BuildVersion::parse(text).unwrap_or_else(|e| panic!("{text}: {e}"));
+
+        assert_eq!(build.release(), ReleaseVersion::parse(release).unwrap(), "{text}");
+        assert_eq!(build.is_snapshot(), is_snapshot, "{text}");
+    }
 }
 
 #[skuld::test]
-fn from_build_version_snapshot() {
-    let (v, is_snapshot) = ReleaseVersion::from_build_version("0.1.0-snapshot+git.abc123def456").unwrap();
-    assert_eq!(v, ReleaseVersion::parse("0.1.0").unwrap());
-    assert!(is_snapshot);
-}
-
-#[skuld::test]
-fn from_build_version_snapshot_dirty() {
-    let (v, is_snapshot) = ReleaseVersion::from_build_version("0.1.0-snapshot+git.abc123def456.dirty").unwrap();
-    assert_eq!(v, ReleaseVersion::parse("0.1.0").unwrap());
-    assert!(is_snapshot);
-}
-
-#[skuld::test]
-fn from_build_version_dirty_on_tag() {
-    let (v, is_snapshot) = ReleaseVersion::from_build_version("0.1.0.dirty").unwrap();
-    assert_eq!(v, ReleaseVersion::parse("0.1.0").unwrap());
-    assert!(!is_snapshot);
-}
-
-#[skuld::test]
-fn from_build_version_rejects_garbage() {
-    assert!(ReleaseVersion::from_build_version("not-a-version").is_err());
+fn a_build_version_rejects_garbage() {
+    for text in ["", "test", "not-a-version", "0.1", ".dirty", "0.1.0.dirty.dirty"] {
+        assert!(BuildVersion::parse(text).is_err(), "{text:?}");
+    }
 }
 
 // Ordering ============================================================================================================

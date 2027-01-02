@@ -2,8 +2,10 @@
 
 use super::*;
 use crate::plugin_repair::layout_stamp::{self, StampState};
+use crate::unsafe_folders::Cause;
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::PathBuf;
 use util::versioned_file::{CannotRead, WhyUnreadable};
 
 const EX_RAY_BYTES: &[u8] = b"ex-ray fixture bytes";
@@ -45,13 +47,12 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let mut layout = PluginDirLayout::owned_by_this_process(tmp.path());
-        layout.dir = tmp.path().join("Hole");
+        let layout = PluginDirLayout::owned_by_this_process(tmp.path(), "Hole");
         Self { tmp, layout }
     }
 
     fn dir(&self) -> &Path {
-        &self.layout.dir
+        self.layout.dir()
     }
 
     fn listing(&self) -> Vec<String> {
@@ -66,6 +67,11 @@ impl Fixture {
     fn make_sound_dir(&self) {
         fs::create_dir(self.dir()).unwrap();
         fs::set_permissions(self.dir(), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// The layout, with `owner` in place of the test's own.
+    fn layout_owned_by(&self, owner: (u32, u32)) -> PluginDirLayout {
+        PluginDirLayout::new(self.dir().to_path_buf(), self.tmp.path().to_path_buf(), owner).unwrap()
     }
 
     /// Whether the volume holding the plugin folder reads two names that differ only in case as one entry (macOS's
@@ -102,7 +108,10 @@ fn a_fresh_folder_gets_every_plugin_0755_and_the_stamp_and_nothing_else() {
     assert_eq!(mode_of(&fx.dir().join("galoshes")), 0o755);
     assert_eq!(mode_of(fx.dir()), 0o755);
     assert_eq!(layout_stamp::state(fx.dir()), StampState::Current);
-    assert_eq!(fs::metadata(fx.dir().join("ex-ray")).unwrap().uid(), fx.layout.owner.0);
+    assert_eq!(
+        fs::metadata(fx.dir().join("ex-ray")).unwrap().uid(),
+        fx.layout.owner().0
+    );
 }
 
 #[skuld::test]
@@ -282,8 +291,8 @@ fn is_sound(layout: &PluginDirLayout) -> bool {
 fn a_folder_of_another_group_than_the_owners_is_not_sound() {
     let fx = Fixture::new();
     repair(&fx.layout, &plugins());
-    let mut other_group = fx.layout.clone();
-    other_group.owner.1 += 1;
+    let (uid, gid) = fx.layout.owner();
+    let other_group = fx.layout_owned_by((uid, gid + 1));
 
     assert!(is_sound(&fx.layout));
     assert!(!is_sound(&other_group));
@@ -303,11 +312,6 @@ fn only_a_folder_of_the_owner_that_no_one_else_can_write_is_sound() {
         fs::set_permissions(fx.dir(), fs::Permissions::from_mode(mode)).unwrap();
         assert!(!is_sound(&fx.layout), "{mode:o}: others can write it");
     }
-
-    fs::set_permissions(fx.dir(), fs::Permissions::from_mode(0o755)).unwrap();
-    let mut other_owner = fx.layout.clone();
-    other_owner.owner.0 += 1;
-    assert!(!is_sound(&other_owner), "another owner");
 }
 
 #[skuld::test]
@@ -531,7 +535,7 @@ fn remove_folder_takes_the_folder_whatever_it_holds_and_whatever_the_stamp_says(
         fs::create_dir_all(fx.dir().join("inner").join("deeper")).unwrap();
         fs::write(fx.dir().join("inner").join("deeper").join("file"), b"x").unwrap();
 
-        remove_folder(&fx.layout.dir, fx.layout.owner).unwrap();
+        remove_folder(fx.dir(), fx.layout.owner()).unwrap();
 
         assert!(!fx.dir().exists(), "{stamp:?}");
     }
@@ -545,13 +549,13 @@ fn remove_folder_removes_a_link_and_not_what_it_points_at_and_a_file() {
     fs::write(elsewhere.join("keep"), b"theirs").unwrap();
     std::os::unix::fs::symlink(&elsewhere, fx.dir()).unwrap();
 
-    remove_folder(&fx.layout.dir, fx.layout.owner).unwrap();
+    remove_folder(fx.dir(), fx.layout.owner()).unwrap();
 
     assert!(fs::symlink_metadata(fx.dir()).is_err());
     assert_eq!(fs::read(elsewhere.join("keep")).unwrap(), b"theirs");
 
     fs::write(fx.dir(), b"a file").unwrap();
-    remove_folder(&fx.layout.dir, fx.layout.owner).unwrap();
+    remove_folder(fx.dir(), fx.layout.owner()).unwrap();
     assert!(fs::symlink_metadata(fx.dir()).is_err());
 }
 
@@ -559,8 +563,8 @@ fn remove_folder_removes_a_link_and_not_what_it_points_at_and_a_file() {
 fn remove_folder_of_nothing_is_ok() {
     let fx = Fixture::new();
 
-    remove_folder(&fx.layout.dir, fx.layout.owner).unwrap();
-    remove_folder(&fx.layout.dir, fx.layout.owner).unwrap();
+    remove_folder(fx.dir(), fx.layout.owner()).unwrap();
+    remove_folder(fx.dir(), fx.layout.owner()).unwrap();
 }
 
 #[skuld::test]
@@ -568,12 +572,355 @@ fn the_runtime_dir_is_made_0700_for_its_owner_and_made_again_without_error() {
     let fx = Fixture::new();
     let run = fx.tmp.path().join("run").join("hole");
 
-    make_runtime_dir(&run, fx.layout.owner).unwrap();
+    make_runtime_dir(&run, fx.layout.owner()).unwrap();
     fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
-    make_runtime_dir(&run, fx.layout.owner).unwrap();
+    make_runtime_dir(&run, fx.layout.owner()).unwrap();
 
     assert_eq!(mode_of(&run), 0o700, "a second call tightens a loosened folder");
-    assert_eq!(fs::metadata(&run).unwrap().uid(), fx.layout.owner.0);
+    assert_eq!(fs::metadata(&run).unwrap().uid(), fx.layout.owner().0);
+}
+
+/// galoshes would report it at its own next start, and the folder is made anew before that.
+#[skuld::test]
+fn a_crash_marker_galoshes_left_is_reported_before_the_runtime_dir_is_made_anew() {
+    let fx = Fixture::new();
+    let run = fx.tmp.path().join("run").join("hole");
+    let galoshes = run.join("galoshes");
+    make_runtime_dir(&run, fx.layout.owner()).unwrap();
+    fs::create_dir(&galoshes).unwrap();
+    tombstone::crash::write_marker_for("galoshes", 4242, &galoshes).unwrap();
+
+    let log = logged(|| make_runtime_dir(&run, fx.layout.owner()).unwrap());
+
+    assert!(log.contains("galoshes") && log.contains("4242"), "{log}");
+    assert_eq!(fs::read_dir(&run).unwrap().count(), 0);
+}
+
+#[skuld::test]
+fn a_crash_marker_in_a_folder_others_can_change_is_removed_unread() {
+    let fx = Fixture::new();
+    let run = fx.tmp.path().join("run").join("hole");
+    let galoshes = run.join("galoshes");
+    make_runtime_dir(&run, fx.layout.owner()).unwrap();
+    fs::create_dir(&galoshes).unwrap();
+    tombstone::crash::write_marker_for("galoshes", 4242, &galoshes).unwrap();
+    fs::set_permissions(&galoshes, fs::Permissions::from_mode(0o777)).unwrap();
+
+    let log = logged(|| make_runtime_dir(&run, fx.layout.owner()).unwrap());
+
+    assert!(!log.contains("4242"), "{log}");
+    assert!(
+        log.contains("removed unread") && log.contains("its mode is 777"),
+        "{log}"
+    );
+    assert_eq!(fs::read_dir(&run).unwrap().count(), 0);
+}
+
+#[skuld::test]
+fn a_stamp_others_can_write_is_not_read_and_is_stored_anew() {
+    for text in [r#"{"version": 1}"#, r#"{"version": 2}"#, "not json"] {
+        let fx = Fixture::new();
+        repair(&fx.layout, &plugins());
+        let plugin = fs::metadata(fx.dir().join("ex-ray")).unwrap().ino();
+        fx.put("layout.json", text.as_bytes(), 0o666);
+
+        let outcome = repair(&fx.layout, &plugins());
+
+        assert!(matches!(outcome, RepairOutcome::Repaired { .. }), "{text}: {outcome:?}");
+        assert_eq!(mode_of(&fx.dir().join("layout.json")), 0o600, "{text}");
+        assert_eq!(layout_stamp::state(fx.dir()), StampState::Current, "{text}");
+        assert_eq!(
+            fs::metadata(fx.dir().join("ex-ray")).unwrap().ino(),
+            plugin,
+            "{text}: a plugin was written"
+        );
+        assert!(
+            matches!(repair(&fx.layout, &plugins()), RepairOutcome::Converged),
+            "{text}"
+        );
+    }
+}
+
+#[skuld::test]
+fn a_folder_above_that_others_can_change_is_named_and_nothing_is_done_until_it_is_fixed() {
+    for folder_is_there in [false, true] {
+        let fx = Fixture::new();
+        if folder_is_there {
+            fx.make_sound_dir();
+        }
+        fs::set_permissions(fx.tmp.path(), fs::Permissions::from_mode(0o777)).unwrap();
+
+        let outcome = repair(&fx.layout, &plugins());
+
+        let expected = UnsafeFolder {
+            path: fx.tmp.path().to_path_buf(),
+            causes: vec![Cause::Mode { mode: 0o777 }],
+        };
+        assert_eq!(outcome, RepairOutcome::UnsafeAbove(expected), "{folder_is_there}");
+        assert_eq!(mode_of(fx.tmp.path()), 0o777, "the folder above was changed");
+        assert_eq!(fx.dir().exists(), folder_is_there);
+        if folder_is_there {
+            assert_eq!(fx.listing(), Vec::<String>::new());
+        }
+
+        fs::set_permissions(fx.tmp.path(), fs::Permissions::from_mode(0o755)).unwrap();
+        let outcome = repair(&fx.layout, &plugins());
+        assert!(matches!(outcome, RepairOutcome::Repaired { .. }), "{outcome:?}");
+    }
+}
+
+#[skuld::test]
+fn a_folder_above_that_someone_else_owns_is_named() {
+    let fx = Fixture::new();
+    let (uid, gid) = fx.layout.owner();
+    let layout = fx.layout_owned_by((uid + 1, gid));
+
+    let outcome = repair(&layout, &plugins());
+
+    let RepairOutcome::UnsafeAbove(folder) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(
+        folder.causes,
+        [Cause::Owner {
+            uid: fx.layout.owner().0
+        }]
+    );
+    assert!(!fx.dir().exists());
+}
+
+/// `<tmp>/Library/Application Support/Hole`, checked from `Library` down. None of the folders is made.
+fn below_two_folders(fx: &Fixture) -> (PluginDirLayout, PathBuf, PathBuf) {
+    let library = fx.tmp.path().join("Library");
+    let support = library.join("Application Support");
+    let layout = PluginDirLayout::new(support.join("Hole"), library.clone(), fx.layout.owner()).unwrap();
+    (layout, library, support)
+}
+
+fn make_folder_with_mode(path: &Path, mode: u32) {
+    fs::create_dir(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[skuld::test]
+fn the_highest_folder_above_that_others_can_change_is_the_one_named() {
+    for (library_mode, support_mode, library_named) in
+        [(0o777, 0o755, true), (0o755, 0o775, false), (0o777, 0o775, true)]
+    {
+        let fx = Fixture::new();
+        let (layout, library, support) = below_two_folders(&fx);
+        make_folder_with_mode(&library, library_mode);
+        make_folder_with_mode(&support, support_mode);
+
+        let outcome = repair(&layout, &plugins());
+
+        let (path, mode) = match library_named {
+            true => (library, library_mode),
+            false => (support, support_mode),
+        };
+        let expected = UnsafeFolder {
+            path,
+            causes: vec![Cause::Mode { mode }],
+        };
+        assert_eq!(outcome, RepairOutcome::UnsafeAbove(expected));
+        assert!(!layout.dir().exists());
+    }
+}
+
+#[skuld::test]
+fn a_folder_above_that_is_not_a_folder_or_cannot_be_opened_is_named() {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    assert_ne!(unsafe { libc::geteuid() }, 0, "root opens a folder of any mode");
+    for at_the_top in [true, false] {
+        for problem in ["link", "file", "closed"] {
+            let fx = Fixture::new();
+            let (layout, library, support) = below_two_folders(&fx);
+            let elsewhere = fx.tmp.path().join("elsewhere");
+            make_folder_with_mode(&elsewhere, 0o755);
+            let bad = match at_the_top {
+                true => library,
+                false => {
+                    make_folder_with_mode(&library, 0o755);
+                    support
+                }
+            };
+            let cause = match problem {
+                "link" => {
+                    std::os::unix::fs::symlink(&elsewhere, &bad).unwrap();
+                    Cause::Link
+                }
+                "file" => {
+                    fs::write(&bad, b"x").unwrap();
+                    Cause::NotAFolder
+                }
+                _ => {
+                    make_folder_with_mode(&bad, 0o000);
+                    Cause::Unreadable(io::Error::from_raw_os_error(libc::EACCES).into())
+                }
+            };
+
+            let outcome = repair(&layout, &plugins());
+
+            if problem == "closed" {
+                // So that the temporary folder can be removed.
+                fs::set_permissions(&bad, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let expected = UnsafeFolder {
+                path: bad,
+                causes: vec![cause],
+            };
+            assert_eq!(outcome, RepairOutcome::UnsafeAbove(expected), "{problem}, {at_the_top}");
+            assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "written through the link");
+        }
+    }
+}
+
+/// Whatever keeps it closed may pass, and a newer release's files may be in it.
+#[skuld::test]
+fn a_plugin_or_runtime_folder_that_cannot_be_opened_is_left_as_it_is() {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    assert_ne!(unsafe { libc::geteuid() }, 0, "root opens a folder of any mode");
+    let fx = Fixture::new();
+    fx.make_sound_dir();
+    fx.put("ex-ray", b"a newer release's", 0o755);
+    let run = made_runtime_dir(&fx);
+    fs::write(run.join("extracted"), b"x").unwrap();
+    for folder in [fx.dir(), &run] {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+
+    let carried = plugins();
+    let carried: Vec<Carried<'_>> = carried.iter().map(EmbeddedPlugin::carried).collect();
+    let surveyed = survey(&fx.layout, &carried);
+    let outcome = repair(&fx.layout, &plugins());
+    let made = make_runtime_dir(&run, fx.layout.owner());
+
+    for folder in [fx.dir(), &run] {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // An error, and not a finding that calls for a rebuild: the next open may succeed.
+    assert_eq!(surveyed.unwrap_err().raw_os_error(), Some(libc::EACCES));
+    assert!(matches!(outcome, RepairOutcome::Degraded { .. }), "{outcome:?}");
+    assert_eq!(made.unwrap_err().raw_os_error(), Some(libc::EACCES));
+    assert_eq!(fx.listing(), ["ex-ray"]);
+    assert!(run.join("extracted").exists());
+}
+
+/// The runtime folder of `fx`, made as a start makes it.
+fn made_runtime_dir(fx: &Fixture) -> PathBuf {
+    let run = fx.tmp.path().join("run");
+    make_runtime_dir(&run, fx.layout.owner()).unwrap();
+    run
+}
+
+/// What is in it goes whoever could have changed it: a plugin extracts itself again.
+#[skuld::test]
+fn the_runtime_dir_is_empty_and_closed_after_every_start() {
+    for (folder_mode, inner_mode) in [(0o700, 0o700), (0o755, 0o700), (0o777, 0o700), (0o700, 0o777)] {
+        let fx = Fixture::new();
+        let run = made_runtime_dir(&fx);
+        let galoshes = run.join("galoshes");
+        fs::create_dir(&galoshes).unwrap();
+        fs::write(galoshes.join("ex-ray"), b"extracted").unwrap();
+        fs::set_permissions(&galoshes, fs::Permissions::from_mode(inner_mode)).unwrap();
+        std::os::unix::fs::symlink(&galoshes, run.join("link")).unwrap();
+        fs::set_permissions(&run, fs::Permissions::from_mode(folder_mode)).unwrap();
+
+        make_runtime_dir(&run, fx.layout.owner()).unwrap();
+
+        let meta = fs::metadata(&run).unwrap();
+        assert_eq!(mode_of(&run), 0o700, "{folder_mode:o} {inner_mode:o}");
+        assert_eq!((meta.uid(), meta.gid()), fx.layout.owner());
+        assert_eq!(fs::read_dir(&run).unwrap().count(), 0, "{folder_mode:o} {inner_mode:o}");
+    }
+}
+
+#[skuld::test]
+fn a_link_or_file_at_the_runtime_dirs_name_is_replaced_and_a_links_target_is_untouched() {
+    for link in [true, false] {
+        let fx = Fixture::new();
+        let run = fx.tmp.path().join("run");
+        let elsewhere = fx.tmp.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("keep"), b"theirs").unwrap();
+        fs::set_permissions(&elsewhere, fs::Permissions::from_mode(0o755)).unwrap();
+        if link {
+            std::os::unix::fs::symlink(&elsewhere, &run).unwrap();
+        } else {
+            fs::write(&run, b"a file").unwrap();
+        }
+
+        make_runtime_dir(&run, fx.layout.owner()).unwrap();
+
+        assert!(fs::symlink_metadata(&run).unwrap().is_dir(), "a real folder now");
+        assert_eq!(mode_of(&run), 0o700);
+        assert_eq!(fs::read_dir(&run).unwrap().count(), 0);
+        assert_eq!(mode_of(&elsewhere), 0o755);
+        assert_eq!(fs::read(elsewhere.join("keep")).unwrap(), b"theirs");
+    }
+}
+
+/// The stamp may be a newer release's, so nothing is changed because of it.
+#[skuld::test]
+fn a_stamp_that_cannot_be_opened_is_an_error_and_nothing_is_changed() {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    assert_ne!(unsafe { libc::geteuid() }, 0, "root opens a file of any mode");
+    let fx = Fixture::new();
+    repair(&fx.layout, &plugins());
+    fx.put("ex-ray", b"stale", 0o755);
+    fx.put("layout.json", br#"{"version": 2}"#, 0o000);
+
+    let outcome = repair(&fx.layout, &plugins());
+
+    let RepairOutcome::Degraded { failures, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].contains("could not read the plugin folder"), "{failures:?}");
+    assert_eq!(fs::read(fx.dir().join("ex-ray")).unwrap(), b"stale");
+    assert_eq!(mode_of(&fx.dir().join("layout.json")), 0o000);
+}
+
+/// What `f` logs.
+fn logged(f: impl FnOnce()) -> String {
+    use tracing_subscriber::layer::SubscriberExt;
+    let writer = crate::test_support::log_capture::VecWriter::new();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_writer(writer.clone())
+            .with_ansi(false),
+    );
+    {
+        let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
+        f();
+    }
+    writer.snapshot_string()
+}
+
+/// The repair replaces it, so the log is the only place that says what was wrong.
+#[skuld::test]
+fn what_others_could_change_is_logged_with_the_cause() {
+    for name in ["ex-ray", "layout.json"] {
+        let fx = Fixture::new();
+        repair(&fx.layout, &plugins());
+        fs::set_permissions(fx.dir().join(name), fs::Permissions::from_mode(0o777)).unwrap();
+
+        let log = logged(|| drop(repair(&fx.layout, &plugins())));
+
+        assert!(
+            log.contains("WARN") && log.contains(name) && log.contains("its mode is 777"),
+            "{log}"
+        );
+    }
+
+    let fx = Fixture::new();
+    repair(&fx.layout, &plugins());
+    fs::set_permissions(fx.dir(), fs::Permissions::from_mode(0o775)).unwrap();
+
+    let log = logged(|| drop(repair(&fx.layout, &plugins())));
+
+    assert!(log.contains("WARN") && log.contains("its mode is 775"), "{log}");
+    assert!(log.contains(&fx.dir().display().to_string()), "{log}");
 }
 
 #[skuld::test]
@@ -678,6 +1025,165 @@ fn the_stamp_is_not_stored_when_an_earlier_step_failed() {
     assert_eq!(fx.listing(), Vec::<String>::new());
 }
 
+/// What an access list lets others do, on files and folders the test owns.
+#[cfg(target_os = "macos")]
+mod access_lists {
+    use super::*;
+    use crate::test_support::macos_files::{access_list_of, add_to_access_list, run as run_program};
+    use crate::unsafe_folders::what_to_do;
+
+    /// The second one is for what is made in the folder later, and not for the folder.
+    const LETS_OTHERS_CHANGE: [&str; 2] = [
+        "everyone allow add_file,delete_child",
+        "everyone allow add_file,file_inherit,only_inherit",
+    ];
+
+    const OWN_NAMES: [&str; 3] = ["ex-ray", "galoshes", "layout.json"];
+
+    fn clear_by_hand(path: &Path) {
+        run_program("/bin/chmod", &["-N".as_ref(), path.as_os_str()]);
+    }
+
+    fn assert_no_lists(fx: &Fixture) {
+        assert!(access_list_of(fx.dir()).is_empty(), "{:?}", access_list_of(fx.dir()));
+        for name in OWN_NAMES {
+            let list = access_list_of(&fx.dir().join(name));
+            assert!(list.is_empty(), "{name}: {list:?}");
+        }
+    }
+
+    #[skuld::test]
+    fn a_folder_whose_list_lets_others_change_it_is_rebuilt_without_one() {
+        for entry in LETS_OTHERS_CHANGE {
+            let fx = Fixture::new();
+            repair(&fx.layout, &plugins());
+            fx.put("ex-ray", b"theirs", 0o755);
+            add_to_access_list(fx.dir(), entry);
+
+            let outcome = repair(&fx.layout, &plugins());
+
+            assert!(
+                matches!(outcome, RepairOutcome::Repaired { .. }),
+                "{entry}: {outcome:?}"
+            );
+            assert_eq!(fx.listing(), OWN_NAMES, "{entry}");
+            assert_eq!(fs::read(fx.dir().join("ex-ray")).unwrap(), EX_RAY_BYTES, "{entry}");
+            assert_no_lists(&fx);
+            assert!(
+                matches!(repair(&fx.layout, &plugins()), RepairOutcome::Converged),
+                "{entry}"
+            );
+        }
+    }
+
+    /// Clearing the folder's own list leaves the entries its files took from it.
+    #[skuld::test]
+    fn each_file_that_kept_an_inherited_entry_is_written_anew() {
+        for kept in OWN_NAMES {
+            let fx = Fixture::new();
+            repair(&fx.layout, &plugins());
+            let bytes = fs::read(fx.dir().join(kept)).unwrap();
+            let mode = mode_of(&fx.dir().join(kept));
+            fs::remove_file(fx.dir().join(kept)).unwrap();
+            add_to_access_list(fx.dir(), "everyone allow add_file,file_inherit");
+            fx.put(kept, &bytes, mode);
+            clear_by_hand(fx.dir());
+            assert!(
+                !access_list_of(&fx.dir().join(kept)).is_empty(),
+                "{kept}: nothing was inherited"
+            );
+
+            let outcome = repair(&fx.layout, &plugins());
+
+            assert!(matches!(outcome, RepairOutcome::Repaired { .. }), "{kept}: {outcome:?}");
+            assert_no_lists(&fx);
+            assert_eq!(fs::read(fx.dir().join(kept)).unwrap(), bytes, "{kept}");
+            assert!(
+                matches!(repair(&fx.layout, &plugins()), RepairOutcome::Converged),
+                "{kept}"
+            );
+        }
+    }
+
+    #[skuld::test]
+    fn a_list_that_lets_no_one_else_change_anything_is_left_alone() {
+        for entry in ["everyone deny writeextattr", "user:root allow add_file"] {
+            let fx = Fixture::new();
+            repair(&fx.layout, &plugins());
+            add_to_access_list(fx.dir(), entry);
+            let before = access_list_of(fx.dir());
+            assert!(!before.is_empty(), "{entry}");
+
+            let outcome = repair(&fx.layout, &plugins());
+
+            assert_eq!(outcome, RepairOutcome::Converged, "{entry}");
+            assert_eq!(access_list_of(fx.dir()), before, "{entry}");
+        }
+    }
+
+    /// The command is run as it is given, without the `sudo`: after it the repair does its work.
+    #[skuld::test]
+    fn a_folder_above_whose_list_lets_others_change_it_is_named_and_the_command_given_fixes_it() {
+        for entry in LETS_OTHERS_CHANGE {
+            let fx = Fixture::new();
+            add_to_access_list(fx.tmp.path(), entry);
+            let before = access_list_of(fx.tmp.path());
+
+            let outcome = repair(&fx.layout, &plugins());
+
+            let RepairOutcome::UnsafeAbove(folder) = outcome else {
+                panic!("{entry}: {outcome:?}");
+            };
+            assert_eq!(folder.path, fx.tmp.path(), "{entry}");
+            assert_eq!(folder.causes, [Cause::AccessList], "{entry}");
+            assert_eq!(access_list_of(fx.tmp.path()), before, "{entry}");
+            assert!(!fx.dir().exists(), "{entry}");
+
+            let told = what_to_do(&[folder]);
+            let commands: Vec<_> = told.lines().filter_map(|line| line.strip_prefix("sudo ")).collect();
+            assert_eq!(commands.len(), 1, "{told}");
+            run_program("/bin/sh", &["-c".as_ref(), commands[0].as_ref()]);
+            let outcome = repair(&fx.layout, &plugins());
+            assert!(
+                matches!(outcome, RepairOutcome::Repaired { .. }),
+                "{entry}: {outcome:?}"
+            );
+        }
+    }
+
+    #[skuld::test]
+    fn a_runtime_dir_whose_list_lets_others_change_it_is_emptied_and_has_none_after() {
+        for entry in LETS_OTHERS_CHANGE {
+            let fx = Fixture::new();
+            let run = made_runtime_dir(&fx);
+            add_to_access_list(&run, entry);
+            fs::write(run.join("theirs"), b"x").unwrap();
+
+            make_runtime_dir(&run, fx.layout.owner()).unwrap();
+
+            assert!(access_list_of(&run).is_empty(), "{entry}: {:?}", access_list_of(&run));
+            assert_eq!(fs::read_dir(&run).unwrap().count(), 0, "{entry}");
+        }
+    }
+
+    /// A folder made in one with a list takes entries from it.
+    #[skuld::test]
+    fn what_the_folder_above_passes_down_is_not_kept_by_a_folder_repair_makes() {
+        let fx = Fixture::new();
+        add_to_access_list(fx.tmp.path(), "user:root allow add_file,file_inherit,directory_inherit");
+        let probe = fx.tmp.path().join("probe");
+        fs::create_dir(&probe).unwrap();
+        assert!(!access_list_of(&probe).is_empty(), "nothing was inherited");
+
+        let run = made_runtime_dir(&fx);
+        let outcome = repair(&fx.layout, &plugins());
+
+        assert!(matches!(outcome, RepairOutcome::Repaired { .. }), "{outcome:?}");
+        assert!(access_list_of(&run).is_empty(), "{:?}", access_list_of(&run));
+        assert_no_lists(&fx);
+    }
+}
+
 /// The half that needs root, on the elevated lane (the `TUN` label, as for every other privileged test in this crate):
 /// the tests above run as the test user, whose own uid is the owner, so none of them can tell a chown from none.
 #[cfg(target_os = "macos")]
@@ -693,15 +1199,12 @@ mod as_root {
         // SAFETY: geteuid takes no arguments and cannot fail.
         assert_eq!(unsafe { libc::geteuid() }, 0, "the elevated lane runs as root");
         let tmp = tempfile::tempdir().unwrap();
-        let layout = PluginDirLayout {
-            dir: tmp.path().join("Hole"),
-            owner: (0, 0),
-        };
-        fs::create_dir(&layout.dir).unwrap();
-        fs::set_permissions(&layout.dir, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::write(layout.dir.join("ex-ray"), EX_RAY_BYTES).unwrap();
-        fs::set_permissions(layout.dir.join("ex-ray"), fs::Permissions::from_mode(0o755)).unwrap();
-        for path in [layout.dir.clone(), layout.dir.join("ex-ray")] {
+        let layout = PluginDirLayout::new(tmp.path().join("Hole"), tmp.path().to_path_buf(), (0, 0)).unwrap();
+        fs::create_dir(layout.dir()).unwrap();
+        fs::set_permissions(layout.dir(), fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(layout.dir().join("ex-ray"), EX_RAY_BYTES).unwrap();
+        fs::set_permissions(layout.dir().join("ex-ray"), fs::Permissions::from_mode(0o755)).unwrap();
+        for path in [layout.dir().to_path_buf(), layout.dir().join("ex-ray")] {
             std::os::unix::fs::chown(path, Some(USER), Some(USER)).unwrap();
         }
 
@@ -709,9 +1212,26 @@ mod as_root {
 
         assert!(matches!(outcome, RepairOutcome::Repaired { .. }), "{outcome:?}");
         for name in ["", "ex-ray", "galoshes", "layout.json"] {
-            let meta = fs::metadata(layout.dir.join(name)).unwrap();
+            let meta = fs::metadata(layout.dir().join(name)).unwrap();
             assert_eq!((meta.uid(), meta.gid()), (0, 0), "{name:?}");
         }
         assert!(matches!(repair(&layout, &plugins()), RepairOutcome::Converged));
+    }
+
+    #[skuld::test(labels = [TUN], serial = TUN)]
+    fn a_runtime_dir_someone_else_owns_is_taken_and_emptied() {
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        assert_eq!(unsafe { libc::geteuid() }, 0, "the elevated lane runs as root");
+        let tmp = tempfile::tempdir().unwrap();
+        let run = tmp.path().join("run");
+        fs::create_dir(&run).unwrap();
+        fs::write(run.join("theirs"), b"x").unwrap();
+        std::os::unix::fs::chown(&run, Some(USER), Some(USER)).unwrap();
+
+        make_runtime_dir(&run, (0, 0)).unwrap();
+
+        let meta = fs::metadata(&run).unwrap();
+        assert_eq!((meta.uid(), meta.gid(), mode_of(&run)), (0, 0, 0o700));
+        assert_eq!(fs::read_dir(&run).unwrap().count(), 0);
     }
 }

@@ -108,14 +108,20 @@ mod malformed_options {
 
 mod roundtrips {
     use plugin_e2e::locators::locate_built_galoshes;
-    use plugin_e2e::roundtrip::{run_roundtrip, NotReachableKind, Roundtrip, RoundtripConfig};
+    use plugin_e2e::roundtrip::{run_roundtrip, ClientChain, NotReachableKind, Roundtrip, RoundtripConfig};
     use plugin_e2e::sentinel::start_fake_sentinel;
     use plugin_e2e::ssserver::{
         start_real_ss_server_with_plugin_ws, start_real_ss_server_with_plugin_ws_opts, TEST_METHOD, TEST_PASSWORD,
         WS_SERVER_OPTS,
     };
     use plugin_e2e::util::{require_binary, rt};
+    use shadowsocks::config::{ServerAddr, ServerConfig, ServerType};
+    use shadowsocks::context::Context;
+    use shadowsocks::ProxyClientStream;
     use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::time::timeout;
 
     // WS-TLS + QUIC present a self-signed cert; v2ray-core's getCertPool drops
     // custom certs on Windows, so those two transports are gated off Windows (see
@@ -156,6 +162,55 @@ mod roundtrips {
             )
             .await;
             assert!(matches!(outcome, Roundtrip::Reachable { .. }), "ws: {outcome:?}");
+        });
+    }
+
+    /// The premise of `HalfClose::Carried`: the server sees the end of what an app sent, and the app still gets an answer
+    /// that starts only after that.
+    #[skuld::test(labels = [PORT_ALLOC], serial = PORT_ALLOC)]
+    fn galoshes_carries_a_half_close() {
+        let g = require_galoshes();
+        let answer: Vec<u8> = (0..500_000u32).map(|i| (i % 251) as u8).collect();
+        rt().block_on(async {
+            let (svr, _h) = start_real_ss_server_with_plugin_ws(TEST_METHOD, TEST_PASSWORD, &g).await;
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target = listener.local_addr().unwrap();
+            let cfg = RoundtripConfig::default();
+            let chain = ClientChain::start(&g, Some(WS_CLIENT_OPTS), &svr.ip().to_string(), svr.port(), &cfg)
+                .await
+                .expect("the client chain starts");
+
+            let server = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                stream.read_to_end(&mut request).await.unwrap();
+                stream.write_all(&answer).await.unwrap();
+                stream.shutdown().await.unwrap();
+                request
+            };
+            let app = async {
+                let svr_cfg =
+                    ServerConfig::new(ServerAddr::SocketAddr(chain.listen), TEST_PASSWORD, TEST_METHOD).unwrap();
+                let context = Context::new_shared(ServerType::Local);
+                let mut stream = ProxyClientStream::connect(context, &svr_cfg, target).await.unwrap();
+                stream.write_all(b"request").await.unwrap();
+                stream.shutdown().await.unwrap();
+                let mut received = Vec::new();
+                stream.read_to_end(&mut received).await.unwrap();
+                received
+            };
+            // Two plugin processes stand between the ends; `read_timeout` is the bound on a wedged one.
+            let (request, received) = tokio::join!(timeout(cfg.read_timeout, server), timeout(cfg.read_timeout, app));
+
+            assert_eq!(request.expect("the server sees the end of the request"), b"request");
+            let received = received.expect("the app sees the end of the answer");
+            assert!(
+                received == answer,
+                "{} of {} bytes, or altered",
+                received.len(),
+                answer.len()
+            );
+            chain.stop().await;
         });
     }
 

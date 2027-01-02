@@ -191,50 +191,67 @@ fn a_walk_bound_to_a_user_that_cannot_read_a_folders_owner_does_not_proceed() {
 
 // may_read ============================================================================================================
 
-/// What `may_read` says of a file, with `links` names, in a folder `dir` owns.
-fn may_read(file: Owner<u32>, links: u64, dir: Owner<u32>) -> bool {
-    super::may_read(&file, links, || Ok(dir)).unwrap()
+const READ: Result<(), Refusal> = Ok(());
+const FOREIGN: Result<(), Refusal> = Err(Refusal::ForeignFile);
+const SECOND_NAME: Result<(), Refusal> = Err(Refusal::SecondName);
+
+/// What `may_read` says to `reader` of a file, with `links` names, in a folder `dir` owns.
+fn may_read(file: Owner<u32>, links: u64, reader: Owner<u32>, dir: Owner<u32>) -> Result<(), Refusal> {
+    super::may_read(&file, links, &reader, || Ok(dir)).map_err(|err| *Refusal::from_error(&err).expect("a refusal"))
+}
+
+/// A file of the system's: one name (or none: a rename has just replaced the open file) is read by every reader from
+/// every folder, and a second name, which a user can give it by a hard link, is refused to every reader.
+#[skuld::test]
+fn a_file_the_system_owns_is_read_unless_it_has_a_second_name() {
+    for reader in [ROOT, user(1), user(2)] {
+        for dir in [ROOT, user(1)] {
+            for (links, says) in [(0, READ), (1, READ), (2, SECOND_NAME), (1000, SECOND_NAME)] {
+                assert_eq!(
+                    may_read(ROOT, links, reader.clone(), dir.clone()),
+                    says,
+                    "{links} names, {reader:?} reads from the folder of {dir:?}"
+                );
+            }
+        }
+    }
 }
 
 #[skuld::test]
-fn a_file_the_system_owns_with_one_name_is_read_from_any_folder() {
-    assert!(may_read(ROOT, 1, ROOT));
-    assert!(may_read(ROOT, 1, user(1)));
+fn a_users_file_is_read_by_that_user_and_from_that_users_folder() {
+    for (file, reader, dir, says) in [
+        // The reader's own file, whatever folder it is in.
+        (user(1), user(1), ROOT, READ),
+        (user(1), user(1), user(1), READ),
+        (user(1), user(1), user(2), READ),
+        // The folder's owner vouches for it.
+        (user(1), ROOT, user(1), READ),
+        (user(1), user(2), user(1), READ),
+        // Neither.
+        (user(1), ROOT, ROOT, FOREIGN),
+        (user(1), user(2), ROOT, FOREIGN),
+        (user(1), ROOT, user(2), FOREIGN),
+        (user(1), user(2), user(2), FOREIGN),
+    ] {
+        for links in [0, 1, 2] {
+            assert_eq!(
+                may_read(file.clone(), links, reader.clone(), dir.clone()),
+                says,
+                "{file:?}'s, {links} names, {reader:?} reads from the folder of {dir:?}"
+            );
+        }
+    }
 }
 
+/// A folder whose owner cannot be read (no `READ_CONTROL`) still holds the system's files and the reader's own.
 #[skuld::test]
-fn a_file_the_system_owns_with_a_second_name_is_never_read() {
-    // The second name is a hard link a user planted: the system's files in a state folder have one.
-    assert!(!may_read(ROOT, 2, user(1)));
-    assert!(!may_read(ROOT, 2, ROOT));
-    assert!(!may_read(ROOT, 1000, user(1)));
-}
+fn the_folders_owner_is_read_only_for_another_users_file() {
+    let unreadable = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
 
-#[skuld::test]
-fn a_file_of_the_folders_user_is_read_whatever_names_it_has() {
-    assert!(may_read(user(1), 1, user(1)));
-    assert!(may_read(user(1), 2, user(1)));
-}
-
-#[skuld::test]
-fn a_file_of_a_user_the_folder_does_not_belong_to_is_never_read() {
-    assert!(!may_read(user(2), 1, user(1)));
-    assert!(!may_read(user(1), 1, ROOT));
-}
-
-#[skuld::test]
-fn the_folders_owner_is_not_read_for_a_file_the_system_owns() {
-    // A folder whose owner cannot be read (no `READ_CONTROL`) still holds the system's files.
-    assert!(super::may_read(&ROOT, 1, || Err(io::Error::other("unreadable"))).unwrap());
-}
-
-#[skuld::test]
-fn a_users_file_in_a_folder_whose_owner_cannot_be_read_is_an_error() {
-    assert!(super::may_read(&user(1), 1, || Err(io::Error::other("unreadable"))).is_err());
-}
-
-#[skuld::test]
-fn a_file_with_no_name_has_no_planted_second_name_and_is_read() {
-    assert!(may_read(ROOT, 0, ROOT));
-    assert!(may_read(ROOT, 0, user(1)));
+    assert!(super::may_read(&ROOT, 1, &user(2), unreadable).is_ok());
+    assert!(super::may_read(&user(1), 1, &user(1), unreadable).is_ok());
+    assert_eq!(
+        super::may_read(&user(1), 1, &user(2), unreadable).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
 }

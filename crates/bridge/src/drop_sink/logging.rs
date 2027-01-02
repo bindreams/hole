@@ -14,8 +14,8 @@ use std::sync::Mutex;
 use tracing::{debug, info, warn};
 use tun_engine::helpers::PingerError;
 
-use super::block_log::BlockLog;
-use super::DropSink;
+use super::block_log::{BlockLog, Destination};
+use super::{DropSink, FlowProto};
 
 pub struct LoggingDropSink {
     /// Rate-limited warn/info dedup, keyed on (rule_index, dst). A
@@ -46,6 +46,14 @@ impl LoggingDropSink {
             warn!("{family} bypass unreachable; upstream interface has no {family} connectivity");
         }
         family
+    }
+}
+
+/// `proto` as the log spells it.
+fn l4_name(proto: FlowProto) -> &'static str {
+    match proto {
+        FlowProto::Tcp => "tcp",
+        FlowProto::Udp => "udp",
     }
 }
 
@@ -115,11 +123,11 @@ impl DropSink for LoggingDropSink {
         }
     }
 
-    fn bypass_unreachable(&self, rule_index: Option<u32>, dst: SocketAddr, l4: &'static str) {
+    fn bypass_unreachable(&self, rule_index: Option<u32>, dst: SocketAddr, proto: FlowProto) {
         let family = self.warn_family_unreachable(dst.ip());
         let should_log = self.block_log.lock().unwrap().should_log(rule_index, dst);
         if should_log {
-            info!(%dst, l4, "bypass dropped: {family} destination without upstream {family}");
+            info!(%dst, l4 = l4_name(proto), "bypass dropped: {family} destination without upstream {family}");
         }
     }
 
@@ -128,6 +136,18 @@ impl DropSink for LoggingDropSink {
         let should_log = self.block_log.lock().unwrap().should_log(rule_index, dst);
         if should_log {
             info!(%dst, "ICMP query refused: {family} destination without upstream {family}");
+        }
+    }
+
+    fn own_server(&self, rule_index: Option<u32>, port: u16, proto: FlowProto) {
+        let dst = Destination::OwnServer { port };
+        let should_log = self.block_log.lock().unwrap().should_log(rule_index, dst);
+        if should_log {
+            warn!(
+                port,
+                l4 = l4_name(proto),
+                "refused a connection to Hole's own server that arrived on the tunnel"
+            );
         }
     }
 }

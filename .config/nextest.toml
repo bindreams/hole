@@ -21,7 +21,7 @@ nextest-version = "0.9.130"
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = 'test(/^e2e_.*full_tunnel/) + test(/windows_lockdown_permits_server_ip_/) + test(/macos_lockdown_permits_server_ip_/) + test(/macos_lockdown_failed_engage_/) + test(/failclosed_permits_/) + test(/simulated_reboot_rearms_the_cover/) + test(/failclosed_cover_transition_/) + test(/failclosed_cover_state_purge_/) + test(/failclosed_cover_engage_does_not_sever_/) + test(/failclosed_cover_load_/) + test(/macos_recover_cover_/) + test(/release_all_/) + test(/boottime_global_net_state_/) + test(/cutover_global_net_state_/) + test(/live_tun_permit_/) + test(/tun_device_ipv6_/) + test(/gateway_global_net_state_/) + test(/dns_confine_global_net_state_/) + test(/dns_steer_global_net_state_/) + test(/macos_dns_global_net_state_/) + test(/opens_a_kernel_assigned/) + test(/dispatcher_opens_tun_/) + test(/bypass_query_/) + test(/routing_global_net_state_/)'
+filter = 'test(/^e2e_.*full_tunnel/) + test(/windows_lockdown_permits_server_ip_/) + test(/windows_lockdown_adopt_/) + test(/macos_lockdown_permits_server_ip_/) + test(/macos_lockdown_failed_engage_/) + test(/macos_lockdown_lets_out_/) + test(/failclosed_permits_/) + test(/simulated_reboot_rearms_the_cover/) + test(/failclosed_cover_transition_/) + test(/failclosed_cover_state_purge_/) + test(/failclosed_cover_engage_does_not_sever_/) + test(/failclosed_cover_load_/) + test(/macos_recover_cover_/) + test(/release_all_/) + test(/boottime_global_net_state_/) + test(/cutover_global_net_state_/) + test(/live_tun_permit_/) + test(/tun_device_ipv6_/) + test(/tun_identity_global_net_state_/) + test(/gateway_global_net_state_/) + test(/confine_global_net_state_/) + test(/dns_steer_global_net_state_/) + test(/macos_dns_global_net_state_/) + test(/opens_a_kernel_assigned/) + test(/dispatcher_opens_tun_/) + test(/bypass_query_/) + test(/routing_global_net_state_/) + test(/route_table_global_net_state_/)'
 test-group = 'global_net_state'
 
 # `macos_failclosed_cover_transition_never_admits_blocked_flow` prints the
@@ -70,9 +70,10 @@ filter = 'test(/cutover_global_net_state_(stop_probe|service_sid_probe|probe)_/)
 success-output = 'immediate-final'
 
 # The bound-egress tests and the bypass-rule e2e print the routing tables they found and how long the Start and the
-# Stop took to answer; those lines are the measurement.
+# Stop took to answer; the `gateway_global_net_state_` ones the filter names print the route table macOS holds and what
+# its own lookup answers. Those lines are the measurement.
 [[profile.default.overrides]]
-filter = 'test(/routing_global_net_state_/) + test(/^e2e_full_tunnel_bypass_rule_/)'
+filter = 'test(/routing_global_net_state_/) + test(/^e2e_full_tunnel_bypass_rule_/) + test(/gateway_global_net_state_(a_server|the_default_from_the_table)_/)'
 success-output = 'immediate-final'
 
 # Every `cutover_global_net_state_` test waits on the real SCM state or the start-type lock with
@@ -94,6 +95,12 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 
 [[profile.default.overrides]]
 filter = 'test(/cutover_global_net_state_/)'
+slow-timeout = { period = "60s", terminate-after = 2 }
+
+# `crates/bridge/src/platform/macos/launchd_job_tests.rs`: each waits on the real launchd with no bound of its own, for a
+# start it may never make. A test takes up to 10 s, launchd's wait between two starts of a job.
+[[profile.default.overrides]]
+filter = 'test(/^(an_ordinary_account_sees_the_end_of_the_root_service|launchd_starts_the_job_on_a_connect_and_leaves_a_clean_end_alone|a_bridge_that_ends_with_75_is_started_again|a_plist_that_differs_is_written_anew_and_the_job_is_left_alone|an_idle_loaded_job_is_installed_and_not_running|a_connection_ends_when_each_bridge_that_launchd_starts_for_it_fails|a_connection_that_waits_while_the_bridge_ends_is_served_by_the_next_one)$/)'
 slow-timeout = { period = "60s", terminate-after = 2 }
 
 # `driver_dns_tests.rs` / `driver_udp_tests.rs` / `driver_lifecycle_tests.rs`

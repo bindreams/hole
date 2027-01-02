@@ -1,17 +1,30 @@
+use tun_engine::routing::state::BootId;
 use tun_engine::routing::{CoverPresence, CoverRecovery, Recovery};
 
+use crate::boot_session::this_boot;
+use crate::known_lockdown::KnownLockdown;
 use crate::proxy::ShadowsocksProxy;
 use crate::proxy_manager::ProxyManager;
+use crate::test_support::mock_tun::MockTun;
 use tun_engine::routing::SystemRouting;
 
 /// Fresh, side-effect-free manager: `ShadowsocksProxy::new()` and
 /// `SystemRouting::new` are plain struct literals (no OS I/O happens until a
 /// method is actually called), and `record_recovery_outcome` never calls one
-/// — it only reads/writes `ProxyManager`'s own `adopted_standing_cover` field.
+/// — it only reads/writes what `ProxyManager` knows about Lockdown.
 /// Production types are used directly rather than a mock: nothing here needs
 /// mocking.
 fn fresh_manager(dir: &std::path::Path) -> ProxyManager<ShadowsocksProxy, SystemRouting> {
-    ProxyManager::new(ShadowsocksProxy::new(), SystemRouting::new(dir.to_path_buf(), None))
+    manager_in(dir, None)
+}
+
+fn manager_in(dir: &std::path::Path, boot: Option<BootId>) -> ProxyManager<ShadowsocksProxy, SystemRouting> {
+    ProxyManager::new(
+        ShadowsocksProxy::new(),
+        SystemRouting::new(dir.to_path_buf(), None, boot),
+        MockTun::new(),
+        crate::own_group::OwnGroup::unneeded(),
+    )
 }
 
 fn recovery(action: CoverRecovery, presence: CoverPresence) -> Recovery {
@@ -30,20 +43,29 @@ fn recovery(action: CoverRecovery, presence: CoverPresence) -> Recovery {
 async fn record_recovery_outcome_sets_the_claim_from_action_and_presence() {
     let cases = [
         (CoverRecovery::Adopt, CoverPresence::Live, true),
-        (CoverRecovery::Adopt, CoverPresence::Recorded, false),
+        (
+            CoverRecovery::Adopt,
+            CoverPresence::Recorded { os_answered: true },
+            false,
+        ),
         (CoverRecovery::Adopt, CoverPresence::Indeterminate, false),
         (CoverRecovery::Sweep, CoverPresence::Live, false),
-        (CoverRecovery::Sweep, CoverPresence::Recorded, false),
+        (
+            CoverRecovery::Sweep,
+            CoverPresence::Recorded { os_answered: true },
+            false,
+        ),
         (CoverRecovery::Sweep, CoverPresence::Indeterminate, false),
         (CoverRecovery::Noop, CoverPresence::Absent, false),
         (CoverRecovery::Noop, CoverPresence::Unreachable, false),
+        (CoverRecovery::Noop, CoverPresence::NotPermitted, false),
     ];
     for (action, presence, expected) in cases {
         let dir = tempfile::tempdir().unwrap();
         let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(fresh_manager(dir.path())));
         crate::route_recovery::record_recovery_outcome(Ok(recovery(action, presence)), &proxy).await;
         assert_eq!(
-            proxy.lock().await.standing_cover_adopted(),
+            proxy.lock().await.known_lockdown() == KnownLockdown::SeenOn,
             expected,
             "({action:?}, {presence:?}) must set the claim to {expected}"
         );
@@ -62,35 +84,34 @@ async fn record_recovery_outcome_sets_the_claim_from_action_and_presence() {
 async fn record_recovery_outcome_leaves_the_claim_false_when_the_task_panics() {
     let dir = tempfile::tempdir().unwrap();
     let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(fresh_manager(dir.path())));
-    proxy.lock().await.set_standing_cover_adopted(true);
+    proxy.lock().await.set_known_lockdown(KnownLockdown::SeenOn);
 
     let outcome = tokio::task::spawn_blocking(|| -> Recovery { panic!("forced panic for the test") }).await;
     assert!(outcome.is_err(), "the spawned task must have actually panicked");
 
     crate::route_recovery::record_recovery_outcome(outcome, &proxy).await;
     assert!(
-        !proxy.lock().await.standing_cover_adopted(),
+        proxy.lock().await.known_lockdown() == KnownLockdown::ByRecord,
         "a panicked recovery task must leave the claim false"
     );
 }
 
-/// End-to-end through the real, unmockable `tun_engine::routing::recover_routes`
-/// — not the extracted seam above. A clean host with an empty state dir
-/// measures `Absent` (no elevation needed to READ) and decides `Noop`, so this
-/// is the one outcome reachable without a live OS-level cover to prove
-/// `recover_and_record` itself (not just its extracted logic) leaves the
-/// claim false.
+/// The recovery itself is given: the real one changes this machine's firewall.
 #[skuld::test]
-async fn recover_and_record_on_a_clean_host_leaves_the_claim_false() {
+async fn recover_and_record_records_what_the_recovery_of_the_managers_folder_found() {
     let dir = tempfile::tempdir().unwrap();
-    let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(fresh_manager(dir.path())));
+    let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(manager_in(dir.path(), this_boot())));
+    let folder = dir.path().to_path_buf();
 
-    crate::route_recovery::recover_and_record(&proxy, crate::route_recovery::recover_bridge_routes).await;
+    crate::route_recovery::recover_and_record(&proxy, move |state_dir, _, boot| {
+        assert_eq!(state_dir, folder);
+        assert!(boot.is_some(), "the system tells");
+        assert_eq!(boot, this_boot().as_ref());
+        recovery(CoverRecovery::Adopt, CoverPresence::Live)
+    })
+    .await;
 
-    assert!(
-        !proxy.lock().await.standing_cover_adopted(),
-        "a clean host with no recorded intent must not be read as an adopted live cover"
-    );
+    assert!(proxy.lock().await.known_lockdown() == KnownLockdown::SeenOn);
 }
 
 /// Structural guard, not a proof: it asserts `routing::recover_routes(` appears

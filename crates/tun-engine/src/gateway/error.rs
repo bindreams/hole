@@ -8,10 +8,13 @@
 //! `#[error(...)]` below is a bare literal with no payload interpolation, which
 //! makes that structural rather than a habit.
 //!
+//! [`GatewayError::NoServerRoute`] is the exception: its `Display` is for the log, and the bridge writes the sentence
+//! where it builds the answer to a failed start (`StartError` in `hole_bridge::proxy::config`).
+//!
 //! `source()` carries the diagnostic cause and call sites log it as an error
 //! value (the chain renders `Display` only, so payload held solely in `Debug`,
 //! such as `interface_index`, is not in the chain: the site that builds the
-//! error logs it). Two of the three sentences point the user at `bridge.log`,
+//! error logs it). Two of the sentences point the user at `bridge.log`,
 //! so the cause must travel with the error; the wrappers
 //! (`RoutingError::Gateway`, `ProxyError::Gateway`) hold the typed error, so the
 //! chain survives them.
@@ -27,6 +30,11 @@ pub enum GatewayError {
          can build the tunnel."
     )]
     NoDefaultRoute,
+
+    /// The machine has no route to the server, or one that rejects or drops its
+    /// traffic. The default route may be fine.
+    #[error("the system has no usable route to the server")]
+    NoServerRoute,
 
     /// The route lookup itself failed — distinct from it answering "no route".
     /// `code` is the raw OS status, kept for `bridge.log` so a status this

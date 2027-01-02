@@ -16,6 +16,7 @@ use async_trait::async_trait;
 use hickory_proto::op::{Message, MessageType, OpCode, Query};
 use hickory_proto::rr::{Name, RecordType};
 use hole_common::config::{DnsConfig, DnsProtocol, ServerEntry};
+use tun_engine::gateway::DefaultInterfaces;
 
 use crate::dns::connector::DirectConnector;
 use crate::dns::ech::PinSource;
@@ -53,6 +54,14 @@ pub enum BootstrapError {
     Timeout,
     #[error("could not reach a secure DNS resolver")]
     Unreachable,
+    /// The computer has no way to any resolver's address. Ranked lowest, so
+    /// it is reported only when every resolver failed so.
+    #[error("this computer has no network route to a secure DNS resolver")]
+    NoRoute,
+    /// [`Self::NoRoute`], and why: every resolver has an IPv6 address, and the
+    /// computer is connected by IPv4 alone.
+    #[error("every DNS resolver has an IPv6 address, and the computer has no IPv6 connection")]
+    OnlyIpv6Resolvers,
 }
 
 impl BootstrapError {
@@ -67,13 +76,15 @@ impl BootstrapError {
     /// to match the rule above — that would delete the interception signal.
     pub(crate) fn rank(self) -> u8 {
         match self {
-            Self::InvalidName => 7, // Short-circuits before the loop; never folded.
-            Self::CertificateRejected => 6,
-            Self::MalformedReply => 5,
-            Self::NoAnswer => 4,
-            Self::Transport => 3,
-            Self::Timeout => 2,
-            Self::Unreachable => 1,
+            Self::InvalidName => 8, // Short-circuits before the loop; never folded.
+            Self::CertificateRejected => 7,
+            Self::MalformedReply => 6,
+            Self::NoAnswer => 5,
+            Self::Transport => 4,
+            Self::Timeout => 3,
+            Self::Unreachable => 2,
+            Self::OnlyIpv6Resolvers => 1, // Read off the whole lookup; never folded.
+            Self::NoRoute => 0,
         }
     }
 }
@@ -83,6 +94,7 @@ impl BootstrapError {
 fn classify(cause: UpstreamCause) -> BootstrapError {
     match cause {
         UpstreamCause::CertificateRejected => BootstrapError::CertificateRejected,
+        UpstreamCause::NoRoute => BootstrapError::NoRoute,
         UpstreamCause::Unreachable => BootstrapError::Unreachable,
         // Both timeout causes are one finding here: this seam reports whether a
         // resolver answered, and it has no way to act on where in the attempt
@@ -294,13 +306,25 @@ impl BootstrapResolver {
     /// Resolve `entry`'s server over the configured DoH `dns.servers` (the
     /// injected querier under test), then arm the resolved address under the
     /// entry's token before returning it: no caller can hold it unarmed.
-    pub(crate) async fn resolve(&self, entry: &ServerEntry, dns: &DnsConfig) -> Result<Bootstrapped, BootstrapError> {
+    /// `uplinks` is asked what connects the computer when no resolver had a
+    /// route.
+    pub(crate) async fn resolve(
+        &self,
+        entry: &ServerEntry,
+        dns: &DnsConfig,
+        uplinks: impl FnOnce() -> DefaultInterfaces,
+    ) -> Result<Bootstrapped, BootstrapError> {
         let host = entry.server.expose();
         #[cfg(test)]
         let querier = self.querier.clone().unwrap_or_else(|| Arc::new(ForwarderQuerier));
         #[cfg(not(test))]
         let querier: Arc<dyn DohQuerier> = Arc::new(ForwarderQuerier);
-        let bootstrapped = resolve_via_doh_with(host, dns, querier).await?;
+        let bootstrapped = resolve_via_doh_with(host, dns, querier).await.map_err(|e| match e {
+            BootstrapError::NoRoute if only_ipv6_resolvers_on_ipv4(&dns.servers, uplinks) => {
+                BootstrapError::OnlyIpv6Resolvers
+            }
+            e => e,
+        })?;
         Self::arm(entry, bootstrapped.server_ip);
         Ok(bootstrapped)
     }
@@ -321,6 +345,16 @@ impl BootstrapResolver {
     fn arm(entry: &ServerEntry, server_ip: IpAddr) {
         hole_common::logging::redact_arm::arm_resolved_ip(&entry.id, server_ip);
     }
+}
+
+/// Whether the resolvers' addresses explain that none had a route: all are
+/// IPv6, and the computer is connected by IPv4 alone.
+fn only_ipv6_resolvers_on_ipv4(servers: &[IpAddr], uplinks: impl FnOnce() -> DefaultInterfaces) -> bool {
+    if servers.is_empty() || !servers.iter().all(IpAddr::is_ipv6) {
+        return false;
+    }
+    let found = uplinks();
+    matches!((found.ipv4, found.ipv6), (Ok(Some(_)), Ok(None)))
 }
 
 /// Resolve `host` to an IP over the configured DoH `dns.servers` through

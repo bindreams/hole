@@ -49,6 +49,17 @@ pub enum ProcessKind {
 }
 
 impl ProcessKind {
+    pub const ALL: [ProcessKind; 3] = [ProcessKind::Command, ProcessKind::Bridge, ProcessKind::Gui];
+
+    /// The name of the log file this kind of process writes.
+    pub fn log_file(self) -> &'static str {
+        match self {
+            ProcessKind::Command => "gui-cli.log",
+            ProcessKind::Bridge => "bridge.log",
+            ProcessKind::Gui => "gui.log",
+        }
+    }
+
     /// The label of this kind's native-crash marker.
     fn label(self) -> &'static str {
         match self {
@@ -766,6 +777,14 @@ where
     tracing_subscriber::registry().with(file_layer).with(stderr_layer)
 }
 
+/// The directory to log in.
+pub enum LogDir<'a> {
+    /// It is made if it is missing.
+    Path(&'a Path),
+    /// One that was judged when it was opened.
+    Open(Dir),
+}
+
 /// Initialize logging with one caller-supplied filter directive (both sinks).
 ///
 /// A wrapper over [`init_multi`] for a caller with one directive. Creates
@@ -773,7 +792,7 @@ where
 /// process lifetime to ensure logs are flushed and the relay reader threads
 /// stay alive.
 pub fn init(
-    log_dir: &Path,
+    log_dir: LogDir<'_>,
     kind: ProcessKind,
     log_filename: &str,
     default_directive: &str,
@@ -795,7 +814,7 @@ pub fn init(
 /// `init` accepts only one directive, and silently dropping the rest hides
 /// production diagnostics.
 pub fn init_multi<I>(
-    log_dir: &Path,
+    log_dir: LogDir<'_>,
     kind: ProcessKind,
     log_filename: &str,
     directives: I,
@@ -821,11 +840,11 @@ where
 /// `hole::logging=debug` is pinned so the logging subsystem itself emits
 /// lifecycle events.
 ///
-/// `kind` labels the native-crash marker. `owner` is the `(uid, gid)` the log
-/// directory and each rotated file are handed to; `None` (the unprivileged GUI)
+/// `kind` labels the native-crash marker. `owner` is the `(uid, gid)` each log
+/// file and each directory made here is given to; `None` (the unprivileged GUI)
 /// leaves ownership alone.
 pub fn init_dual(
-    log_dir: &Path,
+    log_dir: LogDir<'_>,
     kind: ProcessKind,
     log_filename: &str,
     file_directives: &[String],
@@ -833,15 +852,16 @@ pub fn init_dual(
     owner: Option<(u32, u32)>,
 ) -> LogGuard {
     // The log directory sits in the user's profile when the bridge runs elevated on their behalf, so it is
-    // opened once without following a symlink and every step below is by a name inside that handle. The
-    // elevated bridge creates it as root; hand it to the real user so they can read `bridge.log` without
-    // `sudo`. `owner` is `None` for the unprivileged GUI.
-    let dir = match Dir::open(log_dir, true, owner) {
-        Ok(dir) => {
-            dir.secure(owner, None)
-                .expect("securing a directory with no mode has no step that can fail");
-            cleanup_legacy_daily_logs(log_dir, &dir, log_filename);
-            Some(dir)
+    // opened once without following a symlink and every step below is by a name inside that handle. One it makes
+    // is the owner's; one that was there keeps the owner it has.
+    let opened = match log_dir {
+        LogDir::Path(path) => Dir::open(path, true, owner),
+        LogDir::Open(dir) => Ok(dir),
+    };
+    let (dir, marker_dir) = match opened.and_then(|dir| Ok((dir.try_clone()?, dir))) {
+        Ok((marker_dir, dir)) => {
+            cleanup_legacy_daily_logs(&dir, log_filename);
+            (Some(dir), Some(marker_dir))
         }
         Err(e) => {
             // No subscriber and no redirect yet: the real stderr. The error carries no path.
@@ -849,7 +869,7 @@ pub fn init_dual(
                 io::stderr(),
                 "hole: the log file is disabled, its directory was not opened: {e}"
             );
-            None
+            (None, None)
         }
     };
 
@@ -921,7 +941,7 @@ pub fn init_dual(
     // (signal-safe context — no chown). It is transient, lives in the
     // user-owned log dir, and is swept on next start, so it is left
     // root-owned on purpose rather than chowned from an unsafe context.
-    tombstone::attach(kind.label(), log_dir);
+    tombstone::attach_in(kind.label(), marker_dir);
 
     LogGuard {
         _file: file_guard,
@@ -937,14 +957,14 @@ pub fn init_dual(
 /// `tracing_appender::rolling::daily` scheme.
 ///
 /// Silent best-effort: never panics, never returns an error, ignores anything
-/// it can't delete (missing dir, permission denied, file vanished between
-/// `read_dir` and `remove_file`, entry is a directory, etc.). Idempotent —
+/// it can't delete (permission denied, file vanished between the listing
+/// and the removal, entry is a directory, etc.). Idempotent —
 /// safe to call on every `init()`.
 ///
 /// Runs before the tracing subscriber is installed, so it MUST NOT use any
 /// `tracing::*` macros.
 ///
-/// Non-recursive: scans only `log_dir` itself. The old daily scheme wrote
+/// Non-recursive: scans only `dir` itself. The old daily scheme wrote
 /// dated files flat next to `<log_filename>`, so recursion is unnecessary.
 ///
 /// Scope: one call cleans dated files for a single stem. Callers with
@@ -952,15 +972,11 @@ pub fn init_dual(
 /// In practice each `init()` caller owns exactly one stem.
 ///
 /// Non-UTF-8 filenames are skipped (the old scheme produced pure-ASCII names).
-fn cleanup_legacy_daily_logs(log_dir: &Path, dir: &Dir, log_filename: &str) {
-    // The listing is by path, but it only supplies names: each removal is by name inside `dir`, so a path
-    // swapped for another directory's listing can remove nothing outside `dir`, and only a name of the legacy
-    // shape inside it.
-    let Ok(entries) = std::fs::read_dir(log_dir) else {
+fn cleanup_legacy_daily_logs(dir: &Dir, log_filename: &str) {
+    let Ok(names) = dir.reader().and_then(|reader| reader.names()) else {
         return;
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
+    for name in names {
         let Some(name_str) = name.to_str() else {
             continue;
         };

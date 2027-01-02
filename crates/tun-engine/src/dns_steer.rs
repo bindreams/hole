@@ -13,7 +13,7 @@
 //! **Session-scoped, not persistent.** The store is built with
 //! `SCDynamicStoreBuilder::session_keys(true)`: the key is scoped to this
 //! process's dynamic-store session and configd discards it when the session
-//! closes, including on an abrupt process exit, like `dns_confine`'s
+//! closes, including on an abrupt process exit, like `confine`'s
 //! process-scoped dynamic FWPM session on Windows. There is therefore no
 //! persistent state and nothing for a startup sweep to reconcile; two live
 //! bridges publish two distinct keys and configd merges both rather than

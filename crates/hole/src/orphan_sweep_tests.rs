@@ -13,6 +13,17 @@ fn backdate(path: &Path, age: Duration) {
 }
 
 #[skuld::test]
+fn sweep_deletes_the_old_folder_of_an_update() {
+    let tmp = tempfile::TempDir::with_prefix("orphan-sweep-test-").unwrap();
+    let old = tmp.path().join("hole-update-aaaa");
+    fs::create_dir(&old).unwrap();
+    backdate(&old, Duration::from_secs(30 * 24 * 60 * 60));
+
+    assert_eq!(sweep(tmp.path(), Duration::from_secs(7 * 24 * 60 * 60), 100), 1);
+    assert!(!old.exists());
+}
+
+#[skuld::test]
 fn sweep_deletes_old_hole_install_dirs() {
     let tmp = tempfile::TempDir::with_prefix("orphan-sweep-test-").unwrap();
     let old_dir = tmp.path().join("hole-install-aaaa");
@@ -51,7 +62,7 @@ fn sweep_respects_max_delete_cap() {
     let remaining: usize = fs::read_dir(tmp.path())
         .unwrap()
         .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with(PREFIX))
+        .filter(|e| e.file_name().to_string_lossy().starts_with("hole-install-"))
         .count();
     assert_eq!(remaining, 3, "remaining old dirs survive for next sweep");
 }

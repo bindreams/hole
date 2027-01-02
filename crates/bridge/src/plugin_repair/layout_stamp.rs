@@ -64,10 +64,10 @@ pub fn state(dir: &Path) -> StampState {
 #[cfg(unix)]
 pub fn store(layout: &super::PluginDirLayout) -> Result<(), util::versioned_file::StoreError> {
     use util::versioned_file::{Change, DefaultPlacement};
-    VersionedFile::<PluginLayout>::new(&layout.dir)
+    VersionedFile::<PluginLayout>::new(layout.dir())
         .update(
             &DefaultPlacement {
-                owner: Some(layout.owner),
+                owner: Some(layout.owner()),
             },
             |_| (Change::Store(PluginLayout {}), ()),
         )

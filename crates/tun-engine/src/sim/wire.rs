@@ -28,7 +28,7 @@ pub enum Direction {
 
 enum Ingress {
     Packet(Vec<u8>),
-    Err(io::ErrorKind),
+    Err(io::Error),
 }
 
 /// Build a connected [`SimTun`]/[`SimWire`] pair. `capacity` bounds both
@@ -68,7 +68,7 @@ impl AsyncRead for SimTun {
                 buf.put_slice(&pkt);
                 Poll::Ready(Ok(()))
             }
-            Poll::Ready(Some(Ingress::Err(kind))) => Poll::Ready(Err(io::Error::from(kind))),
+            Poll::Ready(Some(Ingress::Err(e))) => Poll::Ready(Err(e)),
             // The `SimWire` was dropped: EOF, matching a real TUN read
             // returning `Ok(0)`. `ReadBuf` starts with nothing filled, so a
             // bare `Ok(())` here IS that `Ok(0)`.
@@ -143,11 +143,11 @@ impl SimWire {
         pkt
     }
 
-    /// Queue an `Err` of `kind` as the next thing the engine reads, ahead of
+    /// Queue `e` as the error of the engine's next read, ahead of
     /// anything injected after this call — what a real device surfaces on
     /// failure.
-    pub fn fail_next_read(&self, kind: io::ErrorKind) {
-        match self.ingress_tx.try_send(Ingress::Err(kind)) {
+    pub fn fail_next_read(&self, e: impl Into<io::Error>) {
+        match self.ingress_tx.try_send(Ingress::Err(e.into())) {
             Ok(()) => {}
             Err(mpsc::error::TrySendError::Full(_)) => {
                 panic!("fail_next_read: ingress queue full — grow packet_pair's capacity")
