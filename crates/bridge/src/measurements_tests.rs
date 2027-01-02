@@ -23,14 +23,15 @@ impl<B, F> Measurements<B, F> {
         drop(turns.wait_for(|turns| turns.under_way.is_none()).await);
     }
 
-    /// Keeps a paused clock from its jump to the next timer while somebody waits for a measurement, for as long as this
-    /// runs: nothing on the runtime does the measuring, so it would count as idle. Not for a measurement that hangs.
+    /// Keeps a paused clock from its jump to the next timer while a measurement is under way or waited for, for as long
+    /// as this runs: nothing on the runtime does the measuring, so it would count as idle. Not for a measurement that
+    /// hangs.
     pub(crate) async fn keep_a_paused_clock(&self) {
         let mut turns = self.turns.subscribe();
         loop {
             turns.changed().await.expect("`self` is a sender");
-            // This one waits for none.
-            while self.turns.receiver_count() > 1 {
+            // Who waits may come after it began. This one is a receiver too, and waits for none.
+            while self.is_under_way() || self.turns.receiver_count() > 1 {
                 tokio::task::yield_now().await;
             }
         }
