@@ -159,6 +159,27 @@ fn a_first_connect_that_fails_releases_its_block() {
     });
 }
 
+/// Two are refused in any order, whichever of them read the count first.
+#[skuld::test]
+fn of_the_connects_refused_during_the_tries_the_newest_counts() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut pm, _watched) = watched_manager(
+            MockProxy::failing_start(),
+            MockRouting::new(dir.path().to_path_buf()),
+            MockDns::new(),
+            false,
+        );
+        start_at_boot(&mut pm, &explicit(&test_config())).await;
+
+        for unblocks in [1, 0] {
+            pm.save_later_success(unblocks);
+        }
+
+        assert_eq!(pm.unsaved(), Some(Unsaved { unblocks: 1 }));
+    });
+}
+
 // The pace ============================================================================================================
 
 /// A manager whose first `failures` starts at boot failed, and the next one connected.

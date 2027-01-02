@@ -107,7 +107,10 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// `unblocks`: how many Unblocks had been saved when they asked.
     pub(crate) fn save_later_success(&mut self, unblocks: u64) {
         if let Some(retry) = &mut self.retry {
-            retry.unsaved = Some(Unsaved { unblocks });
+            let asked_before = retry.unsaved.map_or(0, |unsaved| unsaved.unblocks);
+            retry.unsaved = Some(Unsaved {
+                unblocks: unblocks.max(asked_before),
+            });
         }
     }
 
