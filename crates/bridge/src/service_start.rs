@@ -89,15 +89,6 @@ impl InstallStart {
     }
 }
 
-/// How far an install came.
-pub enum InstallOutcome<'a> {
-    Installed,
-    /// Another bridge runs in the service's state folder. An installed service was stopped, and nothing else changed. The
-    /// function returns once that bridge has ended, to install again then. It may take for ever, so it is called without
-    /// the lock that an uninstall needs. If it fails, it has tried to start the installed service again.
-    ABridgeRuns(Box<dyn FnOnce() -> std::io::Result<()> + 'a>),
-}
-
 /// What an install tells the person while it goes on.
 #[derive(Debug)]
 pub enum InstallNotice {

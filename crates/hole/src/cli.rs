@@ -1462,7 +1462,7 @@ fn grant_access_at(
 enum RefreshBridgeAccessOutcome {
     /// The bridge answered: it has set its socket's access list from the group.
     Refreshed,
-    /// Nothing listens on the socket.
+    /// No bridge serves the socket: none listens, or the one that did ended or did not start.
     NoBridge,
     /// A bridge is there and the list was not set; the text says why.
     Failed(String),
@@ -1506,8 +1506,9 @@ fn refresh_bridge_access_outcome(
         {
             RefreshBridgeAccessOutcome::NoBridge
         }
-        // The next start reads the group.
-        Err(ClientError::Unserved) => RefreshBridgeAccessOutcome::NoBridge,
+        // A bridge that runs answers every request, so this one ended or did not start. The next start reads the group.
+        Err(ClientError::Closed(_)) => RefreshBridgeAccessOutcome::NoBridge,
+        Err(ClientError::Transport(_)) => RefreshBridgeAccessOutcome::NoBridge,
         Err(e) => RefreshBridgeAccessOutcome::Failed(e.to_string()),
     }
 }

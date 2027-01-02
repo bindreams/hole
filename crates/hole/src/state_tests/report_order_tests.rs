@@ -67,7 +67,8 @@ async fn a_connection_lost_in_an_update_that_broke_off_is_told_after_any_answer(
     assert_eq!(reason(&link.cell().snapshot()), Some(super::super::UPDATE_FAILED));
 }
 
-/// The service manager takes the connections of a bridge that cannot start after an update, so its silence is shown first.
+/// launchd takes the connections of a bridge that cannot start after an update. Until the start that fails closes them, the
+/// bridge is shown as silent.
 #[skuld::test]
 async fn an_update_whose_bridge_does_not_start_is_told_as_failed() {
     let marker_dir = tempfile::tempdir().unwrap();
@@ -80,7 +81,7 @@ async fn an_update_whose_bridge_does_not_start_is_told_as_failed() {
     link.cell().commit(ConnectionState::Connected);
     link.cell().commit_silent();
 
-    record_all(&link, None, vec![(ReqKind::Status, Outcome::Unserved.make().await)]).await;
+    record_all(&link, None, vec![(ReqKind::Status, Outcome::Transport.make().await)]).await;
 
     let shown = link.cell().snapshot();
     assert!(!shown.running());

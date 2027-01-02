@@ -17,7 +17,6 @@ use crate::own_folders::service::service_tests::Service;
 use crate::socket::{LocalListener, LocalStream};
 use crate::test_support::macos_files::{me, USER};
 use crate::test_support::skuld_fixtures::TUN;
-use crate::unserved::{NotServed, WatchedStream};
 
 const MODE_ENV: &str = "HOLE_BRIDGE_LAUNCHD_TEST_CHILD";
 /// The socket at which a started service reports to the test, and is told how to end.
@@ -38,23 +37,57 @@ pub(crate) fn maybe_run() {
     std::process::exit(0);
 }
 
-/// The service: tells the test its pid and whose socket it has, answers each client with its pid, unless it starts
-/// [deaf](Job::start_deaf), and ends as it is told.
+/// How the services behave that start from now on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Starts {
+    /// They answer each client with their pid.
+    Served,
+    /// They accept no client.
+    Deaf,
+    /// They fail, as one whose folder cannot be used.
+    Failed,
+}
+
+impl Starts {
+    const ALL: [Starts; 3] = [Starts::Served, Starts::Deaf, Starts::Failed];
+
+    /// The file that says so, beside the socket `control`.
+    fn file(control: &Path) -> PathBuf {
+        control.with_extension("starts")
+    }
+
+    fn told_at(control: &Path) -> Starts {
+        let told = std::fs::read_to_string(Self::file(control)).unwrap_or_default();
+        let is_told = |starts: &Starts| format!("{starts:?}") == told;
+        Self::ALL.into_iter().find(is_told).unwrap_or(Starts::Served)
+    }
+}
+
+/// The service: tells the test its pid and whose socket it has, and ends as it is told. One that is to
+/// [fail](Starts::Failed) only connects to the test.
 fn serve() {
     let control = PathBuf::from(std::env::var(CONTROL_ENV).unwrap());
-    let deaf = deaf_file(&control).exists();
+    let starts = Starts::told_at(&control);
     let Ok(mut control) = UnixStream::connect(control) else {
         // The test has ended.
         return;
     };
+    if starts == Starts::Failed {
+        fail_to_start();
+        std::process::exit(1);
+    }
     crate::boot::runtime().unwrap().block_on(async {
-        let activated = launchd_socket::activated_listener();
-        let (socket, listener) = match activated {
-            Ok(Some(listener)) => ("launchd's".to_owned(), Some(listener)),
+        let (socket, clients) = match launchd_socket::activated_socket() {
+            Ok(Some(socket)) => ("launchd's".to_owned(), Some(WaitingClients::of(Some(socket)))),
             Ok(None) => ("none".to_owned(), None),
             Err(e) => (format!("launch_activate_socket failed: {e}"), None),
         };
         writeln!(control, "{} {socket}", std::process::id()).unwrap();
+        let listener = clients.map(|clients| {
+            let (listener, _) = clients.listener_at(&the_socket()).unwrap();
+            clients.served();
+            listener
+        });
         let told = tokio::task::spawn_blocking(move || {
             let mut line = String::new();
             BufReader::new(control).read_line(&mut line).unwrap();
@@ -62,21 +95,31 @@ fn serve() {
         });
         let told = tokio::select! {
             told = told => told.unwrap(),
-            never = answer_clients(listener), if !deaf => match never {},
+            never = answer_clients(listener), if starts == Starts::Served => match never {},
         };
         std::process::exit(match told.trim() {
             "signal" => ServiceEnd::Signal.exit_code(),
             "cutover" => ServiceEnd::Cutover.exit_code(),
-            "failure" => 1,
             // The test has ended.
             _ => ServiceEnd::NoReason.exit_code(),
         });
     })
 }
 
-/// While this file is there, a service that starts accepts no client.
-fn deaf_file(control: &Path) -> PathBuf {
-    control.with_extension("deaf")
+/// The start of the real service, where a file is in the place of its folder.
+fn fail_to_start() {
+    let service = Service::new();
+    std::fs::write(&service.own.root, "no folder").unwrap();
+    let started = run(
+        &the_socket(),
+        &service.own.state,
+        &service.own.logs,
+        "0.0.0",
+        crate::own_group::OwnGroup::unneeded(),
+        &[],
+        service.outer(true),
+    );
+    assert!(started.is_err());
 }
 
 async fn answer_clients(listener: Option<LocalListener>) -> std::convert::Infallible {
@@ -148,8 +191,7 @@ impl Job {
 
         let loaded = LoadedJob;
         let tell = |notice| panic!("{notice:?}");
-        let outcome = install_in(&files, &installed, &service.own, &target, false, &tell).unwrap();
-        assert!(matches!(outcome, InstallOutcome::Installed));
+        install_in(&files, &installed, &service.own, &target, false, &tell).unwrap();
         Job {
             reports,
             control,
@@ -165,11 +207,8 @@ impl Job {
         next_start(&self.reports)
     }
 
-    /// Each service that starts from now on accepts no client, until the returned file is gone.
-    fn start_deaf(&self) -> PathBuf {
-        let file = deaf_file(&self.control);
-        std::fs::write(&file, "").unwrap();
-        file
+    fn let_starts_be(&self, starts: Starts) {
+        std::fs::write(Starts::file(&self.control), format!("{starts:?}")).unwrap();
     }
 
     /// A copy of this binary in `mode` in an account that is not root and no member of any group of Hole's.
@@ -233,12 +272,21 @@ fn after_the_first_end() -> (i32, String) {
     }
 }
 
+/// The socket of the job.
+fn the_socket() -> PathBuf {
+    hole_common::protocol::default_bridge_socket_path()
+}
+
 /// The pid of the service that answers a client.
 fn answer_to_a_client() -> u32 {
-    let client = UnixStream::connect(hole_common::protocol::default_bridge_socket_path()).expect("connect");
+    answer_to(UnixStream::connect(the_socket()).expect("connect"))
+}
+
+fn answer_to(client: UnixStream) -> u32 {
     let mut answer = String::new();
     BufReader::new(client).read_line(&mut answer).unwrap();
-    answer.trim_end().parse().expect("a pid")
+    let pid = answer.trim_end().parse();
+    pid.unwrap_or_else(|_| panic!("closed without an answer: {answer:?}"))
 }
 
 /// Hole's app waits for the end of the service, which is root's, as the person who signed in.
@@ -346,99 +394,48 @@ fn an_idle_loaded_job_is_installed_and_not_running() {
     );
 }
 
-/// The installed bridge, with word to the test of each one that is found.
-struct ToldBridge {
-    last: Option<cosca::identity::ProcessId>,
-    found: std::sync::mpsc::Sender<()>,
-}
-
-impl Bridges for ToldBridge {
-    type Id = <InstalledBridge as Bridges>::Id;
-    type End = <InstalledBridge as Bridges>::End;
-
-    async fn running(&mut self) -> std::io::Result<Option<(Self::Id, Self::End)>> {
-        let running = InstalledBridge.running().await?;
-        if let Some((id, _)) = &running {
-            if self.last != Some(*id) {
-                self.last = Some(*id);
-                let _ = self.found.send(());
-            }
-        }
-        Ok(running)
-    }
-}
-
-/// A connection of the app's to the service, and word of each bridge that its watch finds.
-async fn watched_client() -> (WatchedStream, std::sync::mpsc::Receiver<()>) {
-    let (found, is_found) = std::sync::mpsc::channel();
-    let stream = LocalStream::connect(&hole_common::protocol::default_bridge_socket_path())
-        .await
-        .unwrap();
-    let unserved = no_bridge_serves(ToldBridge { last: None, found });
-    (WatchedStream::new(stream, Some(Box::pin(unserved))), is_found)
-}
-
-/// An Exit, a Disconnect or a Status of the app would wait for ever.
+/// An Exit, a Disconnect or a Status of the app would wait for ever. The second request comes when the first start has
+/// failed, or while it does.
 #[skuld::test(labels = [TUN], serial = TUN)]
 async fn a_connection_ends_when_each_bridge_that_launchd_starts_for_it_fails() {
     use tokio::io::AsyncReadExt as _;
     let job = Job::install();
     job.next_start().end("signal");
     after_the_first_end();
-    job.start_deaf();
+    job.let_starts_be(Starts::Failed);
+    job.reports.set_nonblocking(true).unwrap();
+    let reports = tokio::net::UnixListener::from_std(job.reports.try_clone().unwrap()).unwrap();
 
-    let (mut client, is_found) = watched_client().await;
-    let reports = job.reports.try_clone().unwrap();
-    let (third, is_third) = tokio::sync::oneshot::channel::<()>();
-    std::thread::spawn(move || {
-        // The first look can find the first of them already.
-        for () in is_found.iter().take(2) {
-            next_start(&reports).end("failure");
-        }
-        if is_found.recv().is_ok() {
-            let _ = third.send(());
-        }
-    });
-
-    let read = tokio::select! {
-        biased;
-        read = client.read_u8() => read,
-        Ok(()) = is_third => panic!("two bridges have failed, and the connection is still there"),
-    };
-    let failed = read.unwrap_err();
-    assert!(failed.get_ref().is_some_and(|e| e.is::<NotServed>()), "{failed:?}");
+    for request in ["the one launchd starts a bridge for", "the next one"] {
+        let mut client = LocalStream::connect(&the_socket()).await.unwrap();
+        let third_start = async {
+            for _ in 0..3 {
+                reports.accept().await.unwrap();
+            }
+        };
+        let mut answer = [0];
+        let read = tokio::select! {
+            biased;
+            read = client.read(&mut answer) => read,
+            () = third_start => panic!("{request}: two bridges have failed, and the connection is still there"),
+        };
+        assert_eq!(read.unwrap(), 0, "{request}");
+    }
 }
 
 /// The app asks while an Exit or an update ends the bridge.
 #[skuld::test(labels = [TUN], serial = TUN)]
-async fn a_connection_that_waits_while_the_bridge_ends_is_served_by_the_next_one() {
-    use tokio::io::AsyncBufReadExt as _;
+fn a_connection_that_waits_while_the_bridge_ends_is_served_by_the_next_one() {
     let job = Job::install();
     job.next_start().end("signal");
     after_the_first_end();
-    let deaf = job.start_deaf();
-
-    let (client, is_found) = watched_client().await;
+    job.let_starts_be(Starts::Deaf);
+    let client = UnixStream::connect(the_socket()).expect("connect");
     let ending = job.next_start();
-    let reports = job.reports.try_clone().unwrap();
-    let next = std::thread::spawn(move || {
-        is_found.recv().unwrap();
-        std::fs::remove_file(deaf).unwrap();
-        ending.end("signal");
-        next_start(&reports)
-    });
+    job.let_starts_be(Starts::Served);
 
-    let mut answer = String::new();
-    tokio::io::BufReader::new(client)
-        .read_line(&mut answer)
-        .await
-        .expect("the connection was given up");
-    assert_eq!(answer.trim_end(), next.join().unwrap().pid.to_string());
-}
+    ending.end("signal");
 
-/// Nobody starts a bridge for a connection to another socket.
-#[skuld::test]
-fn only_a_connection_to_the_services_socket_is_watched() {
-    assert!(unserved(&hole_common::protocol::default_bridge_socket_path()).is_some());
-    assert!(unserved(Path::new("/tmp/hole-bridge.sock")).is_none());
+    let answered = answer_to(client);
+    assert_eq!(answered, job.next_start().pid);
 }

@@ -1699,8 +1699,9 @@ fn grant_access_with_a_stale_socket_name_asks_nothing() {
 
 /// The answers a bridge can give, stated here: what the command makes of each is what is asserted.
 #[skuld::test]
-fn grant_access_takes_the_bridges_answer_to_a_refresh_as_its_own() {
+async fn grant_access_takes_the_bridges_answer_to_a_refresh_as_its_own() {
     use crate::bridge_client::ClientError;
+    use crate::state::state_tests::a_broken_exchange;
     use hole_common::protocol::BridgeResponse;
 
     let outcome = |answer| super::refresh_bridge_access_outcome(answer);
@@ -1719,11 +1720,13 @@ fn grant_access_takes_the_bridges_answer_to_a_refresh_as_its_own() {
         outcome(Err(ClientError::PermissionDenied)),
         super::RefreshBridgeAccessOutcome::Failed(ClientError::PermissionDenied.to_string())
     );
-    // The next start reads the group.
-    assert_eq!(
-        outcome(Err(ClientError::Unserved)),
-        super::RefreshBridgeAccessOutcome::NoBridge
-    );
+    // A bridge that ends, or cannot start, breaks the connection. The next start reads the group.
+    for broken in [
+        ClientError::Closed(a_broken_exchange().await),
+        ClientError::Transport(a_broken_exchange().await),
+    ] {
+        assert_eq!(outcome(Err(broken)), super::RefreshBridgeAccessOutcome::NoBridge);
+    }
     assert_eq!(
         outcome(Err(ClientError::VersionMismatch { bridge: None })),
         super::RefreshBridgeAccessOutcome::Failed(ClientError::VersionMismatch { bridge: None }.to_string())

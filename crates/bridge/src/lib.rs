@@ -72,7 +72,6 @@ mod told_once;
 pub mod traffic;
 pub mod unreleased_covers;
 pub mod unsafe_folders;
-pub mod unserved;
 
 // Cross-cutting test helpers. Deviates from the sibling `foo_tests.rs`
 // convention used everywhere else in this crate because there is no

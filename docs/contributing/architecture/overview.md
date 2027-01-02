@@ -18,11 +18,13 @@ any end but exit code 0 ({src}`crates/bridge/src/supervision.rs`). The connectio
 bridge serves it. launchd leaves at least 10 seconds between two starts of a job, and gives the bridge 60 seconds to end
 before it kills it.
 
-A bridge that cannot start would leave such a connection open for ever, since launchd keeps the socket and starts the bridge
-again. So a client watches the bridge's process until the first answer on its connection
-({src}`crates/bridge/src/unserved.rs`). If a bridge that started after the client connected ends, the request fails as
-unreachable. The end of a bridge that ran already says nothing: an Exit or an update ends it, and the next one serves the
-connection. A failed request stays in the socket, and a later bridge may still carry it out.
+launchd keeps the socket when a bridge ends, so a start that fails has to end the requests that wait there. The bridge
+takes the socket before it does anything that can fail. If it then ends before it serves, by an error or a panic, it first
+closes every connection that waits (`WaitingClients` in {src}`crates/bridge/src/platform/macos/launchd_socket.rs`). The
+client sees a broken connection, as from any bridge that ends. A request that comes later is ended by the next start, about
+10 seconds on. Where the program cannot run at all, or ends before it has the socket or by a crash that does not unwind,
+nothing closes the connections, and the app shows the bridge as not responding. If a person ends the app or the command
+while its request waits, the next bridge may still carry that request out; a Disconnect undoes it.
 
 launchd reads the job's plist when the Mac starts or the service is installed. An update replaces only the program, so
 each start of the bridge compares the plist with the one it would install, and writes it anew if they differ. Until the

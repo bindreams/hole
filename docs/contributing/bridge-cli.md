@@ -25,8 +25,9 @@ Options of `bridge run`:
   same link walk as the default folder, and nothing more: Hole does not require the bridge to own it, and whoever passes
   it vouches for it. The safety work is on the default path of a production install. Do not point `--state-dir` at the
   service's own directory (`/var/db/hole/state` on macOS). While your bridge runs there, `hole bridge uninstall` removes
-  the service but cannot lift the kill switch's block and fails: end your bridge and uninstall again. After a reinstall
-  the new service does not answer until your bridge has ended. On macOS a bridge run this way refuses an update: an
+  the service but cannot lift the kill switch's block and fails: end your bridge and uninstall again. On macOS
+  `hole bridge install` fails as well, and leaves an installed service as it was. On Windows it succeeds, and the new
+  service does not answer until your bridge has ended. On macOS a bridge run this way refuses an update: an
   update needs the installed service. Where Hole is installed on a Mac, launchd holds the default socket, and a bridge
   run by hand there takes its name over: after it ends, nothing reaches the installed bridge until the job is loaded
   again. Take the job out first with `sudo launchctl bootout system/com.hole.bridge`, and load it again afterwards with

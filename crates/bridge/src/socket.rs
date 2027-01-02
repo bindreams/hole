@@ -8,21 +8,11 @@ use std::io;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-impl LocalStream {
-    /// Reads what has arrived, whatever the runtime knows of it. `WouldBlock` if nothing has.
-    pub(crate) fn read_now(&self, buf: &mut tokio::io::ReadBuf<'_>) -> io::Result<()> {
-        let read = io::Read::read(&mut &*self.socket(), buf.initialize_unfilled())?;
-        buf.advance(read);
-        Ok(())
-    }
-}
-
 // macOS ===============================================================================================================
 
 #[cfg(target_os = "macos")]
 mod imp {
     use std::io;
-    use std::os::fd::{AsRawFd as _, OwnedFd};
     use std::path::Path;
     use std::pin::Pin;
     use std::task::{Context, Poll};
@@ -63,14 +53,8 @@ mod imp {
             Ok(listener)
         }
 
-        /// `socket`, which listens already: somebody else bound it. A child that starts from now on does not inherit it.
-        pub(crate) fn from_listening(socket: OwnedFd) -> io::Result<Self> {
-            // SAFETY: `socket` is open for the whole call.
-            if unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
-                return Err(io::Error::last_os_error());
-            }
-            let listener = std::os::unix::net::UnixListener::from(socket);
-            listener.set_nonblocking(true)?;
+        /// `listener`, which somebody else bound. It does not block.
+        pub(crate) fn from_listening(listener: std::os::unix::net::UnixListener) -> io::Result<Self> {
             let inner = tokio::net::UnixListener::from_std(listener)?;
             Ok(Self { inner })
         }
@@ -85,10 +69,6 @@ mod imp {
         pub async fn connect(path: &Path) -> io::Result<Self> {
             let inner = tokio::net::UnixStream::connect(path).await?;
             Ok(Self { inner })
-        }
-
-        pub(super) fn socket(&self) -> socket2::SockRef<'_> {
-            socket2::SockRef::from(&self.inner)
         }
     }
 
@@ -230,10 +210,6 @@ mod imp {
 
             let tokio_stream = tokio::net::TcpStream::from_std(stream)?;
             Ok(Self { inner: tokio_stream })
-        }
-
-        pub(super) fn socket(&self) -> socket2::SockRef<'_> {
-            socket2::SockRef::from(&self.inner)
         }
     }
 

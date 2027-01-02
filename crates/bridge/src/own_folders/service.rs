@@ -464,40 +464,36 @@ pub(crate) fn open_state(own: &ServiceFolders) -> Result<JudgedState, ServiceFol
     settle_state(Some(&root), &own.state, &own.account, May::Make, &mut nothing_changed)
 }
 
-/// What [`enter_state_for_install`] came to.
+/// A bridge or an `unlock` runs in the state folder, which an install needs.
 #[cfg(target_os = "macos")]
-pub(crate) enum EnterStateOutcome {
-    Locked(JudgedLock),
-    /// A bridge or an `unlock` runs in this folder, which was not changed.
-    InUse(Dir),
-}
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "Hole was not installed: another Hole bridge, or `hole bridge unlock`, is using {}. End it, then install again.",
+    .0.display()
+)]
+pub(crate) struct StateInUse(PathBuf);
 
 /// The lock in the state folder, for an install, which the service starts in right after. The folder is made, or repaired
-/// as that start would do it, and `changed` is told what was done.
+/// as that start would do it, and `changed` is told what was done. A [`StateInUse`] if somebody has the lock: an install
+/// never waits for them.
 #[cfg(target_os = "macos")]
 pub(crate) fn enter_state_for_install(
     own: &ServiceFolders,
     changed: &mut dyn FnMut(Repair),
-) -> Result<EnterStateOutcome, Box<dyn std::error::Error + Send + Sync>> {
-    let in_use = || Ok(EnterStateOutcome::InUse(find_state(own)?));
+) -> Result<JudgedLock, Box<dyn std::error::Error + Send + Sync>> {
+    let in_use = || StateInUse(own.state.clone());
     let root = settle_one(None, &own.root, ServiceFolder::Root, May::Take, changed)?;
     let state = match settle_state(Some(&root), &own.state, &own.account, May::Take, changed) {
         Err(ServiceFolderError {
             reason: Reason::InUse(_),
             ..
-        }) => return in_use(),
+        }) => return Err(in_use().into()),
         settled => settled?,
     };
     match lock_state(&state) {
-        Err(StateNotLocked::BridgeRuns) => in_use(),
-        locked => Ok(EnterStateOutcome::Locked(locked?)),
+        Err(StateNotLocked::BridgeRuns) => Err(in_use().into()),
+        locked => Ok(locked?),
     }
-}
-
-/// Returns once no bridge runs in the state `folder`. One can run in it again by then.
-#[cfg(target_os = "macos")]
-pub(crate) fn wait_for_the_end_in(folder: &Dir) -> io::Result<()> {
-    wait_until_free(folder)
 }
 
 /// Why there is no lock in the state folder [`open_state`] returned.

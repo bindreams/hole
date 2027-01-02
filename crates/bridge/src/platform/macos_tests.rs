@@ -639,11 +639,6 @@ fn a_plugin_runtime_folder_that_cannot_be_made_leaves_a_verdict_that_refuses_plu
 
 /// Runs [`install_with`], whose steps in `fail` fail. Returns what it did and told.
 fn order_of_install(reinstall: bool, fail: &[&str]) -> (std::io::Result<()>, Vec<String>) {
-    order_of_install_beside(false, reinstall, fail)
-}
-
-/// [`order_of_install`], if `a_bridge_runs` until the wait for its end, which comes without the lock.
-fn order_of_install_beside(a_bridge_runs: bool, reinstall: bool, fail: &[&str]) -> (std::io::Result<()>, Vec<String>) {
     let log = std::cell::RefCell::new(Vec::new());
     let step = |name: &'static str| {
         log.borrow_mut().push(name.to_owned());
@@ -652,47 +647,15 @@ fn order_of_install_beside(a_bridge_runs: bool, reinstall: bool, fail: &[&str]) 
             false => Ok(()),
         }
     };
-    let tell = |notice| log.borrow_mut().push(format!("told: {notice:?}"));
-    let outcome = install_with(
+    let result = install_with(
         reinstall,
-        &tell,
-        || {
-            step("record")?;
-            Ok(a_bridge_runs.then(|| Box::new(|| step("wait")) as UntilEnded))
-        },
-        || step("hold"),
+        &|notice| log.borrow_mut().push(format!("told: {notice:?}")),
+        || step("record"),
         || step("put_back"),
         || step("deregister"),
         || step("register"),
     );
-    let result = outcome.and_then(|outcome| match outcome {
-        InstallOutcome::Installed => Ok(()),
-        InstallOutcome::ABridgeRuns(until_it_has_ended) => until_it_has_ended(),
-    });
-    (result, log.take())
-}
-
-/// The caller installs again after the wait.
-#[skuld::test]
-fn an_install_beside_another_bridge_replaces_nothing() {
-    let (result, steps) = order_of_install_beside(true, true, &[]);
-
-    result.unwrap();
-    assert_eq!(steps, ["record", "wait"]);
-}
-
-#[skuld::test]
-fn a_wait_that_fails_puts_an_installed_service_back_under_the_lock() {
-    let (result, steps) = order_of_install_beside(true, true, &["wait"]);
-    assert_eq!(result.unwrap_err().to_string(), "no wait");
-    assert_eq!(steps, ["record", "wait", "hold", "put_back"]);
-
-    let (_, steps) = order_of_install_beside(true, true, &["wait", "hold"]);
-    assert_eq!(steps[..3], ["record", "wait", "hold"]);
-    assert!(steps.len() == 4 && steps[3].contains("no hold"), "{steps:?}");
-
-    let (_, steps) = order_of_install_beside(true, false, &["wait"]);
-    assert_eq!(steps, ["record", "wait"], "nothing was installed");
+    (result, log.into_inner())
 }
 
 /// launchd starts the bridge as it is registered.
@@ -707,8 +670,7 @@ fn an_install_is_recorded_before_it_registers_or_replaces_anything() {
     assert_eq!(steps, ["record", "deregister", "register"]);
 }
 
-/// The record waits for the installed bridge to end, and can fail. A process that is ended in that wait leaves what was
-/// done up to there.
+/// The record is refused beside another bridge, and can fail.
 #[skuld::test]
 fn a_reinstall_that_cannot_record_leaves_the_service_that_was_there() {
     for (fail, told) in [(&["record"] as &[_], 0), (&["record", "put_back"], 1)] {
@@ -1021,7 +983,7 @@ mod service_files {
         fn cutover_global_net_state_an_install_records_the_boot_before_the_bridge_can_start() {
             assert_eq!(me().0, 0, "the elevated lane runs as root");
             assert!(!is_installed().unwrap(), "a bridge is installed on this computer");
-            let service = Service::new();
+            let service = Service::installed();
             let record = service.own.state.join(crate::boot_session::macos::STATE_FILE_NAME);
             let found = service.tmp.path().join("found");
             let fifo = std::ffi::CString::new(found.to_str().unwrap()).unwrap();
@@ -1041,35 +1003,22 @@ mod service_files {
 
             let _loaded = LoadedJob;
             let tell = |notice| panic!("{notice:?}");
-            let install = || install_in(&files, &installed, &service.own, &target, false, &tell).unwrap();
+            let install = |reinstall| install_in(&files, &installed, &service.own, &target, reinstall, &tell);
 
-            // Another bridge runs. An uninstall can take the lock while the install waits for that one's end.
             let folder = util::dir::Dir::open_to_take(&service.own.state).unwrap();
             let running = crate::liveness::BridgeLiveness::try_acquire_in(&folder)
                 .unwrap()
                 .unwrap();
-            let held = hold_start_type().unwrap();
-            let InstallOutcome::ABridgeRuns(until_it_has_ended) = install() else {
-                panic!("installed beside a bridge");
-            };
-            drop(held);
+            install(false).unwrap_err();
+            assert!(!is_loaded().unwrap(), "registered beside a bridge");
             assert!(
-                !is_loaded().unwrap() && !files.plist.exists(),
-                "registered beside a bridge"
+                !files.helper.exists() && !files.plist.exists(),
+                "written beside a bridge"
             );
-            std::thread::scope(|s| {
-                let (waits, is_waiting) = std::sync::mpsc::channel();
-                let uninstall = s.spawn(move || {
-                    is_waiting.recv().unwrap();
-                    drop(hold_start_type().unwrap());
-                    drop(running);
-                });
-                waits.send(()).unwrap();
-                until_it_has_ended().unwrap();
-                uninstall.join().unwrap();
-            });
+            assert!(!record.exists(), "recorded beside a bridge");
+            drop(running);
 
-            assert!(matches!(install(), InstallOutcome::Installed));
+            install(false).unwrap();
 
             // Read once the program has started and opened it too.
             let found = fs::read_to_string(&found).unwrap();
@@ -1077,6 +1026,19 @@ mod service_files {
             assert_eq!(found, fs::read_to_string(&record).unwrap());
             let session = ServiceBootSession::in_folder(&service.own.state);
             assert_eq!(settle(&session, false), StartupChoice::NotDue);
+
+            // A reinstall beside another bridge: the service that was there is loaded again, as it was.
+            ensure_stopped().unwrap();
+            let running = crate::liveness::BridgeLiveness::try_acquire_in(&folder)
+                .unwrap()
+                .unwrap();
+            fs::write(&files.helper, "the installed helper").unwrap();
+            fs::write(&record, "the record").unwrap();
+            install(true).unwrap_err();
+            drop(running);
+            assert!(is_loaded().unwrap(), "the service was not put back");
+            assert_eq!(fs::read_to_string(&files.helper).unwrap(), "the installed helper");
+            assert_eq!(fs::read_to_string(&record).unwrap(), "the record");
         }
 
         #[skuld::test(labels = [TUN], serial = TUN)]
@@ -1114,5 +1076,44 @@ mod service_files {
             assert_eq!(xattr_list_len(&files.helper), 0, "the helper has extended attributes");
             assert_eq!(fs::read(&files.helper).unwrap(), SOURCE_BYTES);
         }
+    }
+}
+
+// A start that fails ==================================================================================================
+
+/// The ways out of [`run_for`] before the bridge serves that a test can bring about. The others are `boot::runtime`,
+/// `listener_at` and `open_state_folder`, which fail where the system has no memory or descriptors left or a task panics.
+#[skuld::test]
+fn a_start_that_fails_closes_the_clients_that_wait() {
+    use super::launchd_socket::launchd_socket_tests::{held_by_launchd, is_closed};
+    use crate::own_folders::service::service_tests::Service;
+
+    type Folder = fn(&Service) -> &PathBuf;
+    let exits: [(&str, Folder); 2] = [
+        ("`root_usable`, before the bridge listens", |service| &service.own.root),
+        ("`enter_state`, after that", |service| &service.own.state),
+    ];
+    for (what, folder) in exits {
+        let service = Service::installed();
+        let unusable = folder(&service);
+        std::fs::remove_dir_all(unusable).unwrap();
+        std::fs::write(unusable, "no folder").unwrap();
+        let path = service.tmp.path().join("b.sock");
+        let held = held_by_launchd(&path);
+        let mut client = std::os::unix::net::UnixStream::connect(&path).unwrap();
+
+        let started = run_for(
+            WaitingClients::of(Some(held.try_clone().unwrap())),
+            &path,
+            &service.own.state,
+            &service.own.logs,
+            "0.0.0",
+            crate::own_group::OwnGroup::unneeded(),
+            &[],
+            service.outer(true),
+        );
+
+        assert!(started.is_err(), "{what}");
+        assert!(is_closed(&mut client), "{what}");
     }
 }

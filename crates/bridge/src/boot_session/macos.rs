@@ -9,11 +9,10 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
 use tun_engine::routing::state::BootId;
-use util::dir::Dir;
 use util::versioned_file::{Change, Loaded, Obsolete, Role, Schema, StoreError, VersionedFile, VersionedState};
 
 use super::{log_unrecorded, BootSession, StartupChoice, StartupDecision, SystemStartup};
-use crate::own_folders::service::{self, EnterStateOutcome, ServiceFolders};
+use crate::own_folders::service::{self, ServiceFolders};
 use crate::state_placement::SecretStatePlacement;
 
 /// Filename under the bridge's state directory.
@@ -110,24 +109,13 @@ impl ServiceBootSession {
     }
 }
 
-/// What [`record_for_the_service`] came to.
-pub(crate) enum RecordOutcome {
-    Recorded,
-    /// Another bridge runs in the service's state folder, this one, and nothing was recorded.
-    ABridgeRuns(Dir),
-}
-
 /// Records this boot as handled for the installed service, before its first start: an install counts as a command. The
-/// folder is made, or repaired as that start would do it.
-pub(crate) fn record_for_the_service(own: &ServiceFolders) -> io::Result<RecordOutcome> {
+/// folder is made, or repaired as that start would do it. An error at once if a bridge or an `unlock` runs in it.
+pub(crate) fn record_for_the_service(own: &ServiceFolders) -> io::Result<()> {
     let mut log = |repair: service::Repair| tracing::warn!("{}", repair.summary());
-    let lock = match service::enter_state_for_install(own, &mut log).map_err(io::Error::other)? {
-        EnterStateOutcome::Locked(lock) => lock,
-        EnterStateOutcome::InUse(folder) => return Ok(RecordOutcome::ABridgeRuns(folder)),
-    };
+    let lock = service::enter_state_for_install(own, &mut log).map_err(io::Error::other)?;
     let place = SecretStatePlacement::in_folder(&lock, None);
-    write(&own.state, &place, &current_boot()?).map_err(io::Error::other)?;
-    Ok(RecordOutcome::Recorded)
+    write(&own.state, &place, &current_boot()?).map_err(io::Error::other)
 }
 
 pub(crate) fn write(state_dir: &Path, place: &SecretStatePlacement, boot: &BootId) -> Result<(), StoreError> {

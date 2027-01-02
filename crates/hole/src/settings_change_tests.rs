@@ -77,7 +77,6 @@ fn failure_after(outcome: Outcome) -> Option<(ChangeFailure, &'static str)> {
         Outcome::Connection => Some((NotReached, not_reached)),
         Outcome::Closed => Some((NotReached, not_reached)),
         Outcome::Transport => Some((Unconfirmed, unconfirmed)),
-        Outcome::Unserved => Some((Unconfirmed, unconfirmed)),
         Outcome::NotEncoded => Some((NotSent, not_sent)),
         Outcome::NotBuilt => Some((NotSent, not_sent)),
         Outcome::UnexpectedStatus => Some((Unconfirmed, unconfirmed)),

@@ -51,8 +51,8 @@ so the error names every failure:
    logs it and goes on. The lock file is in a folder of the system's, so a log folder that is missing or wrong is not in
    its way.
 
-   An install that finds another bridge in the service's state folder waits for its end without the lock, and then begins
-   again. So an uninstall does not wait for that bridge. Its release still refuses while that bridge runs.
+   On macOS an install that finds another bridge or an `unlock` in the service's state folder is refused at once, so an
+   uninstall never waits for that bridge. The uninstall's own release still refuses while it runs.
 
 1. **Stop the bridge.** It is gated on nothing. Whether a bridge runs and whether a registration record names it are
    independent facts, and the covers are held by the live process, not by the record. Gating the stop on the record made an

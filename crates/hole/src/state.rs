@@ -914,9 +914,10 @@ impl BridgeLink {
     /// bridge may have. The Stop names them: the bridge ends at a Stop what it is connecting, and would still carry out a
     /// Start that it reads after that.
     ///
-    /// Nothing here bounds the wait. A request ends at the latest when the bridge that has accepted its connection does,
-    /// since that then breaks. One that the service manager holds for a bridge ends once a bridge turns out not to start
-    /// ([`hole_bridge::unserved`]).
+    /// Nothing here bounds the wait. A request ends at the latest when the bridge that has it does, since its connection
+    /// then breaks. On macOS launchd holds a request for a bridge that is to start, and a start that fails closes it. The
+    /// limit: where the service's program cannot run at all, or ends before it has launchd's socket or by a crash that does
+    /// not unwind, the request waits for as long as that lasts.
     pub async fn stop(&self, let_out: &[AttemptId]) -> Result<BridgeResponse, ClientError> {
         let supersedes = let_out.to_vec();
         let exchanged = self.exchange(&mut None, BridgeRequest::Stop { supersedes }, None).await;
@@ -2130,8 +2131,8 @@ impl Observation {
 ///
 /// - A request that was never sent, and a reply that arrived but could not be used, prove nothing.
 /// - A refused connection is `Refused`: this account has no access, which says nothing about the tunnel.
-/// - A transport failure, a connection opened for the exchange that closed before the request was written, or a bridge that
-///   does not start is `Unreachable`: an unreachable bridge tunnels nothing for this account.
+/// - A transport failure, or a connection opened for the exchange that closed before the request was written, is
+///   `Unreachable`: an unreachable bridge tunnels nothing for this account.
 /// - An answer is taken as the bridge gave it, except a Stop that did not run to its end: that says nothing, and the
 ///   caller follows up with a Status.
 /// - While the cutover mask is active (a marker present with a live/unassessed driver) a transport failure and a
@@ -2168,7 +2169,6 @@ pub(crate) fn observe(
         // `send_over` replaced a pooled connection that had closed, so this one was opened for the exchange.
         (Status | Start | Stop, Err(E::Closed(_))) => unreachable,
         (Status | Start | Stop, Err(E::Transport(_))) => unreachable,
-        (Status | Start | Stop, Err(E::Unserved)) => unreachable,
         // A version mismatch triggers self-heal; do not change the connection during the self-heal window.
         (Status | Start | Stop, Err(E::VersionMismatch { .. })) => None,
         // Another start owns the running slot.

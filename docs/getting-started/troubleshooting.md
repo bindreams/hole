@@ -283,7 +283,17 @@ Hole may have closed the folder to other accounts before it stopped, and the das
 system, once the service starts, check that the servers and the filter rules are yours.
 
 A program that holds Hole's lock file, `bridge-liveness.lock`, makes the service wait. `hole bridge unlock` then
-refuses, saying that a bridge is running, and an uninstall fails. End that program or restart the computer.
+refuses, saying that a bridge is running, and an uninstall fails. On a Mac an install fails too. End that program or
+restart the computer.
+
+### A service that cannot run on a Mac
+
+If the program of Hole's service is missing or damaged, macOS refuses its signature, or it crashes as it starts, Hole gets
+no answer at all, not even an error. After 10 seconds the app shows **Bridge not responding**, and a command in a terminal
+waits until you press Ctrl+C.
+
+Install the service again: choose **Uninstall Helper...** from the **Hole** menu, then **Connect**, and choose **Install**
+when Hole asks. If the network is blocked meanwhile, see [Restoring internet access](#restoring-internet-access).
 
 ## Restoring internet access
 

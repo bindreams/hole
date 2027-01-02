@@ -81,30 +81,35 @@ fn a_record_that_cannot_be_read_is_replaced() {
     }
 }
 
-/// Another bridge still runs, a foreground one.
+/// Another bridge still runs, a foreground one, or an `unlock`. The folder of the second is not as the service makes it.
 #[skuld::test]
-fn an_install_that_finds_a_bridge_records_nothing_until_it_has_ended() {
-    let service = Service::installed();
-    let folder = Dir::open_to_take(&service.own.state).unwrap();
-    let running = BridgeLiveness::try_acquire_in(&folder).unwrap().unwrap();
+fn an_install_beside_another_bridge_is_refused_and_records_nothing() {
+    use std::os::unix::fs::PermissionsExt as _;
+    for mode in [0o700, 0o777] {
+        let service = Service::installed();
+        let folder = Dir::open_to_take(&service.own.state).unwrap();
+        let running = BridgeLiveness::try_acquire_in(&folder).unwrap().unwrap();
+        std::fs::set_permissions(&service.own.state, std::fs::Permissions::from_mode(mode)).unwrap();
 
-    let found = match record_for_the_service(&service.own).unwrap() {
-        RecordOutcome::ABridgeRuns(found) => found,
-        RecordOutcome::Recorded => panic!("recorded beside a bridge"),
-    };
-    drop(running);
-    service::wait_for_the_end_in(&found).unwrap();
+        let refused = record_for_the_service(&service.own).unwrap_err();
 
-    record(&service);
-    let session = ServiceBootSession::in_folder(&service.own.state);
-    assert_eq!(settle(&session, false), StartupChoice::NotDue);
-}
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "Hole was not installed: another Hole bridge, or `hole bridge unlock`, is using {}. End it, then install \
+                 again.",
+                service.own.state.display()
+            )
+        );
+        let found = std::fs::metadata(&service.own.state).unwrap().permissions().mode();
+        assert_eq!(found & 0o777, mode, "the folder was changed");
+        assert!(!service.own.state.join(STATE_FILE_NAME).exists(), "{mode:o}: recorded");
 
-/// Records the boot where no bridge runs.
-fn record(service: &Service) {
-    match record_for_the_service(&service.own).unwrap() {
-        RecordOutcome::Recorded => {}
-        RecordOutcome::ABridgeRuns(_) => panic!("no bridge runs in the folder"),
+        // As the text says.
+        drop(running);
+        record_for_the_service(&service.own).unwrap();
+        let session = ServiceBootSession::in_folder(&service.own.state);
+        assert_eq!(settle(&session, false), StartupChoice::NotDue);
     }
 }
 
@@ -112,7 +117,7 @@ fn record(service: &Service) {
 #[skuld::test]
 fn an_install_records_the_boot_where_the_service_reads_it() {
     for service in [Service::new(), Service::installed()] {
-        record(&service);
+        record_for_the_service(&service.own).unwrap();
 
         assert_eq!(
             settle(&ServiceBootSession::in_folder(&service.own.state), false),
@@ -128,7 +133,7 @@ fn an_install_that_cannot_record_the_boot_says_so() {
     std::fs::remove_dir_all(&service.own.state).unwrap();
     std::fs::write(&service.own.state, "no folder").unwrap();
 
-    assert!(record_for_the_service(&service.own).is_err());
+    record_for_the_service(&service.own).unwrap_err();
 }
 
 /// The start that follows would repair them. An install that refused them would leave no service to do it.
@@ -138,7 +143,7 @@ fn an_install_repairs_the_state_folder() {
     let service = Service::installed();
     std::fs::set_permissions(&service.own.state, std::fs::Permissions::from_mode(0o777)).unwrap();
 
-    record(&service);
+    record_for_the_service(&service.own).unwrap();
 
     let mode = std::fs::metadata(&service.own.state).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o700);

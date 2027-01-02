@@ -1,25 +1,24 @@
 // macOS: launchd bridge management.
 
-use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use tracing::info;
 
 use crate::app_processes;
-use crate::boot_session::macos::{record_for_the_service, RecordOutcome};
+use crate::boot_session::macos::record_for_the_service;
 use crate::dir_ops::{read_vouched_file, OwnedFile};
 use crate::disable_record::{DisabledBy, DisabledState};
 use crate::group::{group_gid, GROUP_NAME};
-use crate::own_folders::service::{wait_for_the_end_in, OuterFolders, ServiceFolders};
+use crate::own_folders::service::{OuterFolders, ServiceFolders};
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
 use crate::proxy::PluginSource;
 use crate::public_status::StatusWriter;
-use crate::service_start::{InstallNotice, InstallOutcome, InstallStart};
+use crate::service_start::{InstallNotice, InstallStart};
 use crate::supervision::ServiceEnd;
-use crate::unserved::{no_bridge_serves, Bridges, Unserved};
 
 #[path = "macos/launchd_socket.rs"]
 mod launchd_socket;
+
+use launchd_socket::WaitingClients;
 
 // Constants ===========================================================================================================
 
@@ -236,7 +235,7 @@ pub fn install_as(
     target: InstallTarget,
     reinstall: bool,
     tell: &dyn Fn(InstallNotice),
-) -> std::io::Result<InstallOutcome<'_>> {
+) -> std::io::Result<()> {
     match start {
         InstallStart::Automatic => {}
         InstallStart::LeaveDisabled => unreachable!("only the Windows bridge reports a disabled service"),
@@ -252,82 +251,55 @@ pub fn install_as(
 }
 
 /// [`install_as`] for the service whose files and folders these are. `installed`: what a reinstall removes first.
-pub(crate) fn install_in<'a>(
+pub(crate) fn install_in(
     files: &ServiceFiles,
     installed: &InstalledFiles,
     own: &ServiceFolders,
     target: &InstallTarget,
     reinstall: bool,
-    tell: &'a dyn Fn(InstallNotice),
-) -> std::io::Result<InstallOutcome<'a>> {
-    let plist = files.plist.clone();
+    tell: &dyn Fn(InstallNotice),
+) -> std::io::Result<()> {
     install_with(
         reinstall,
         tell,
         || {
-            // Once more: a bridge that launchd would not stop never ends by itself, and the install waits for its end.
+            // Once more: the record takes whoever is in the state folder after this for another bridge.
             ensure_stopped()?;
-            Ok(match record_for_the_service(own)? {
-                RecordOutcome::Recorded => None,
-                RecordOutcome::ABridgeRuns(folder) => Some(Box::new(move || wait_for_the_end_in(&folder))),
-            })
+            record_for_the_service(own)
         },
-        hold_start_type,
-        move || load(&plist),
+        || load(&files.plist),
         || uninstall_files(installed),
         || register(files, target),
     )
 }
 
-/// Returns once the bridge that is in the way of an install has ended.
-type UntilEnded<'a> = Box<dyn FnOnce() -> std::io::Result<()> + 'a>;
-
-/// The order of an install, with its steps injected.
+/// The order of an install, with its steps injected. The caller holds [`hold_start_type`].
 ///
 /// `record` records the install as a command of this boot, or the service that `register` has launchd start would apply
-/// the startup choice over it. It can fail, and it returns a wait while a bridge runs in the state folder. So it comes
-/// before the installed bridge's files are replaced: an install that is ended in the wait leaves a service that starts with
-/// the computer, and one whose record or wait fails has `put_back` start it at once. The wait is made without the lock that
-/// the caller holds, so a `put_back` after it takes that again with `hold`.
-fn install_with<'a, Hold>(
+/// the startup choice over it. It fails while another bridge runs in the state folder. So it comes before the installed
+/// bridge's files are replaced, and where it fails `put_back` starts that bridge again.
+fn install_with(
     reinstall: bool,
-    tell: &'a dyn Fn(InstallNotice),
-    record: impl FnOnce() -> std::io::Result<Option<UntilEnded<'a>>>,
-    hold: impl FnOnce() -> std::io::Result<Hold> + 'a,
-    put_back: impl FnOnce() -> std::io::Result<()> + 'a,
+    tell: &dyn Fn(InstallNotice),
+    record: impl FnOnce() -> std::io::Result<()>,
+    put_back: impl FnOnce() -> std::io::Result<()>,
     deregister: impl FnOnce() -> std::io::Result<()>,
     register: impl FnOnce() -> std::io::Result<()>,
-) -> std::io::Result<InstallOutcome<'a>> {
-    let tell_if_failed = move |put_back: std::io::Result<()>| {
-        if let Err(e) = put_back {
-            tell(InstallNotice::NotStartedAgain(e));
-        }
-    };
-    match record() {
-        Ok(None) => {}
-        Ok(Some(until_ended)) => {
-            return Ok(InstallOutcome::ABridgeRuns(Box::new(move || {
-                let ended = until_ended();
-                if ended.is_err() && reinstall {
-                    tell_if_failed(hold().and_then(|_held| put_back()));
-                }
-                ended
-            })))
-        }
-        Err(not_recorded) => {
-            if reinstall {
-                tell_if_failed(put_back());
+) -> std::io::Result<()> {
+    if let Err(not_recorded) = record() {
+        if reinstall {
+            if let Err(e) = put_back() {
+                tell(InstallNotice::NotStartedAgain(e));
             }
-            return Err(not_recorded);
         }
+        return Err(not_recorded);
     }
     if reinstall {
         if let Err(e) = deregister() {
             tell(InstallNotice::NotDeregistered(e.into()));
         }
     }
-    register()?;
-    Ok(InstallOutcome::Installed)
+    register()
 }
 
 /// Writes `files`, then has launchd load the job, which starts it.
@@ -785,30 +757,6 @@ pub fn is_running() -> std::io::Result<bool> {
     app_processes::helper_runs()
 }
 
-/// The watch for a request on a new connection to `socket`, if that is the one launchd holds for the service.
-pub fn unserved(socket: &Path) -> Option<Unserved> {
-    let is_the_services = socket == hole_common::protocol::default_bridge_socket_path();
-    is_the_services.then(|| Box::pin(no_bridge_serves(InstalledBridge)) as Unserved)
-}
-
-/// The bridge that launchd runs.
-pub(crate) struct InstalledBridge;
-
-impl Bridges for InstalledBridge {
-    type Id = cosca::identity::ProcessId;
-    type End = Pin<Box<dyn Future<Output = std::io::Result<()>> + Send>>;
-
-    async fn running(&mut self) -> std::io::Result<Option<(Self::Id, Self::End)>> {
-        let found = tokio::task::spawn_blocking(app_processes::running_helper).await??;
-        Ok(found.map(|bridge| {
-            let bridge = cosca::tokio::Process::from(bridge);
-            let id = bridge.id();
-            let end = async move { bridge.wait().await.map_err(std::io::Error::other) };
-            (id, Box::pin(end) as Self::End)
-        }))
-    }
-}
-
 /// Whether launchd has the bridge's job, and so starts a bridge on a connect. It does not say that one runs.
 pub fn is_loaded() -> std::io::Result<bool> {
     loaded_verdict(probe_registration())
@@ -832,6 +780,9 @@ fn loaded_verdict(registration: Registration) -> std::io::Result<bool> {
 ///
 /// `plugins` are the plugin binaries `hole` carries; the service makes [`PLUGIN_DIR`] hold exactly those before it
 /// serves anything. `folders` is what is known of the service's own folders by now.
+///
+/// launchd's socket is taken first of all: a start that then fails has to end the requests that wait in it. No child may
+/// inherit it either, and the bridge starts some below.
 pub fn run(
     socket_path: &std::path::Path,
     state_dir: &std::path::Path,
@@ -841,11 +792,35 @@ pub fn run(
     plugins: &'static [EmbeddedPlugin],
     folders: OuterFolders,
 ) -> Result<ServiceEnd, Box<dyn std::error::Error>> {
+    let clients = WaitingClients::of(launchd_socket::activated_socket()?);
+    run_for(
+        clients,
+        socket_path,
+        state_dir,
+        log_dir,
+        version,
+        own_group,
+        plugins,
+        folders,
+    )
+}
+
+/// [`run`] with launchd's socket taken. Every way out of here before the bridge serves drops `clients`, which closes the
+/// connections that wait: each `?`, and a panic.
+#[allow(clippy::too_many_arguments)] // `run`'s own, and the socket.
+fn run_for(
+    clients: WaitingClients,
+    socket_path: &Path,
+    state_dir: &Path,
+    log_dir: &Path,
+    version: &str,
+    own_group: crate::own_group::OwnGroup,
+    plugins: &'static [EmbeddedPlugin],
+    folders: OuterFolders,
+) -> Result<ServiceEnd, Box<dyn std::error::Error>> {
     let folders = folders.root_usable()?;
     let rt = crate::boot::runtime()?;
     rt.block_on(async {
-        // First: no child may inherit the socket, and the bridge starts some below.
-        let activated = launchd_socket::activated_listener()?;
         // The repair of this start writes it; the plugin source reads it.
         let verdict = RepairVerdict::default();
         let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(
@@ -877,7 +852,7 @@ pub fn run(
         // Recovery that runs external commands is offloaded via
         // spawn_blocking so a hung command cannot wedge the runtime while the IPC
         // socket is bound but not yet serving.
-        let (listener, supervision) = launchd_socket::listener_at(activated, socket_path)?;
+        let (listener, supervision) = clients.listener_at(socket_path)?;
         info!(?supervision, "the service listens");
         let server = crate::ipc::IpcServer::of_the_service(
             listener,
@@ -956,7 +931,10 @@ pub fn run(
         // here would skip the pm.stop_with() teardown below and leak routes/DNS.
         // `shutdown_signal()` handles SIGINT *and* SIGTERM (foreground.rs).
         let lifecycle = server.lifecycle.clone();
-        let serve = crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {});
+        let serve = async {
+            clients.served();
+            crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {}).await
+        };
         let end = crate::boot::recover_then_reconcile(&proxy_shutdown, &lifecycle, left_plugins, serve).await;
         crate::status_publisher::end(status).await;
         // The lock last: the proxy manager uses files in the state folder.
