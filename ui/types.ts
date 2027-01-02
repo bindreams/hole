@@ -156,20 +156,32 @@ export type ConnectionState =
   | "connected"
   | "disconnecting"
   | "connect_failed"
-  | "disconnect_failed";
+  | "disconnect_failed"
+  /// The bridge has fallen silent, and last told of a connection, or of one that it was making or ending.
+  | "silent"
+  /// The app has started, and nothing is known of the bridge yet.
+  | "checking";
 
 /// What the app says of the connection. Mirrors the JSON of `ProxySnapshot` in `crates/hole/src/state.rs`.
-export interface Snapshot {
+export type Snapshot = SnapshotOfAnyState & NamedState;
+
+/// The state, and the text that names a bridge that did not answer: `null` when it answered.
+export type NamedState =
+  | { state: Unheard; bridge_notice: string }
+  | { state: Exclude<ConnectionState, Unheard>; bridge_notice: string | null };
+
+/// The states that only a bridge that did not answer has.
+type Unheard = "silent" | "checking";
+
+interface SnapshotOfAnyState {
   /// Grows with each change.
   seq: number;
-  state: ConnectionState;
-  /// Names a bridge that did not answer; `null` when it answered.
-  bridge_notice: string | null;
   /// Why no connection runs, if nobody asked for that. Kept until the next connection.
   breakdown: Breakdown | null;
-  /// Whether Hole blocks the network. A block that could not be ruled out
-  /// counts.
-  block_in_force: boolean;
+  /// Whether a Disconnect lifts a block that the bridge told of. A block that the bridge could not rule out counts.
+  disconnect_lifts_block: boolean;
+  /// Whether a connection may still run while the state shows none.
+  may_still_run: boolean;
 }
 
 export interface Breakdown {
@@ -180,7 +192,9 @@ export interface Breakdown {
 }
 
 /// The answer of `get_proxy_status`.
-export interface ProxyStatus extends Snapshot {
+export type ProxyStatus = Snapshot & StatusDetails;
+
+interface StatusDetails {
   uptime_secs: number;
   /// Filter rules the bridge rejected and is NOT enforcing. `null` when the
   /// bridge could not vouch this poll (a non-Status arm); the UI keeps the

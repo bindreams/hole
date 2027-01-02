@@ -128,8 +128,7 @@ function choose(n: number, field: string, value: string) {
 }
 /** Polls the bridge's status, as the dashboard does every 5 s. */
 async function pollStatus() {
-  const [poll] = vi.mocked(setInterval).mock.calls.find(([f]) => (f as () => void).name === "pollProxyStatus")!;
-  (poll as () => void)();
+  for (const [poll] of vi.mocked(setInterval).mock.calls) (poll as () => void)();
   await settled();
 }
 /** The status of a running bridge that dropped `invalid`. */
@@ -173,13 +172,22 @@ beforeEach(() => {
     set_theme: () => KEPT,
     get_autostart: () => false,
     evaluate_filter: () => ({ action: "proxy", rule_index: null, matched_address: null }),
+    get_snapshot: () => ({
+      state: "stopped",
+      seq: 0,
+      breakdown: null,
+      bridge_notice: null,
+      disconnect_lifts_block: false,
+      may_still_run: false,
+    }),
     get_proxy_status: () => ({
       state: "stopped",
       seq: 0,
       uptime_secs: 0,
       breakdown: null,
       bridge_notice: null,
-      block_in_force: false,
+      disconnect_lifts_block: false,
+      may_still_run: false,
       invalid_filters: [],
       udp_proxy_available: null,
       ipv6_bypass_available: null,
@@ -352,7 +360,14 @@ describe("what a control shows", () => {
     };
     answers.start_proxy = () => {
       order.push("start_proxy");
-      return { seq: 1, state: "connecting", bridge_notice: null, breakdown: null, block_in_force: false };
+      return {
+        seq: 1,
+        state: "connecting",
+        bridge_notice: null,
+        breakdown: null,
+        disconnect_lifts_block: false,
+        may_still_run: false,
+      };
     };
     cards()[1].click();
     el("power-btn").click();
@@ -640,7 +655,8 @@ describe("without settings", () => {
         state: "stopped",
         breakdown: null,
         bridge_notice: "No access to the bridge",
-        block_in_force: false,
+        disconnect_lifts_block: false,
+        may_still_run: false,
       },
     });
     await settled();

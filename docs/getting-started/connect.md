@@ -105,10 +105,24 @@ prompt for it is open. If you had already confirmed the prompt, choose **Disconn
 **Disconnect** to end it, before or after it is up.
 
 The status, also shown when you point at the icon, is **Connecting...**, **Connected**, **Disconnecting...**,
-**Disconnected** or **Blocked — connect failed** while Hole can reach its {term}`bridge`. When it cannot, the status says why: **Bridge not installed**, **Bridge stopped**, **Bridge disabled**,
-**Bridge needs repair**, **Bridge being changed**, **Bridge not responding**, or **No access to the bridge** when your
+**Disconnected** or **Blocked — connect failed** while Hole can reach its {term}`bridge`. Right after the app has started, and right
+after the bridge is back, it can be **Checking status...**. A connection that Hole was told of or asked for may still be running then, so the
+menu offers **Disconnect** beside **Connect**. When Hole cannot reach the bridge, the status says why: **Bridge not installed**,
+**Bridge stopped**, **Bridge disabled**, **Bridge needs repair**, **Bridge being changed**, **Bridge not responding**, or **No access to the bridge** when your
 account is not allowed to use it. **Connect** then offers what Hole can do about it: install, repair or enable the
 bridge, or give your account access; each needs an administrator.
+
+**Bridge not responding** also appears, in the menu and on the dashboard, when the bridge has left a request unanswered for
+10 seconds. It goes away with the bridge's next answer. Until then the menu offers what fits the bridge's last answer:
+**Disconnect** if it was connected or connecting, and both **Connect** and **Disconnect** if it was disconnecting.
+
+While the bridge does not answer, and from a connect until the bridge has reported again, Hole cannot know whether the network is blocked, so the menu offers **Unblock Network**
+unless the bridge has told that Lockdown is off and has told of no block. The menu also offers it while the bridge has not yet answered a click that turns **Lockdown** on. A request that never reached the bridge changes nothing of this. If the bridge has not answered since the app
+started, or did not say whether it turned Lockdown on or off, the menu shows **Lockdown: Unknown**, which cannot be clicked. A stopped or disabled bridge cannot lift a block,
+and a message then names the steps that lift the block, ending with commands to run as an administrator. After you have run them, the item stays until
+the bridge answers again. If the bridge has not answered since the app started and the status is **No access to the
+bridge** or **Bridge not installed**, the item is not there: choose **Connect**, or use the commands. They are in
+[Restoring internet access](troubleshooting.md#restoring-internet-access).
 
 **Lockdown** is the {term}`kill switch`. Click it to turn it on or off; it is off by default. The
 [settings page](settings.md#the-tray-menu) explains the menu item and how to lift a block.

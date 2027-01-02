@@ -51,6 +51,17 @@ impl CoverPresence {
         !matches!(self, CoverPresence::Absent)
     }
 
+    /// What holds of this reading once a block may have come since.
+    pub fn once_one_may_have_come(self) -> Self {
+        match self {
+            CoverPresence::Live => CoverPresence::Live,
+            CoverPresence::Recorded => CoverPresence::Recorded,
+            CoverPresence::Absent => CoverPresence::Indeterminate,
+            CoverPresence::Indeterminate => CoverPresence::Indeterminate,
+            CoverPresence::Unreachable => CoverPresence::Unreachable,
+        }
+    }
+
     /// What a confirmed Disconnect leaves of this reading, until the next Status. The success proves that every block
     /// the bridge could see is gone, not that it could see them all.
     pub fn after_disconnect(self) -> Self {
@@ -407,6 +418,19 @@ pub enum Leftover {
     Cover,
     /// The block could not be lifted for certain, and whether one is in force could not be found out.
     CoverUnknown,
+}
+
+impl Leftover {
+    /// Whether the network may still be blocked.
+    pub fn may_block(self) -> bool {
+        match self {
+            Self::Target => false,
+            Self::Routes => false,
+            Self::RoutesUnknown => false,
+            Self::Cover => true,
+            Self::CoverUnknown => true,
+        }
+    }
 }
 
 /// Why a `POST /v1/stop` did not undo everything (the 500 body).
