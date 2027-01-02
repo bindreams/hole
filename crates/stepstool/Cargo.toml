@@ -19,7 +19,7 @@ thiserror = "2"
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_System_Threading", # OpenProcessToken/GetCurrentProcess
