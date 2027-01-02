@@ -200,6 +200,7 @@ impl End {
             Outcome::StopFailed => only(&[Stop], Self::Unclear),
             Outcome::StartCancelled => only(&[Start], Self::Stopped),
             Outcome::StartReconnecting => only(&[Start], Self::TriedAgain),
+            Outcome::StartTriedAgain => only(&[Start], Self::TriedAgain),
             Outcome::StartNetworkBlocked => only(&[Start], Self::Stopped),
             Outcome::StartExiting => only(&[Start], Self::Stopped),
             Outcome::StartNoServerSelected => only(&[Start], Self::Stopped),

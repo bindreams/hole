@@ -34,15 +34,16 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
+use futures_util::FutureExt;
 use hole_common::attempt_id::AttemptId;
 use hole_common::config::{DnsConfig, ServerEntry, ValidationState};
 use hole_common::edition::Edition;
 use hole_common::protocol::{
-    DiagnosticsResponse, EmptyResponse, ErrorResponse, FolderRepair, Hello, Leftover, LockdownRequest, MetricsResponse,
-    Refused, ServerTestOutcome, SessionSource, StartError, StatusResponse, StopError, StopRequest, TestServerResponse,
-    TestTarget, UnblockRequest, UpdateApplyRequest, VersionResponse, ROUTE_ATTACH, ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN,
-    ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER,
-    ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION, SUPERSEDED_HEADER,
+    ConnectionState, DiagnosticsResponse, EmptyResponse, ErrorResponse, FailedStart, FolderRepair, Hello, Leftover,
+    LockdownRequest, MetricsResponse, Refused, ServerTestOutcome, SessionSource, StartError, StatusResponse, StopError,
+    StopRequest, TestServerResponse, TestTarget, UnblockRequest, UpdateApplyRequest, VersionResponse, ROUTE_ATTACH,
+    ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS,
+    ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION, SUPERSEDED_HEADER,
 };
 use hole_common::settings::{LiveEffect, SettingsChange, SettingsView};
 use hole_common::update_asset::{PlatformKind, UpdateAsset};
@@ -51,6 +52,7 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use std::collections::HashSet;
 use std::convert::Infallible;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -803,11 +805,20 @@ fn redact_outgoing(error: StartError) -> StartError {
 }
 
 /// Error side of `handle_start`: a control-plane 409 carries a generic
-/// `ErrorResponse`; an actual start failure (500) carries the typed `StartError`.
+/// `ErrorResponse`; an actual start failure (500) carries the typed `FailedStart`.
 #[derive(Debug)]
 enum StartHandlerError {
     Concurrent,
-    Failed(StartError),
+    Failed(FailedStart),
+}
+
+/// The answer of a start that made no connection for `error`, or could not record it. Call it with the proxy taken, if the
+/// start took it: whether the connection is tried again is then the doing of this start.
+fn failed_start(connection: &Connection, error: StartError) -> FailedStart {
+    FailedStart {
+        error,
+        tried_again: connection.report().state == ConnectionState::Reconnecting,
+    }
 }
 
 impl IntoResponse for StartHandlerError {
@@ -843,7 +854,7 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     let token = state
         .lifecycle
         .admit_start()
-        .map_err(|refused| StartHandlerError::Failed(refused.into()))?;
+        .map_err(|refused| StartHandlerError::Failed(failed_start(&state.connection, refused.into())))?;
     // Read before the start begins: an Unblock that commits after this read keeps the start from recording its
     // connection.
     let unblock_snapshot = state.unblock_generation.load(std::sync::atomic::Ordering::SeqCst);
@@ -851,7 +862,8 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
         let mut cs = state.withdrawable.lock().expect("withdrawable poisoned");
         if cs.take_withdrawn(attempt_id.as_ref()) {
             info!("start request refused: a disconnect or an unblock that names it came first");
-            return Err(StartHandlerError::Failed(StartError::Cancelled));
+            let refused = failed_start(&state.connection, StartError::Cancelled);
+            return Err(StartHandlerError::Failed(refused));
         }
         // Single-occupancy: overwriting the slot would orphan the in-flight
         // start from a later Disconnect or Unblock.
@@ -876,51 +888,55 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     // explicit Stop landing between this attempt's start and its own
     // persist cannot be silently reverted back to `Connected` by this
     // handler's unconditional overwrite.
+    let connection = state.connection.clone();
     let start = state.proxy.run_command(command, {
         #[cfg(test)]
         let state = Arc::clone(&state);
         move |mut pm| async move {
             let _in_flight = in_flight;
-            let result = pm.start_cancellable(&source, coverage, token.clone()).await;
-            // Logged here, since the client may be gone.
-            if let Err(e) = &result {
-                // AlreadyRunning is success-equivalent GUI-side; Cancelled is user-asked; the tries log their own failures.
-                if !matches!(
-                    e,
-                    ProxyError::Cancelled | ProxyError::AlreadyRunning | ProxyError::Reconnecting
-                ) {
-                    error!(error = e as &dyn std::error::Error, "proxy start failed");
+            let start = async {
+                let result = pm.start_cancellable(&source, coverage, token.clone()).await;
+                // Logged here, since the client may be gone.
+                if let Err(e) = &result {
+                    // AlreadyRunning is success-equivalent GUI-side; Cancelled is user-asked; the tries log their own failures.
+                    if !matches!(
+                        e,
+                        ProxyError::Cancelled | ProxyError::AlreadyRunning | ProxyError::Reconnecting
+                    ) {
+                        error!(error = e as &dyn std::error::Error, "proxy start failed");
+                    }
                 }
-            }
-            if matches!(result, Err(ProxyError::Reconnecting)) && !token.is_cancelled() {
-                pm.save_later_success(unblock_snapshot);
-            }
-            let connected = match &result {
-                // The session is not of this start, which the user has taken back.
-                Err(ProxyError::AlreadyRunning) if token.is_cancelled() => None,
-                // A panic is logged, and the client is told that the start did not finish.
-                Ok(()) | Err(ProxyError::AlreadyRunning) => Some(pm.session_source().expect("a session runs").clone()),
-                Err(_) => None,
-            };
-            let recorded = match connected {
-                Some(source) => {
+                if matches!(result, Err(ProxyError::Reconnecting)) && !token.is_cancelled() {
+                    pm.save_later_success(unblock_snapshot);
+                }
+                let connected = match &result {
+                    // The session is not of this start, which the user has taken back.
+                    Err(ProxyError::AlreadyRunning) if token.is_cancelled() => None,
+                    Ok(()) | Err(ProxyError::AlreadyRunning) => {
+                        Some(pm.session_source().expect("a session runs").clone())
+                    }
+                    Err(_) => None,
+                };
+                if let Some(source) = connected {
                     #[cfg(test)]
                     state.pass_persist_gate().await;
-                    pm.persist_after_start(source, unblock_snapshot).await
+                    pm.persist_after_start(source, unblock_snapshot)
+                        .await
+                        .map_err(|TargetNotRecorded| StartError::TargetNotRecorded)?;
                 }
-                None => Ok(()),
+                result.map_err(|e| redact_outgoing((&e).into()))
             };
-            match recorded {
-                Ok(()) => result.map(|()| Ok(())),
-                Err(not_recorded) => Ok(Err(not_recorded)),
-            }
+            let ended = AssertUnwindSafe(start).catch_unwind().await.unwrap_or_else(|_panic| {
+                error!("{START_PANICKED}: it panicked");
+                let message = START_PANICKED.to_owned();
+                Err(StartError::Failed { message })
+            });
+            ended.map_err(|error| failed_start(&connection, error))
         }
     });
-    match answer_or(start, START_PANICKED).await {
-        Ok(Ok(Ok(()))) => Ok(Json(EmptyResponse {})),
-        Ok(Ok(Err(TargetNotRecorded))) => Err(StartHandlerError::Failed(StartError::TargetNotRecorded)),
-        Ok(Err(e)) => Err(StartHandlerError::Failed(redact_outgoing((&e).into()))),
-        Err(message) => Err(StartHandlerError::Failed(StartError::Failed { message })),
+    match start.await.expect("it catches the panic of the start") {
+        Ok(()) => Ok(Json(EmptyResponse {})),
+        Err(failed) => Err(StartHandlerError::Failed(failed)),
     }
 }
 

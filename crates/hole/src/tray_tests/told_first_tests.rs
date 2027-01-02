@@ -30,7 +30,7 @@ async fn bridge(name: &str, left: Leftover) -> Bridge {
         .route(ROUTE_STATUS, get(status))
         .route(
             ROUTE_START,
-            post(|| async { (FAILED, Json(StartError::NoServerSelected)) }),
+            post(|| async { (FAILED, Json(StartError::NoServerSelected.not_tried_again())) }),
         )
         .route(ROUTE_STOP, post(stop))
         .route(ROUTE_LOCKDOWN, post(lockdown));

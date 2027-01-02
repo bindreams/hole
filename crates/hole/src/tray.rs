@@ -150,7 +150,7 @@ pub(crate) fn outcome_for_start_response(
     match result {
         Ok(BridgeResponse::Ack) => StartDecision::Outcome(ToggleOutcome::Running),
         Ok(BridgeResponse::StartFailed(e)) => {
-            outcome_for_start_error(e).map_or_else(StartDecision::Fail, StartDecision::Outcome)
+            outcome_for_start_error(&e.error).map_or_else(StartDecision::Fail, StartDecision::Outcome)
         }
         // An unexpected variant on the Start path is a same-build contract breach —
         // warn and fail gracefully (no panic), never silently treat it as success.
@@ -851,7 +851,7 @@ fn settle_elevated_start(
 ) -> ToggleResult {
     let outcome = match &reply {
         StartReply::Started => Ok(ToggleOutcome::Running),
-        StartReply::Error(error) => outcome_for_start_error(error),
+        StartReply::Error(failed) => outcome_for_start_error(&failed.error),
         StartReply::Concurrent => Err(CONCURRENT_START_MESSAGE.into()),
     };
     link.start_answered_to_elevated_run(began, asked, &reply.into_answer());

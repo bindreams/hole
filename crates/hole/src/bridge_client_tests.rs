@@ -1,11 +1,11 @@
 use super::*;
 use crate::state::state_tests::test_socket_path;
 use axum::Json;
-use hole_common::protocol::ConnectionState;
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, CoverPresence, DiagnosticsResponse, EmptyResponse, MetricsResponse, SessionSource,
     StatusResponse,
 };
+use hole_common::protocol::{ConnectionState, FailedStart};
 use hole_common::update_asset::PlatformKind;
 use hyper::body::Incoming;
 
@@ -460,8 +460,6 @@ fn lockdown_on_that_the_bridge_refuses_after_an_unblock_is_withdrawn() {
 
 /// Spawn a mock bridge that returns a 500 typed `StartError` for POST /start.
 async fn spawn_error_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<()> {
-    use hole_common::protocol::StartError;
-
     let listener = hole_bridge::socket::LocalListener::bind(path).unwrap();
 
     let router = axum::Router::new()
@@ -491,9 +489,12 @@ async fn spawn_error_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<(
             axum::routing::post(|| async {
                 (
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(StartError::Failed {
-                        message: "mock start failure".to_string(),
-                    }),
+                    Json(
+                        StartError::Failed {
+                            message: "mock start failure".to_string(),
+                        }
+                        .not_tried_again(),
+                    ),
                 )
             }),
         )
@@ -562,7 +563,10 @@ fn start_500_maps_to_typed_start_failed() {
             .await
             .unwrap();
         match resp {
-            BridgeResponse::StartFailed(hole_common::protocol::StartError::Failed { message }) => {
+            BridgeResponse::StartFailed(FailedStart {
+                error: StartError::Failed { message },
+                ..
+            }) => {
                 assert!(
                     message.contains("mock start failure"),
                     "expected error message, got: {message}"
@@ -1261,13 +1265,16 @@ fn start_500_typed_body_parses() {
         let r = start_raw(
             &test_socket_path("s500t"),
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            r#"{"kind":"network_blocked"}"#,
+            r#"{"kind":"network_blocked","tried_again":true}"#,
         )
         .await
         .unwrap();
         assert_eq!(
             r,
-            BridgeResponse::StartFailed(hole_common::protocol::StartError::NetworkBlocked)
+            BridgeResponse::StartFailed(FailedStart {
+                error: StartError::NetworkBlocked,
+                tried_again: true
+            })
         );
     });
 }
@@ -1284,9 +1291,12 @@ fn start_500_unparseable_body_falls_back() {
         .unwrap();
         assert_eq!(
             r,
-            BridgeResponse::StartFailed(hole_common::protocol::StartError::Failed {
-                message: "unknown error".into()
-            })
+            BridgeResponse::StartFailed(
+                StartError::Failed {
+                    message: "unknown error".into()
+                }
+                .not_tried_again()
+            )
         );
     });
 }
@@ -1303,9 +1313,12 @@ fn start_500_oversized_body_is_read_failure() {
         .unwrap();
         assert_eq!(
             r,
-            BridgeResponse::StartFailed(hole_common::protocol::StartError::Failed {
-                message: "failed to read error response".into()
-            })
+            BridgeResponse::StartFailed(
+                StartError::Failed {
+                    message: "failed to read error response".into()
+                }
+                .not_tried_again()
+            )
         );
     });
 }

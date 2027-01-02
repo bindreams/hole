@@ -140,7 +140,7 @@ const UNRECORDED: &str = "Hole could not record this connection. After a restart
 #[skuld::test]
 fn start_response_outcomes() {
     use StartDecision::*;
-    let sf = |e: StartError| outcome_for_start_response(&Ok(BridgeResponse::StartFailed(e)));
+    let sf = |e: StartError| outcome_for_start_response(&Ok(BridgeResponse::StartFailed(e.not_tried_again())));
     assert!(matches!(
         outcome_for_start_response(&Ok(BridgeResponse::Ack)),
         Outcome(ToggleOutcome::Running)
@@ -184,7 +184,8 @@ fn start_response_outcomes() {
 #[skuld::test]
 fn network_blocked_renders_clean_toast() {
     use StartDecision::*;
-    let Fail(toast) = outcome_for_start_response(&Ok(BridgeResponse::StartFailed(StartError::NetworkBlocked))) else {
+    let blocked = BridgeResponse::StartFailed(StartError::NetworkBlocked.not_tried_again());
+    let Fail(toast) = outcome_for_start_response(&Ok(blocked)) else {
         panic!("expected StartDecision::Fail with the clean message");
     };
     assert_eq!(
@@ -275,7 +276,7 @@ fn an_elevated_connect_that_was_not_recorded_is_running() {
 
     let asked = link.asks().ask(crate::asked::Ask::Connect);
 
-    let reply = StartReply::Error(StartError::TargetNotRecorded);
+    let reply = StartReply::Error(StartError::TargetNotRecorded.not_tried_again());
     let outcome = settle_elevated_start(&link, link.begin_elevated_run(), &asked, reply, &|| {});
 
     assert_eq!(outcome, Ok(ToggleOutcome::Unrecorded(UNRECORDED.into())));
@@ -346,7 +347,12 @@ async fn a_failed_connect_is_not_shown_over_an_unblock_after_it() {
     let bridge = axum::Router::new()
         .route(
             ROUTE_START,
-            post(|| async { (StatusCode::INTERNAL_SERVER_ERROR, Json(StartError::NoServerSelected)) }),
+            post(|| async {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(StartError::NoServerSelected.not_tried_again()),
+                )
+            }),
         )
         .route(ROUTE_UNBLOCK, post(|| async { Json(EmptyResponse {}) }))
         .route(

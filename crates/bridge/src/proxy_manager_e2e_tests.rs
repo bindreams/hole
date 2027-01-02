@@ -714,7 +714,10 @@ fn lifecycle_start_twice_returns_error(
         assert!(
             matches!(
                 resp2,
-                BridgeResponse::StartFailed(hole_common::protocol::StartError::AlreadyRunning)
+                BridgeResponse::StartFailed(hole_common::protocol::FailedStart {
+                    error: hole_common::protocol::StartError::AlreadyRunning,
+                    ..
+                })
             ),
             "expected StartFailed(AlreadyRunning) on second start, got {resp2:?}"
         );

@@ -3,7 +3,7 @@ use crate::asked::asked_tests::{ask_as, names, taken_back};
 use crate::asked::Ask;
 use crate::bridge_client::ClientError;
 use crate::setup::BridgeInstallStatus;
-use hole_common::protocol::{BridgeResponse, SessionSource, StartError};
+use hole_common::protocol::{BridgeResponse, FailedStart, SessionSource, StartError};
 use hole_common::update_marker::{Marker, MarkerInfo};
 
 /// Why the connection ended, if it ended by itself.
@@ -1553,7 +1553,7 @@ async fn an_exit_takes_back_the_connects_and_keeps_a_lockdown_on() {
                 cancelled.notified().await;
                 (
                     axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(StartError::Cancelled),
+                    Json(StartError::Cancelled.not_tried_again()),
                 )
             }),
         )
@@ -1593,7 +1593,7 @@ async fn an_exit_takes_back_the_connects_and_keeps_a_lockdown_on() {
     assert_eq!(taken_back(link.asks()), ["sent"]);
     let (start, toggle, exit) = tokio::join!(start, toggle, exit);
     assert!(
-        matches!(start, Ok(BridgeResponse::StartFailed(StartError::Cancelled))),
+        matches!(&start, Ok(BridgeResponse::StartFailed(failed)) if failed.error == StartError::Cancelled),
         "{start:?}"
     );
     assert!(matches!(toggle, Ok(BridgeResponse::Ack)), "{toggle:?}");
@@ -2960,7 +2960,10 @@ impl Ending {
             }
             Self::StartFails => {
                 let failed = StartError::Failed { message: "no".into() };
-                (ReqKind::Start, Ok(BridgeResponse::StartFailed(failed)))
+                (
+                    ReqKind::Start,
+                    Ok(BridgeResponse::StartFailed(failed.not_tried_again())),
+                )
             }
             Self::StopSucceeds => (ReqKind::Stop, Ok(BridgeResponse::Ack)),
             Self::StopLeavesSomething => {
@@ -3616,6 +3619,7 @@ pub(crate) enum Outcome {
     StartUpdateUnfinished,
     StartTargetNotRecorded,
     StartFailed,
+    StartTriedAgain,
     StartAlreadyRunning,
     StartReconnecting,
     Metrics,
@@ -3643,7 +3647,7 @@ pub(crate) enum Outcome {
     Withdrawn,
 }
 
-pub(crate) const EVERY_OUTCOME: [Outcome; 42] = {
+pub(crate) const EVERY_OUTCOME: [Outcome; 43] = {
     use Outcome::*;
     [
         Ack,
@@ -3663,6 +3667,7 @@ pub(crate) const EVERY_OUTCOME: [Outcome; 42] = {
         StartUpdateUnfinished,
         StartTargetNotRecorded,
         StartFailed,
+        StartTriedAgain,
         StartAlreadyRunning,
         StartReconnecting,
         Metrics,
@@ -3720,16 +3725,19 @@ impl Outcome {
             Ok(BridgeResponse::Error { .. }) => Self::BridgeError,
             Ok(BridgeResponse::StopFailed(StopError::Incomplete { .. })) => Self::StopIncomplete,
             Ok(BridgeResponse::StopFailed(StopError::Failed { .. })) => Self::StopFailed,
-            Ok(BridgeResponse::StartFailed(StartError::Cancelled)) => Self::StartCancelled,
-            Ok(BridgeResponse::StartFailed(StartError::NetworkBlocked)) => Self::StartNetworkBlocked,
-            Ok(BridgeResponse::StartFailed(StartError::Exiting)) => Self::StartExiting,
-            Ok(BridgeResponse::StartFailed(StartError::NoServerSelected)) => Self::StartNoServerSelected,
-            Ok(BridgeResponse::StartFailed(StartError::SettingsUnreadable)) => Self::StartSettingsUnreadable,
-            Ok(BridgeResponse::StartFailed(StartError::UpdateUnfinished(_))) => Self::StartUpdateUnfinished,
-            Ok(BridgeResponse::StartFailed(StartError::TargetNotRecorded)) => Self::StartTargetNotRecorded,
-            Ok(BridgeResponse::StartFailed(StartError::Failed { .. })) => Self::StartFailed,
-            Ok(BridgeResponse::StartFailed(StartError::AlreadyRunning)) => Self::StartAlreadyRunning,
-            Ok(BridgeResponse::StartFailed(StartError::Reconnecting)) => Self::StartReconnecting,
+            Ok(BridgeResponse::StartFailed(FailedStart { error, tried_again })) => match (error, tried_again) {
+                (StartError::Reconnecting, _) => Self::StartReconnecting,
+                (_, true) => Self::StartTriedAgain,
+                (StartError::Cancelled, false) => Self::StartCancelled,
+                (StartError::NetworkBlocked, false) => Self::StartNetworkBlocked,
+                (StartError::Exiting, false) => Self::StartExiting,
+                (StartError::NoServerSelected, false) => Self::StartNoServerSelected,
+                (StartError::SettingsUnreadable, false) => Self::StartSettingsUnreadable,
+                (StartError::UpdateUnfinished(_), false) => Self::StartUpdateUnfinished,
+                (StartError::TargetNotRecorded, false) => Self::StartTargetNotRecorded,
+                (StartError::Failed { .. }, false) => Self::StartFailed,
+                (StartError::AlreadyRunning, false) => Self::StartAlreadyRunning,
+            },
             Ok(BridgeResponse::Metrics { .. }) => Self::Metrics,
             Ok(BridgeResponse::Diagnostics { .. }) => Self::Diagnostics,
             Ok(BridgeResponse::TestServerResult { .. }) => Self::TestServerResult,
@@ -3771,21 +3779,41 @@ impl Outcome {
                 left: vec![Leftover::Cover],
             })),
             Self::StopFailed => Ok(BridgeResponse::StopFailed(StopError::Failed { message: message() })),
-            Self::StartCancelled => Ok(BridgeResponse::StartFailed(StartError::Cancelled)),
-            Self::StartNetworkBlocked => Ok(BridgeResponse::StartFailed(StartError::NetworkBlocked)),
-            Self::StartExiting => Ok(BridgeResponse::StartFailed(StartError::Exiting)),
-            Self::StartNoServerSelected => Ok(BridgeResponse::StartFailed(StartError::NoServerSelected)),
-            Self::StartSettingsUnreadable => Ok(BridgeResponse::StartFailed(StartError::SettingsUnreadable)),
-            Self::StartUpdateUnfinished => Ok(BridgeResponse::StartFailed(StartError::UpdateUnfinished(
-                hole_common::protocol::UnfinishedUpdate {
+            Self::StartCancelled => Ok(BridgeResponse::StartFailed(StartError::Cancelled.not_tried_again())),
+            Self::StartNetworkBlocked => Ok(BridgeResponse::StartFailed(
+                StartError::NetworkBlocked.not_tried_again(),
+            )),
+            Self::StartExiting => Ok(BridgeResponse::StartFailed(StartError::Exiting.not_tried_again())),
+            Self::StartNoServerSelected => Ok(BridgeResponse::StartFailed(
+                StartError::NoServerSelected.not_tried_again(),
+            )),
+            Self::StartSettingsUnreadable => Ok(BridgeResponse::StartFailed(
+                StartError::SettingsUnreadable.not_tried_again(),
+            )),
+            Self::StartUpdateUnfinished => Ok(BridgeResponse::StartFailed(
+                StartError::UpdateUnfinished(hole_common::protocol::UnfinishedUpdate {
                     file: "bridge-target.json".into(),
                     problem: hole_common::protocol::FileProblem::NotRead,
-                },
-            ))),
-            Self::StartTargetNotRecorded => Ok(BridgeResponse::StartFailed(StartError::TargetNotRecorded)),
-            Self::StartFailed => Ok(BridgeResponse::StartFailed(StartError::Failed { message: message() })),
-            Self::StartAlreadyRunning => Ok(BridgeResponse::StartFailed(StartError::AlreadyRunning)),
-            Self::StartReconnecting => Ok(BridgeResponse::StartFailed(StartError::Reconnecting)),
+                })
+                .not_tried_again(),
+            )),
+            Self::StartTargetNotRecorded => Ok(BridgeResponse::StartFailed(
+                StartError::TargetNotRecorded.not_tried_again(),
+            )),
+            Self::StartFailed => Ok(BridgeResponse::StartFailed(
+                StartError::Failed { message: message() }.not_tried_again(),
+            )),
+            Self::StartAlreadyRunning => Ok(BridgeResponse::StartFailed(
+                StartError::AlreadyRunning.not_tried_again(),
+            )),
+            Self::StartTriedAgain => Ok(BridgeResponse::StartFailed(FailedStart {
+                error: StartError::Failed { message: message() },
+                tried_again: true,
+            })),
+            Self::StartReconnecting => Ok(BridgeResponse::StartFailed(FailedStart {
+                error: StartError::Reconnecting,
+                tried_again: true,
+            })),
             Self::Metrics => Ok(BridgeResponse::Metrics {
                 bytes_in: 0,
                 bytes_out: 0,
@@ -3917,6 +3945,7 @@ fn seen_after(outcome: Outcome) -> ([Seen; 4], [Seen; 4]) {
         Outcome::StartTargetNotRecorded => same([X, T, X, N]),
         Outcome::StartFailed => same([X, F, X, N]),
         Outcome::StartAlreadyRunning => same([X, T, X, N]),
+        Outcome::StartTriedAgain => same([X, In(ConnectionState::Reconnecting), X, N]),
         Outcome::StartReconnecting => same([X, In(ConnectionState::Reconnecting), X, N]),
         Outcome::Metrics => same([X, X, X, N]),
         Outcome::Diagnostics => same([X, X, X, N]),

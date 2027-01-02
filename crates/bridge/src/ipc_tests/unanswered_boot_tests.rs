@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use super::boot_connect_tests::{held_proxy, one_thread, Booted, Starting};
+use super::boot_connect_tests::{held_proxy, one_thread, panics_once, Booted, Starting};
 use super::reconnect_tests::{let_starts_work, set_network, Tries};
 use super::settings_connect_tests::one_server;
 use super::system_startup_tests::settled;
@@ -141,6 +141,50 @@ fn an_answer_during_a_try_is_followed_after_it() {
         assert_eq!(
             (booted.state(), booted.target()),
             (ConnectionState::Stopped, Target::Off)
+        );
+        booted.stop().await;
+    });
+}
+
+async fn failing_connect(client: &mut TestClient) -> (StartError, bool) {
+    let answer = post_start_from(client, &SessionSource::Settings, "A").await;
+    let FailedStart { error, tried_again } = failed_start_body(answer).await;
+    (error, tried_again)
+}
+
+#[skuld::test]
+fn the_answer_to_a_connect_that_fails_says_whether_the_bridge_tries_again() {
+    one_thread().block_on(async {
+        let (proxy, _tries) = Tries::of_a_failing_proxy();
+        let (booted, _side, mut client) = waiting(proxy, AlwaysConnect, []).await;
+
+        let (error, tried_again) = failing_connect(&mut client).await;
+        assert!(matches!(error, StartError::Failed { .. }), "{error:?}");
+        assert!(tried_again, "a connection on record");
+        assert_eq!(failing_connect(&mut client).await, (StartError::Reconnecting, true));
+
+        // The Exit can fail, and then the tries go on.
+        booted.lifecycle.begin_exit(|| false).unwrap().end().await;
+        assert_eq!(failing_connect(&mut client).await, (StartError::Exiting, true));
+        booted.lifecycle.abort_exit();
+
+        assert_eq!(consume(post_stop(&mut client).await).await, 200);
+        let (error, tried_again) = failing_connect(&mut client).await;
+        assert!(matches!(error, StartError::Failed { .. }), "{error:?}");
+        assert!(!tried_again, "a first connect");
+        booted.stop().await;
+    });
+}
+
+#[skuld::test]
+fn the_answer_to_a_connect_that_panics_says_that_the_bridge_tries_again() {
+    one_thread().block_on(async {
+        let (proxy, _tries) = Tries::of_a_failing_proxy();
+        let (booted, _side, mut client) = waiting(panics_once(proxy), AlwaysConnect, []).await;
+        let message = "the start did not finish".into();
+        assert_eq!(
+            failing_connect(&mut client).await,
+            (StartError::Failed { message }, true)
         );
         booted.stop().await;
     });

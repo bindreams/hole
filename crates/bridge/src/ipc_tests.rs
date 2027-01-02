@@ -3053,7 +3053,11 @@ async fn a_failed_start_logs_the_cause_the_toast_points_at() {
         .await
     };
 
-    let Err(super::StartHandlerError::Failed(StartError::Failed { message })) = result else {
+    let Err(super::StartHandlerError::Failed(FailedStart {
+        error: StartError::Failed { message },
+        ..
+    })) = result
+    else {
         panic!("expected a generic start failure");
     };
     assert_eq!(
@@ -3151,7 +3155,8 @@ async fn a_failed_start_logs_the_cause() {
         StartError::Failed {
             message: "gateway detection failed: Could not read the system routing table. See bridge.log for details."
                 .to_owned()
-        },
+        }
+        .not_tried_again(),
         "the toast text must stay the fixed sentence"
     );
     let log = writer.snapshot();
@@ -3221,7 +3226,7 @@ async fn a_cancelled_start_is_not_logged_as_a_failure() {
     let Err(StartHandlerError::Failed(error)) = result else {
         panic!("the start was not cancelled");
     };
-    assert_eq!(error, StartError::Cancelled);
+    assert_eq!(error, StartError::Cancelled.not_tried_again());
     let log = writer.snapshot();
     assert!(!log.contains("ERROR"), "{log}");
 }
@@ -3356,8 +3361,13 @@ async fn a_failed_unblock_release_logs_the_cause() {
 
 // Concurrent starts ===================================================================================================
 
-/// Parse the typed `StartError` from a Start-route 500 body.
+/// The error in a Start-route 500 body.
 async fn start_error_body(resp: http::Response<hyper::body::Incoming>) -> StartError {
+    failed_start_body(resp).await.error
+}
+
+/// Parse the typed [`FailedStart`] from a Start-route 500 body.
+async fn failed_start_body(resp: http::Response<hyper::body::Incoming>) -> FailedStart {
     assert_eq!(resp.status(), 500, "expected 500 for a failed start");
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     serde_json::from_slice(&body).unwrap()
@@ -4356,7 +4366,7 @@ async fn a_start_that_waits_for_the_proxy_is_cancelled_by_an_exit() {
     let Err(super::StartHandlerError::Failed(error)) = start.await else {
         panic!("the start outlived the Exit");
     };
-    assert_eq!(error, StartError::Cancelled);
+    assert_eq!(error, StartError::Cancelled.not_tried_again());
     assert_eq!(proxy.lock().await.state(), ProxyState::Stopped);
 }
 
@@ -4400,7 +4410,7 @@ async fn a_disconnect_ends_a_running_start_in_order() {
     let Err(super::StartHandlerError::Failed(error)) = start.await.unwrap() else {
         panic!("the start outlived the Disconnect");
     };
-    assert_eq!(error, StartError::Cancelled);
+    assert_eq!(error, StartError::Cancelled.not_tried_again());
     let state_dir = state.routing.state_dir().to_path_buf();
     assert_eq!(target::load(&state_dir), Target::Off);
     assert_eq!(proxy.lock().await.state(), ProxyState::Stopped);

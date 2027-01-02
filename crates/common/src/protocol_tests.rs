@@ -215,8 +215,37 @@ fn start_error_round_trips() {
 }
 
 #[skuld::test]
+fn a_failed_start_is_its_error_and_whether_it_is_tried_again() {
+    let message = "boom".into();
+    for (error, tried_again, json) in [
+        (
+            StartError::NetworkBlocked,
+            false,
+            r#"{"kind":"network_blocked","tried_again":false}"#,
+        ),
+        (
+            StartError::Failed { message },
+            true,
+            r#"{"kind":"failed","message":"boom","tried_again":true}"#,
+        ),
+        (
+            StartError::UpdateUnfinished(UnfinishedUpdate {
+                file: "bridge-target.json".into(),
+                problem: FileProblem::NotRead,
+            }),
+            false,
+            r#"{"kind":"update_unfinished","file":"bridge-target.json","problem":"not_read","tried_again":false}"#,
+        ),
+    ] {
+        let failed = FailedStart { error, tried_again };
+        assert_eq!(serde_json::to_string(&failed).unwrap(), json);
+        assert_eq!(serde_json::from_str::<FailedStart>(json).unwrap(), failed);
+    }
+}
+
+#[skuld::test]
 fn bridge_response_start_failed_round_trips() {
-    let resp = BridgeResponse::StartFailed(StartError::NetworkBlocked);
+    let resp = BridgeResponse::StartFailed(StartError::NetworkBlocked.not_tried_again());
     assert_eq!(
         serde_json::from_slice::<BridgeResponse>(&serde_json::to_vec(&resp).unwrap()).unwrap(),
         resp

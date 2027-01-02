@@ -76,7 +76,9 @@ At a power-on that the process was kept for, the reconcile runs again by the sam
 A connection that should exist is tried again after each failure of any kind, with no limit on the number of tries. That is
 so for the connect at system startup, and for a person's Connect while the saved target is `Connected`. A person's Connect
 over any other target, or with no usable settings to connect from, fails once, and the person is told. The tries live in
-the process: a bridge that starts goes by the saved target.
+the process: a bridge that starts goes by the saved target. The answer to a Connect that failed says whether the
+bridge tries again (`FailedStart`), so the app shows **Reconnecting...** with that answer and not only with the next
+Status.
 
 `Driver` ({src}`crates/bridge/src/reconciler/driver.rs`) makes the tries, in the same task as the reconcile, so the two never
 start at once, and it does so from the moment the bridge serves, also while the operating system has not yet said whether the

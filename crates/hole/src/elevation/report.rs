@@ -7,7 +7,7 @@
 use std::io;
 use std::path::Path;
 
-use hole_common::protocol::{BridgeRequest, BridgeResponse, StartError, StopError};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, FailedStart, StopError};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tracing::error;
@@ -46,7 +46,7 @@ pub trait Reply: Serialize + DeserializeOwned + Send + 'static {
 #[serde(rename_all = "snake_case")]
 pub enum StartReply {
     Started,
-    Error(StartError),
+    Error(FailedStart),
     /// Another start is under way.
     Concurrent,
 }

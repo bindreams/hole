@@ -9,7 +9,8 @@ use hole::user_store::UserStore;
 use hole_common::attempt_id::AttemptId;
 use hole_common::logging::redact_arm::arm_settings_view;
 use hole_common::protocol::{
-    BridgeRequest, BridgeResponse, ConnectionKind, ConnectionState, CoverPresence, PlainRequest, StartError, StopError,
+    BridgeRequest, BridgeResponse, ConnectionKind, ConnectionState, CoverPresence, FailedStart, PlainRequest,
+    StartError, StopError,
 };
 use hole_common::settings::SettingsView;
 use std::future::Future;
@@ -2099,19 +2100,7 @@ pub(crate) fn observe(
         (Status, Ok(R::Settings(_))) => contract_breach(kind, result),
 
         (Start, Ok(R::Ack)) => answered(ConnectionState::Connected),
-        // A failed start is rolled back bridge-side.
-        (Start, Ok(R::StartFailed(StartError::Cancelled))) => answered(ConnectionState::Stopped),
-        (Start, Ok(R::StartFailed(StartError::NetworkBlocked))) => answered(ConnectionState::Stopped),
-        // An Exit ends the session.
-        (Start, Ok(R::StartFailed(StartError::Exiting))) => answered(ConnectionState::Stopped),
-        (Start, Ok(R::StartFailed(StartError::NoServerSelected))) => answered(ConnectionState::Stopped),
-        (Start, Ok(R::StartFailed(StartError::SettingsUnreadable))) => answered(ConnectionState::Stopped),
-        (Start, Ok(R::StartFailed(StartError::UpdateUnfinished(_)))) => answered(ConnectionState::Stopped),
-        // Only the record of the connection failed.
-        (Start, Ok(R::StartFailed(StartError::TargetNotRecorded))) => answered(ConnectionState::Connected),
-        (Start, Ok(R::StartFailed(StartError::Failed { .. }))) => answered(ConnectionState::Stopped),
-        (Start, Ok(R::StartFailed(StartError::AlreadyRunning))) => answered(ConnectionState::Connected),
-        (Start, Ok(R::StartFailed(StartError::Reconnecting))) => answered(ConnectionState::Reconnecting),
+        (Start, Ok(R::StartFailed(failed))) => answered(connection_after(failed)),
         (Start, Ok(R::Status { .. })) => contract_breach(kind, result),
         (Start, Ok(R::StopFailed(_))) => contract_breach(kind, result),
         (Start, Ok(R::Error { .. })) => contract_breach(kind, result),
@@ -2136,6 +2125,28 @@ pub(crate) fn observe(
         (Stop, Ok(R::Diagnostics { .. })) => contract_breach(kind, result),
         (Stop, Ok(R::TestServerResult { .. })) => contract_breach(kind, result),
         (Stop, Ok(R::Settings(_))) => contract_breach(kind, result),
+    }
+}
+
+/// What a Start that was answered with `failed` has left.
+fn connection_after(failed: &FailedStart) -> ConnectionState {
+    if failed.tried_again {
+        return ConnectionState::Reconnecting;
+    }
+    match failed.error {
+        // A failed start is rolled back bridge-side.
+        StartError::Cancelled => ConnectionState::Stopped,
+        StartError::NetworkBlocked => ConnectionState::Stopped,
+        // An Exit ends the session.
+        StartError::Exiting => ConnectionState::Stopped,
+        StartError::NoServerSelected => ConnectionState::Stopped,
+        StartError::SettingsUnreadable => ConnectionState::Stopped,
+        StartError::UpdateUnfinished(_) => ConnectionState::Stopped,
+        // Only the record of the connection failed.
+        StartError::TargetNotRecorded => ConnectionState::Connected,
+        StartError::Failed { .. } => ConnectionState::Stopped,
+        StartError::AlreadyRunning => ConnectionState::Connected,
+        StartError::Reconnecting => ConnectionState::Reconnecting,
     }
 }
 
