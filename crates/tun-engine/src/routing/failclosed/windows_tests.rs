@@ -2385,3 +2385,16 @@ fn a_platform_that_arms_boot_time_keys_also_sweeps_them() {
         "a platform that says it arms boot-time keys must sweep at least one"
     );
 }
+
+/// A sweep that is cut off leaves the keys after that point. The multicast block without these permits would cost the
+/// computer its address.
+#[skuld::test]
+fn a_sweep_deletes_the_multicast_block_before_the_permits_of_the_link() {
+    let swept = swept_lockdown_guids();
+    let place = |guid: GUID| swept.iter().position(|key| *key == guid).expect("it is swept");
+    for (block, ..) in MULTICAST_BLOCKS {
+        for permit in &LOCKDOWN_FILTER_GUIDS[12..] {
+            assert!(place(block) < place(*permit), "{block:?} {permit:?}");
+        }
+    }
+}

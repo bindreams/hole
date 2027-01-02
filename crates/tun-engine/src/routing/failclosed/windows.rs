@@ -278,15 +278,22 @@ fn swept_transient_keys() -> Vec<SweptKey> {
 /// Every key carries the lifetime of the flag `build_lockdown_spec` stamps on the filter behind it ([`SweptKey`]). A
 /// boot-time key another build installed is not here; `provider_sweep` deletes it by enumeration.
 fn swept_lockdown_keys() -> Vec<SweptKey> {
-    let mut keys: Vec<SweptKey> = LOCKDOWN_FILTER_GUIDS
+    // First: a sweep that is cut off must not leave it without the permits of the link.
+    let mut keys: Vec<SweptKey> = MULTICAST_BLOCKS
         .iter()
-        .map(|&guid| SweptKey {
+        .map(|&(guid, _, label)| SweptKey {
             guid,
-            label: "lockdown filter".into(),
+            label: label.into(),
             lifetime: FilterLifetime::PERSISTENT,
-            role: boot_time_sibling_role(guid),
+            role: KeyRole::Plain,
         })
         .collect();
+    keys.extend(LOCKDOWN_FILTER_GUIDS.iter().map(|&guid| SweptKey {
+        guid,
+        label: "lockdown filter".into(),
+        lifetime: FilterLifetime::PERSISTENT,
+        role: boot_time_sibling_role(guid),
+    }));
     keys.extend(LOCKDOWN_BOOTTIME_TWINS.iter().map(|t| SweptKey {
         guid: t.guid,
         label: t.label.into(),
@@ -304,12 +311,6 @@ fn swept_lockdown_keys() -> Vec<SweptKey> {
             });
         }
     }
-    keys.extend(MULTICAST_BLOCKS.iter().map(|&(guid, _, label)| SweptKey {
-        guid,
-        label: label.into(),
-        lifetime: FilterLifetime::PERSISTENT,
-        role: KeyRole::Plain,
-    }));
     keys
 }
 
