@@ -14,11 +14,11 @@ pub(crate) fn programs_named(gid: Option<u32>, _plugin_dir: Option<&Path>) -> Op
     gid.map(|gid| OwnPrograms::of_group(gid.try_into().unwrap()))
 }
 
-/// Hole's own programs as the kill switch must be told of them: the bridge, and the plugins in `plugin_dir`, or beside
-/// the bridge.
+/// Hole's own programs as the kill switch must be told of them, by their real files: the bridge, and the plugins in
+/// `plugin_dir`, or beside the bridge.
 #[cfg(target_os = "windows")]
 pub(crate) fn programs_named(_gid: Option<u32>, plugin_dir: Option<&Path>) -> Option<OwnPrograms> {
-    let bridge = std::env::current_exe().unwrap();
+    let bridge = std::env::current_exe().unwrap().canonicalize().unwrap();
     let plugin_dir = plugin_dir.unwrap_or(bridge.parent().unwrap()).canonicalize().unwrap();
     let plugins = ["ex-ray.exe", "galoshes.exe"].map(|name| plugin_dir.join(name));
     Some(OwnPrograms::of_files([bridge].into_iter().chain(plugins).collect()))

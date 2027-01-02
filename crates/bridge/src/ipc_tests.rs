@@ -3672,10 +3672,11 @@ fn a_refresh_that_cannot_set_the_access_list_answers_500() {
     });
 }
 
-/// Asks a bridge whose admissions fail with `failures`, the last first, to refresh. The answer's status, and what the
-/// admissions made by then were told of.
+/// Asks a bridge whose admissions fail with `failures`, the last first, and whose plugins are in `plugin_dir`, to
+/// refresh. The answer's status, and what the admissions made by then were told of.
 fn refresh_with_admission_failures(
     name: &str,
+    plugin_dir: &std::path::Path,
     failures: Vec<RoutingError>,
 ) -> (
     http::StatusCode,
@@ -3686,7 +3687,11 @@ fn refresh_with_admission_failures(
         let routing = MockRouting::new(tempfile::tempdir().unwrap().keep());
         *routing.admission_failures.lock().unwrap() = failures;
         let admissions = Arc::clone(&routing.admissions);
-        let pm = ProxyManager::new(MockProxy::new(), routing, MockTun::new(), group_taken(501));
+        let source = crate::proxy::PluginSource::Explicit {
+            dir: plugin_dir.canonicalize().unwrap(),
+        };
+        let pm =
+            ProxyManager::new(MockProxy::new(), routing, MockTun::new(), group_taken(501)).with_plugin_source(source);
         let proxy = Arc::new(Mutex::new(pm));
         let server = IpcServer::bind(&path, proxy, "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
@@ -3708,14 +3713,16 @@ fn refresh_with_admission_failures(
 /// program changing the firewall rules meanwhile costs another try.
 #[skuld::test]
 fn a_refresh_admits_the_bridges_own_traffic_before_it_answers() {
-    let own = programs_named(Some(501), None);
+    // Not beside the test program, where the default source looks.
+    let plugins = tempfile::tempdir().unwrap();
+    let own = programs_named(Some(501), Some(plugins.path()));
     assert_eq!(
-        refresh_with_admission_failures("refresh-admits", vec![]).1,
+        refresh_with_admission_failures("refresh-admits", plugins.path(), vec![]).1,
         std::slice::from_ref(&own)
     );
     let changed = vec![RoutingError::RulesChanged, RoutingError::RulesChanged];
     assert_eq!(
-        refresh_with_admission_failures("refresh-admits-again", changed).1,
+        refresh_with_admission_failures("refresh-admits-again", plugins.path(), changed).1,
         [own.clone(), own.clone(), own]
     );
 }
@@ -3723,10 +3730,11 @@ fn a_refresh_admits_the_bridges_own_traffic_before_it_answers() {
 /// The person who was added can use the bridge, whatever the firewall said.
 #[skuld::test]
 fn a_refresh_answers_by_the_access_list_when_the_admission_fails() {
-    let expected = refresh_with_admission_failures("refresh-admitted", vec![]);
+    let plugins = tempfile::tempdir().unwrap();
+    let expected = refresh_with_admission_failures("refresh-admitted", plugins.path(), vec![]);
     let refused = vec![RoutingError::RouteSetup("mock admission failure".into())];
     assert_eq!(
-        refresh_with_admission_failures("refresh-not-admitted", refused),
+        refresh_with_admission_failures("refresh-not-admitted", plugins.path(), refused),
         expected
     );
 }

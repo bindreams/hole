@@ -12,7 +12,7 @@ use crate::test_support::mock_tun::MockTun;
 use hole_common::protocol::SessionSource;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
-use tun_engine::routing::failclosed::lockdown_state;
+use tun_engine::routing::failclosed::{lockdown_state, OwnPrograms};
 use tun_engine::routing::{CoverRecovery, Recovery};
 use tun_engine::RoutingError;
 
@@ -38,7 +38,16 @@ struct Fixture {
     routing: Arc<MockRoutingState>,
     lookup: Arc<LookupLog>,
     config: ProxyConfig,
+    /// Where the manager's plugins are: not beside the test program, as with the default source.
+    plugins: tempfile::TempDir,
     _dir: tempfile::TempDir,
+}
+
+impl Fixture {
+    /// What an admission must be told of.
+    fn own_programs(&self) -> Option<OwnPrograms> {
+        programs_named(Some(501), Some(self.plugins.path()))
+    }
 }
 
 /// A manager with the kill switch on or off, and a server given by name.
@@ -52,7 +61,12 @@ fn fixture(kill_switch: bool) -> Fixture {
         lookups: AtomicU32::new(0),
         admissions_before: Mutex::new(None),
     });
-    let mut pm = ProxyManager::new(MockProxy::new(), routing, MockTun::new(), group_taken(501));
+    let plugins = tempfile::tempdir().unwrap();
+    let source = PluginSource::Explicit {
+        dir: plugins.path().canonicalize().unwrap(),
+    };
+    let mut pm =
+        ProxyManager::new(MockProxy::new(), routing, MockTun::new(), group_taken(501)).with_plugin_source(source);
     pm.set_bootstrap_querier_for_test(lookup.clone());
     let mut config = test_config();
     config.server.server = "server.example".into();
@@ -61,6 +75,7 @@ fn fixture(kill_switch: bool) -> Fixture {
         routing: state,
         lookup,
         config,
+        plugins,
         _dir: dir,
     }
 }
@@ -78,7 +93,7 @@ fn a_start_admits_its_own_traffic_before_it_looks_the_server_up() {
             "guard: the start got to the lookup: {err:?}"
         );
         assert_eq!(*f.lookup.admissions_before.lock().unwrap(), Some(1));
-        assert_eq!(*f.routing.admissions.lock().unwrap(), [programs_named(Some(501), None)]);
+        assert_eq!(*f.routing.admissions.lock().unwrap(), [f.own_programs()]);
     });
 }
 
@@ -106,13 +121,14 @@ fn a_recovery_that_finds_a_live_cover_admits_holes_own_traffic() {
     rt().block_on(async {
         for (action, presence, admissions) in cases {
             let f = fixture(true);
+            let own = f.own_programs();
             let pm = Arc::new(tokio::sync::Mutex::new(f.pm));
 
             crate::route_recovery::recover_and_record(&pm, move |_, _, _| recovery(action, presence)).await;
 
             assert_eq!(
                 *f.routing.admissions.lock().unwrap(),
-                vec![programs_named(Some(501), None); admissions],
+                vec![own; admissions],
                 "({action:?}, {presence:?})"
             );
         }

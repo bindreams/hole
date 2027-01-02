@@ -850,8 +850,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             warn!("start for a different server while blocked: releasing the held cover before re-resolving");
         }
 
-        // A standing cover that an earlier run left names that run's server and, from an older release, nothing of
-        // Hole's own, so it can block the lookup below.
+        // A standing cover that an earlier run left names that run's server and, from an older release, may lack a permit
+        // for one of Hole's programs, so it can block the lookup below.
         if self.standing_cover_expected() {
             match admit(&self.routing, &self.own_group, &self.plugin_source, Some(&cancel)).await {
                 Ok(()) => {}
@@ -2204,7 +2204,7 @@ async fn until_rules_hold<T>(
 /// [`Routing::admit_own_traffic`], and again while another program changes the rules under it, until `repeat_until` is
 /// cancelled. `None`: one try. Each is one section under the cover lock. The group is looked for again before the first.
 ///
-/// On the blocking pool, since it can wait for the cover lock and runs `pfctl`.
+/// On the blocking pool, since it can wait for the cover lock and changes the firewall.
 pub(crate) async fn admit<R: Routing>(
     routing: &Arc<R>,
     own_group: &OwnGroup,

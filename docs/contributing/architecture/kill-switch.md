@@ -140,7 +140,7 @@ Hole advertises are reached through the TUN device, and the TUN permit passes th
   too ([#1287](https://github.com/bindreams/hole/issues/1287)).
 - **The unpacked ex-ray is checked when the block goes up.** If another account can change it, or the check fails, it is
   not permitted and the bridge logs a warning that says so. galoshes with ECH then cannot connect while the block
-  stands. A foreground bridge on Windows never permits it.
+  stands. A foreground bridge on Windows never permits it, and its log says so once.
 - **ECH config fetch.** Neither platform's rule set has an entry for the resolver that {term}`ex-ray` queries for the
   ECH config (`ech-doh`); the permit list above is complete. The ex-ray process makes that fetch. On Windows the App-ID
   permit lets it out, both for the ex-ray that Hole ships and for the one that galoshes unpacks. On macOS the group

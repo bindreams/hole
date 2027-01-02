@@ -65,8 +65,7 @@ aborts the engage, which means "cannot connect" and never "leaks".
 
 One filter per IP version names all of Hole's programs, each as an `ALE_APP_ID` condition of its own. WFP joins
 consecutive conditions on one field with OR, so any of the programs matches. A filter without a condition would match
-every program, so the list is a type that holds at least one (`ProgramIds` in
-{src}`crates/tun-engine/src/routing/failclosed/windows/app_id.rs`), and a cover for no programs has no such filter.
+every program, so a cover for no programs has no App-ID filter.
 
 An App-ID is the path of the file from the volume's device on, with its ASCII letters in lower case. Hole opens the folder
 of the program, reads the device path from the handle, which has the long names of the path, and adds the file's name.
@@ -74,7 +73,8 @@ of the program, reads the device path from the handle, which has the long names 
 ones, so a permit made from a short path does not match. That function also needs the file to be there. galoshes may unpack
 its ex-ray for the first time under a block that stands, and a reinstall can put a missing plugin back. The bridge makes
 the folder of the unpacked ex-ray if it is not there. A program whose folder is missing is left out, with a warning in the
-log.
+log. The file's name is taken as given, so the bridge follows the links first: it may be registered by one, and so may a
+plugin in the folder of `--plugin-dir` (`real_file` in {src}`crates/bridge/src/proxy/plugin_source.rs`).
 
 **A refresh between engages.** `failclosed::admit_own_traffic` updates a cover that stands, before a start's first lookup
 and after a restart of the bridge. In one transaction it deletes and adds the filters whose whole content it knows: the

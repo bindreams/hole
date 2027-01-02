@@ -177,7 +177,7 @@ struct Writer {
     home: Option<FolderKind>,
     /// What it does at one.
     at_a_planted_name: AtAPlantedName,
-    /// Whether this platform runs the row: a writer of another platform is listed for its sources only.
+    /// Whether the row is run here: a writer of another platform, or of another program, is listed for its sources only.
     runs_here: bool,
     /// Runs the writer once in `dir`, creating it if missing.
     run: fn(dir: &Path, owner: Owner) -> io::Result<()>,
@@ -2052,8 +2052,8 @@ const RESOLVING_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/bridge/src/proxy/plugin_source.rs",
-        "canonicalize(&exe)",
-        "the bridge's own executable, to find the plugin beside it",
+        "canonicalize(&file)",
+        "the bridge's own executable and the plugins it runs, to look beside the one and to name both to the kill switch",
     ),
     (
         "crates/tun-engine/src/device/wintun.rs",

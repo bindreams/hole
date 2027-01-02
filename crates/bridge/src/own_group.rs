@@ -6,13 +6,13 @@
 
 use std::io;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, Once, PoisonError};
 
 use tracing::{info, warn};
 use tun_engine::routing::failclosed::OwnPrograms;
 
 use crate::group::GROUP_NAME;
-use crate::proxy::PluginSource;
+use crate::proxy::{BridgeExe, PluginSource};
 
 /// This process's place in the `hole` group; clones share it. The group may be made while the bridge runs
 /// (`hole bridge grant-access`), so a bridge without it [looks again](Self::look_again) before it changes the firewall
@@ -26,6 +26,10 @@ struct Inner {
     trying: Mutex<()>,
     /// What came of the last try. Never locked during one: who holds the cover lock reads it.
     outcome: Mutex<TakeOutcome>,
+    /// Done once the log says that what galoshes unpacks has no place to be named by, which holds for as long as the
+    /// bridge runs.
+    #[allow(dead_code)] // only Windows names programs by their files
+    no_place_for_the_unpacked: Once,
 }
 
 impl OwnGroup {
@@ -39,6 +43,7 @@ impl OwnGroup {
         Self(Arc::new(Inner {
             trying: Mutex::new(()),
             outcome: Mutex::new(take()),
+            no_place_for_the_unpacked: Once::new(),
             take: Box::new(take),
         }))
     }
@@ -52,7 +57,7 @@ impl OwnGroup {
     /// plugin unpacks and runs. They are the same whichever plugin a server uses, so a block that stands lets the next
     /// connect out too. `None`: this process has nothing to name them by.
     pub fn own_programs(&self, plugins: &PluginSource) -> Option<OwnPrograms> {
-        os::own_programs(self.gid(), plugins)
+        os::own_programs(self, &BridgeExe::Running, plugins)
     }
 
     /// Tries to take the group if this process does not run as it. It starts a program to look the group up, so call it
@@ -75,6 +80,7 @@ impl OwnGroup {
     }
 
     /// The id of the `hole` group, if this process runs as it, as of the last try. Looks nothing up.
+    #[allow(dead_code)] // only macOS names programs by the group
     fn gid(&self) -> Option<NonZeroU32> {
         self.outcome().gid()
     }
@@ -154,8 +160,8 @@ mod os {
     }
 
     /// The plugins inherit the group, and so does what they start.
-    pub(super) fn own_programs(gid: Option<NonZeroU32>, _plugins: &PluginSource) -> Option<OwnPrograms> {
-        gid.map(OwnPrograms::of_group)
+    pub(super) fn own_programs(own: &OwnGroup, _bridge: &BridgeExe, _plugins: &PluginSource) -> Option<OwnPrograms> {
+        own.gid().map(OwnPrograms::of_group)
     }
 
     /// As root, `setgid(2)` sets the real, the effective and the saved group. `setegid(2)` would leave the real one, and
@@ -178,6 +184,7 @@ pub(crate) mod os {
 
     use super::*;
     use crate::own_folders::others_can_change;
+    use crate::proxy::plugin_source::real_file;
 
     pub(super) fn take() -> TakeOutcome {
         TakeOutcome::Unneeded
@@ -185,9 +192,9 @@ pub(crate) mod os {
 
     /// By path, so the permit survives a cutover's rename. What cannot be named is left out: the server's address has a
     /// permit of its own.
-    pub(super) fn own_programs(_gid: Option<NonZeroU32>, plugins: &PluginSource) -> Option<OwnPrograms> {
+    pub(super) fn own_programs(own: &OwnGroup, bridge: &BridgeExe, plugins: &PluginSource) -> Option<OwnPrograms> {
         let mut files = Vec::new();
-        match std::env::current_exe() {
+        match bridge.file() {
             Ok(exe) => files.push(exe),
             Err(e) => warn!(
                 error = &e as &dyn std::error::Error,
@@ -195,7 +202,7 @@ pub(crate) mod os {
             ),
         }
         match plugins.plugin_files() {
-            Ok(plugins) => files.extend(plugins),
+            Ok(plugins) => files.extend(plugins.into_iter().map(real_file)),
             Err(e) => warn!(
                 error = &e as &dyn std::error::Error,
                 "the kill switch cannot let Hole's plugins out by their files"
@@ -210,7 +217,9 @@ pub(crate) mod os {
                 error = &e as &dyn std::error::Error,
                 "the program that galoshes unpacks could not be checked, {EFFECT}"
             ),
-            None => {}
+            None => own.0.no_place_for_the_unpacked.call_once(|| {
+                warn!("this bridge has no folder of its own for the program that galoshes unpacks, {EFFECT}");
+            }),
         }
         Some(OwnPrograms::of_files(files))
     }
