@@ -337,13 +337,13 @@ The service publishes one line for every account: the connection, the block, and
 (`BridgeLink::finish_unreached`, {src}`crates/hole/src/state.rs`) and keeps it as `NoAnswer::NoAccess`. An account that the
 bridge admits never reads it, and neither does an app whose bridge is given by `HOLE_BRIDGE_SOCKET`.
 
-| The line says                               | The app shows                                                                                   |
-| ------------------------------------------- | ----------------------------------------------------------------------------------------------- |
-| a connection                                | that connection, with the actions that fit it                                                   |
-| `connecting`                                | **Connecting...**, also for a connection that the bridge tries again                            |
-| a block, or that one could not be ruled out | **Unblock Network**, whatever this account was told of a block before                           |
-| nothing that is current                     | **No access to the bridge**, and the block that the bridge last told this account of            |
-| only what is from before an answer          | the answer, or if that is no longer shown, **No access to the bridge** with **Unblock Network** |
+| The line says                               | The app shows                                                                                            |
+| ------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| a connection                                | that connection, with the actions that fit it                                                            |
+| `connecting`                                | **Connecting...**, also for a connection that the bridge tries again                                     |
+| a block, or that one could not be ruled out | **Unblock Network**, whatever this account was told of a block before                                    |
+| nothing that is current                     | **No access to the bridge**, and the block that was last known                                           |
+| only what is from before an answer          | the answer, or if that is no longer shown, **No access to the bridge** and the block that was last known |
 
 While a connect or a disconnect is under way, this app's own or a published one, **Unblock Network** is there whatever the
 line says of a block: a connect under Lockdown brings its block before it ends, the line can be behind, and this account
@@ -364,9 +364,13 @@ may still be making one of them.
 
 An answer names every edition that may still be read, so the app forgets those that it noted before it sent the request.
 If the bridge is gone or silent after the answer, the next refusal ends that, and there is no answer left to keep: until
-another line is read, the app shows **No access to the bridge**. It offers **Unblock Network** then, because something
-has changed at the service and the change may have left a block. Where nothing current is published, an account that the
-bridge has told nothing is not offered it: a computer can stay like that and work well.
+another line is read, the app shows **No access to the bridge**.
+
+Once the app has known of a block or had to assume one, **Unblock Network** stays until something newer says that there is
+none: a line without a block, or the answer to an Unblock or a Disconnect that was carried out. A bridge that was gone or
+silent may have left a block, and so may a change after which only an old line can be read. Where nothing was ever known
+of a block and nothing current is published, the item is not there: a computer can stay like that and work well. After an
+elevated Unblock, neither an old line nor the lack of one brings it back (`ProxySnapshot::block_known_at`).
 
 ### One question at a time
 
