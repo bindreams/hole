@@ -4,7 +4,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use super::link::{LinkMessage, LINK_MESSAGES};
+use crate::link::{Destinations, LinkMessage, LINK_MESSAGES};
 
 /// The one port the DNS confinement ever names in a `Block` filter. See
 /// `Condition::RemoteIp` for the permit that is deliberately port-agnostic
@@ -82,8 +82,8 @@ pub enum Condition {
     AnyTo { l4: L4, remote_port: u16 },
     /// Match one kind of message of the link.
     Link(LinkMessage),
-    /// Match every IPv6 multicast address.
-    Multicast,
+    /// Match every multicast and broadcast address.
+    Group,
     /// Everything at the filter's layer.
     Any,
 }
@@ -218,11 +218,15 @@ pub fn ipv6(server_ip: IpAddr) -> ConfineSpec {
             name: "ipv6-confine-multicast-block",
             layer: Layer::PacketV6,
             action: Action::Block,
-            condition: Condition::Multicast,
+            condition: Condition::Group,
             weight: BLOCK_WEIGHT,
         },
     ];
     for message in LINK_MESSAGES {
+        // IPv4 is not blocked here.
+        if let Destinations::V4(_) = message.destinations {
+            continue;
+        }
         for layer in [Layer::ConnectV6, Layer::PacketV6] {
             filters.push(permit_at(layer, "ipv6-confine-link-permit", Condition::Link(*message)));
         }

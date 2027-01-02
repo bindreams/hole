@@ -212,14 +212,52 @@ fn windows_lockdown_adopt_deletes_the_tunnel_permit_and_keeps_the_block() {
     let adopted = held_lockdown_filters();
     drop(cover);
 
-    // By index into `LOCKDOWN_FILTER_GUIDS`: 2 and 3 permit the tunnel, 4 the server (5 would be a server reached by
-    // IPv6), 6 and 7 block all else, and the rest permit loopback.
-    assert_eq!(
-        engaged,
-        [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11],
-        "HARNESS: the engaged cover"
-    );
-    assert_eq!(adopted, [0, 1, 4, 6, 7, 8, 9, 10, 11], "the cover after the start");
+    assert_eq!(engaged, WHOLE_COVER, "HARNESS: the engaged cover");
+    let without_the_tunnel: Vec<usize> = WHOLE_COVER.into_iter().filter(|key| ![2, 3].contains(key)).collect();
+    assert_eq!(adopted, without_the_tunnel, "the cover after the start");
+}
+
+/// The cover to an IPv4 server, by index into `LOCKDOWN_FILTER_GUIDS`: 2 and 3 permit the tunnel, 4 the server (5 would
+/// be a server reached by IPv6), 6 and 7 block all else, 12 to 27 are about the messages of the link, and the rest permit
+/// loopback.
+#[cfg(target_os = "windows")]
+const WHOLE_COVER: [usize; 27] = [
+    0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+];
+
+/// A cover that a Hole before the permits for the link loaded: a start of this one leaves it as it is, and the next
+/// connect adds them. What the connect added goes with the cover.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn windows_lockdown_adopt_of_an_older_cover_gets_the_link_permits_at_the_next_connect() {
+    use super::platform::boottime_probe::{self, held_lockdown_filters};
+    use super::platform::{build_lockdown_spec, LOCKDOWN_FILTER_GUIDS};
+
+    let guard = EscapeGuard::with_temp_dir(&RecordSpec {
+        file_name: "hole-lockdown-adopt-older-recovery.txt",
+        what: "windows_lockdown_adopt_of_an_older_cover",
+    });
+    let lock = CoverLock::acquire(guard.state_dir());
+    let server_ip: std::net::IpAddr = "192.0.2.1".parse().expect("literal");
+    let tun = TunIdentity::synthetic(1, "hole-tun");
+    for filter in build_lockdown_spec(server_ip, tun.luid(), &[]).filters {
+        if !LOCKDOWN_FILTER_GUIDS[12..].contains(&filter.guid) {
+            boottime_probe::add(&filter)
+                .expect("HARNESS: open WFP")
+                .expect("HARNESS: load the older cover");
+        }
+    }
+
+    recover_lockdown(&lock, crate::routing::CoverRecovery::Adopt);
+    let started = held_lockdown_filters();
+    let cover = engage_lockdown(&lock, server_ip, &tun, None, None).expect("engage over the older cover");
+    let connected = held_lockdown_filters();
+    drop(cover);
+    let unblocked = held_lockdown_filters();
+
+    assert_eq!(started, [0, 1, 4, 6, 7, 8, 9, 10, 11], "the older cover after a start");
+    assert_eq!(connected, WHOLE_COVER, "the cover after a connect");
+    assert_eq!(unblocked, [0usize; 0], "the cover once it is lifted");
 }
 
 /// macOS real-engage verification. Engages the REAL pf lockdown cover (an

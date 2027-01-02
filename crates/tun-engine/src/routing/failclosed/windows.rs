@@ -1,11 +1,12 @@
 //! Windows fail-closed cover via the Windows Filtering Platform (WFP/FWPM).
 //!
-//! Two filter sets, each installed in one FWPM transaction under a persistent provider and sublayer. The standing
-//! cover (`build_lockdown_spec`) has permits for loopback (by address range on all four ALE layers, plus the
-//! `IS_LOOPBACK` flag at CONNECT), the TUN interface, the caller's App-IDs and the server address, and a block-all on
-//! `ALE_AUTH_CONNECT_V4`/`_V6` (the egress kill switch); it has no resolver permit. The transient cover
-//! (`build_cover_spec`) has permits for loopback and the server address, optionally one more scoped to
-//! `RESOLVER_PERMIT_PORT` that lets a plugin's ECH-config fetch through (see `Routing::install_failclosed_cover`),
+//! Two filter sets, each installed in one FWPM transaction under a persistent provider and sublayer. The standing cover
+//! (`build_lockdown_spec`) has permits for loopback (by address range on all four ALE layers, plus the `IS_LOOPBACK`
+//! flag at CONNECT), the TUN interface, the caller's App-IDs, the server address and the messages that keep the
+//! computer on its link (`crate::link`), and a block-all on `ALE_AUTH_CONNECT_V4`/`_V6` (the egress kill switch); it
+//! has no resolver permit. What goes to multicast and broadcast addresses it blocks a second time, packet by packet.
+//! The transient cover (`build_cover_spec`) has permits for loopback and the server address, optionally one more scoped
+//! to `RESOLVER_PERMIT_PORT` that lets a plugin's ECH-config fetch through (see `Routing::install_failclosed_cover`),
 //! and the block-all; it has no TUN or App-ID permit. In both, permits sit at `PERMIT_WEIGHT` and the block-all at
 //! `BLOCK_WEIGHT` in one sublayer, so the higher-weight permit wins.
 //!
@@ -35,6 +36,7 @@ use super::{
     SweepOutcome,
 };
 use crate::error::RoutingError;
+use crate::link::{platform as link, Destinations, LinkMessage, LINK_MESSAGES};
 
 /// Hole's own programs as WFP can match them: the image files they run from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,11 +85,13 @@ const IPPROTO_TCP: u8 = 6;
 // Layout: [loopback CONNECT V4, loopback CONNECT V6, TUN V4, TUN V6,
 //          server V4, server V6, block-all V4, block-all V6,
 //          loopback RECV_ACCEPT V4, loopback RECV_ACCEPT V6,
-//          loopback-net CONNECT V4, loopback-net CONNECT V6]. New pairs are
+//          loopback-net CONNECT V4, loopback-net CONNECT V6,
+//          loopback PACKET V4, loopback PACKET V6, group block PACKET V4, group block PACKET V6,
+//          then CONNECT and PACKET for each of `LINK_MESSAGES`]. New pairs are
 //          appended so the earlier indices referenced by
 //          LOCKDOWN_{TUN,SERVER}_GUID_INDICES stay stable. App-ID
 //          filters get per-binary dynamically-derived GUIDs (see build_lockdown_spec).
-pub const LOCKDOWN_FILTER_GUIDS: [GUID; 12] = [
+pub const LOCKDOWN_FILTER_GUIDS: [GUID; 28] = [
     GUID::from_u128(0x216a841b_f264_4047_8881_39f24b4d6dce), // loopback CONNECT V4
     GUID::from_u128(0x4d9cd0a2_c48f_40cf_8225_89ce3f8a1376), // loopback CONNECT V6
     GUID::from_u128(0x04216435_0209_4b16_95c4_41f7c26af397), // TUN V4
@@ -100,6 +104,22 @@ pub const LOCKDOWN_FILTER_GUIDS: [GUID; 12] = [
     GUID::from_u128(0xda582b53_9a85_b667_c519_e80db74ab67e), // loopback RECV_ACCEPT V6
     GUID::from_u128(0x2f10387e_8f54_4f82_91ca_44aa862d945e), // loopback-net CONNECT V4 (127.0.0.0/8)
     GUID::from_u128(0xd766a20f_050a_4c40_8de3_33bf259b7e34), // loopback-net CONNECT V6 (::1/128)
+    GUID::from_u128(0x36df8ae8_47f6_4448_9a36_570a8a8fa736), // loopback PACKET V4
+    GUID::from_u128(0xf39c2d10_5e0b_442e_a349_3002265d14d7), // loopback PACKET V6
+    GUID::from_u128(0x65b91a04_e38e_4b61_9710_7bb88579c77c), // group block PACKET V4
+    GUID::from_u128(0xfece8d00_f823_46ce_8976_d61e3894c003), // group block PACKET V6
+    GUID::from_u128(0x3fe94af4_26e2_4581_8de6_6c3c242b300c), // router solicitation CONNECT
+    GUID::from_u128(0x33d22aa7_b959_4457_8666_250872d43fa3), // router solicitation PACKET
+    GUID::from_u128(0x753c16cb_a834_486f_8b31_82db989cedfb), // neighbour solicitation CONNECT
+    GUID::from_u128(0x6f9e5fe1_0d41_4da7_adff_9926f9a18ca5), // neighbour solicitation PACKET
+    GUID::from_u128(0x845614c2_501a_4ef8_9e18_f0b2a30ea984), // neighbour advertisement CONNECT
+    GUID::from_u128(0xdf489308_5d6a_4e24_8384_84d095b26b1c), // neighbour advertisement PACKET
+    GUID::from_u128(0x82ada48a_12a2_4424_8f33_4e55f177a051), // multicast listener report CONNECT
+    GUID::from_u128(0x4a4ca059_564e_4dda_a4b9_fbd3bd5a6998), // multicast listener report PACKET
+    GUID::from_u128(0x4789d958_2280_45df_b7fe_5147ce77c545), // DHCPv6 CONNECT
+    GUID::from_u128(0x85502f56_a845_4c71_abab_240a9a3ce360), // DHCPv6 PACKET
+    GUID::from_u128(0xb847074d_6e3a_4a5f_a44f_4f73388f2603), // DHCPv4 CONNECT
+    GUID::from_u128(0xed39c887_3512_479f_8402_ff9f9dc39d5f), // DHCPv4 PACKET
 ];
 
 // Boot-time twin of the lockdown block-all pair (kill-switch-windows.md, "The boot window"). Disjoint from every other
@@ -175,6 +195,9 @@ pub(crate) const LOCKDOWN_TUN_GUID_INDICES: [usize; 2] = [2, 3]; // TUN V4, TUN 
 /// Indices into [`LOCKDOWN_FILTER_GUIDS`] for the server-IP permit pair, the other volatile permit an engage refreshes
 /// ([`adopt_delete_guids`]).
 const LOCKDOWN_SERVER_GUID_INDICES: [usize; 2] = [4, 5]; // server V4, server V6
+/// Where the pairs for [`LINK_MESSAGES`] begin in [`LOCKDOWN_FILTER_GUIDS`].
+const LOCKDOWN_LINK_GUIDS_START: usize = 16;
+const _: () = assert!(LOCKDOWN_FILTER_GUIDS.len() == LOCKDOWN_LINK_GUIDS_START + 2 * LINK_MESSAGES.len());
 
 /// A deterministic App-ID filter GUID per (binary index, layer), so a re-engage over an unswept cover is idempotent and
 /// recovery can delete by key. Collision-free for the small binary counts used, asserted by
@@ -390,6 +413,10 @@ pub enum Layer {
     /// the cover permits loopback on both. Nothing is blocked here (egress-only).
     RecvAcceptV4,
     RecvAcceptV6,
+    /// Every outgoing packet with a transport header (`OUTBOUND_TRANSPORT`). The CONNECT layers answer once for all that
+    /// a socket sends to multicast and broadcast addresses within a few seconds.
+    PacketV4,
+    PacketV6,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -477,6 +504,10 @@ pub enum Condition {
     /// Carries the onward server connection regardless of which A-record the
     /// plugin re-resolves to; path-keyed so it survives the cutover rename.
     AppId(std::path::PathBuf),
+    /// Match one kind of message of the link.
+    Link(LinkMessage),
+    /// Match every multicast and broadcast address. At the PACKET layers only.
+    Group,
     /// No condition — matches every connect at the layer (block-all).
     Any,
 }
@@ -496,7 +527,11 @@ impl Condition {
     /// the data can differ between two engages of the same key.
     fn carries_runtime_value(&self) -> bool {
         match self {
-            Condition::Loopback | Condition::LoopbackNet(_) | Condition::Any => false,
+            Condition::Loopback
+            | Condition::LoopbackNet(_)
+            | Condition::Link(_)
+            | Condition::Group
+            | Condition::Any => false,
             Condition::RemoteIp(_)
             | Condition::RemoteIpPortTcp(..)
             | Condition::LocalInterface(_)
@@ -709,10 +744,12 @@ pub fn build_cover_spec(server_ip: IpAddr, resolver_ip: Option<IpAddr>) -> Cover
 ///
 /// Per family at `ALE_AUTH_CONNECT`: a loopback permit (address range and flag), a `LocalInterface(luid)` permit, one
 /// `AppId` permit per binary, a server-IP permit, and block-all; plus a loopback address-range permit at
-/// `ALE_AUTH_RECV_ACCEPT`, where the flag is unreliable. Block stays CONNECT-only. Permits are at `PERMIT_WEIGHT` and
-/// block at `BLOCK_WEIGHT`. The block-all pair also gets a `BOOT_TIME` twin, the only soft block here
-/// (kill-switch-windows.md, "The boot window"); every permit is persistent only. The twins' keys go in `pre_delete` so
-/// every engage re-arms them ([`lockdown_pre_delete_guids`]). Pure.
+/// `ALE_AUTH_RECV_ACCEPT`, where the flag is unreliable. Nothing is blocked at RECV_ACCEPT. Each of [`LINK_MESSAGES`]
+/// has a permit too, and a second one at `OUTBOUND_TRANSPORT`, where all else that goes to multicast and broadcast
+/// addresses is blocked again: behind one permitted message, CONNECT lets any other from the same port pass. Permits
+/// are at `PERMIT_WEIGHT` and block at `BLOCK_WEIGHT`. The block-all pair also gets a `BOOT_TIME` twin, the only soft
+/// block here (kill-switch-windows.md, "The boot window"); every permit is persistent only. The twins' keys go in
+/// `pre_delete` so every engage re-arms them ([`lockdown_pre_delete_guids`]). Pure.
 pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, files: &[PathBuf]) -> CoverSpec {
     let server_layer = match server_ip {
         IpAddr::V4(_) => Layer::ConnectV4,
@@ -753,7 +790,28 @@ pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, files: &[PathBuf]) 
             Layer::ConnectV6,
             Condition::LocalInterface(tun_luid),
         ),
+        permit(LOCKDOWN_FILTER_GUIDS[12], Layer::PacketV4, Condition::Loopback),
+        permit(LOCKDOWN_FILTER_GUIDS[13], Layer::PacketV6, Condition::Loopback),
+        FilterSpec {
+            condition: Condition::Group,
+            ..block(LOCKDOWN_FILTER_GUIDS[14], Layer::PacketV4, FilterLifetime::PERSISTENT)
+        },
+        FilterSpec {
+            condition: Condition::Group,
+            ..block(LOCKDOWN_FILTER_GUIDS[15], Layer::PacketV6, FilterLifetime::PERSISTENT)
+        },
     ];
+    for (message, keys) in LINK_MESSAGES
+        .iter()
+        .zip(LOCKDOWN_FILTER_GUIDS[LOCKDOWN_LINK_GUIDS_START..].as_chunks::<2>().0)
+    {
+        let (connect, packet) = match message.destinations {
+            Destinations::V4(_) => (Layer::ConnectV4, Layer::PacketV4),
+            Destinations::V6(_) => (Layer::ConnectV6, Layer::PacketV6),
+        };
+        filters.push(permit(keys[0], connect, Condition::Link(*message)));
+        filters.push(permit(keys[1], packet, Condition::Link(*message)));
+    }
     for (i, path) in files.iter().enumerate() {
         filters.push(permit(
             appid_filter_guid(i, false),
@@ -1169,6 +1227,7 @@ unsafe fn add_filter(
     let mut luid_buf: u64 = 0; // keep-alive for FWP_UINT64's *mut u64
     #[allow(unused_assignments)]
     let mut app_id_blob: Option<AppIdBlob> = None; // keep-alive for the app-id blob
+    let mut link_masks = link::Masks::default();
     let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::new();
     match &f.condition {
         Condition::Loopback => conditions.push(FWPM_FILTER_CONDITION0 {
@@ -1318,6 +1377,8 @@ unsafe fn add_filter(
                 },
             });
         }
+        Condition::Link(message) => conditions = link::message(message, &mut link_masks),
+        Condition::Group => conditions.extend(link::to_a_group()),
         Condition::Any => {}
     }
 
@@ -2217,6 +2278,8 @@ fn layer_guid(layer: Layer) -> GUID {
         Layer::ConnectV6 => FWPM_LAYER_ALE_AUTH_CONNECT_V6,
         Layer::RecvAcceptV4 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4,
         Layer::RecvAcceptV6 => FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6,
+        Layer::PacketV4 => FWPM_LAYER_OUTBOUND_TRANSPORT_V4,
+        Layer::PacketV6 => FWPM_LAYER_OUTBOUND_TRANSPORT_V6,
     }
 }
 

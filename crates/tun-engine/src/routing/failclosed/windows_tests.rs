@@ -401,6 +401,52 @@ fn lockdown_spec_permits_loopback_tun_appids_and_server_then_blocks() {
 }
 
 #[skuld::test]
+fn lockdown_spec_lets_the_messages_of_the_link_out_and_no_other_multicast() {
+    // The keys are spelled out because a build finds its predecessor's filters by them.
+    use Action::{Block, Permit};
+    use Layer::{ConnectV4, ConnectV6, PacketV4, PacketV6};
+    let messages: Vec<(u8, u16)> = LINK_MESSAGES.iter().map(|m| (m.protocol, m.from)).collect();
+    assert_eq!(
+        messages,
+        [(58, 133), (58, 135), (58, 136), (58, 143), (17, 546), (17, 68)]
+    );
+    let link = |index: usize| Condition::Link(LINK_MESSAGES[index]);
+
+    for server in [v4(), v6()] {
+        let spec = build_lockdown_spec(server, luid(), &[plugin_path()]);
+        let held: Vec<_> = (12..LOCKDOWN_FILTER_GUIDS.len())
+            .map(|key| {
+                let mut with_key = spec.filters.iter().filter(|f| f.guid == LOCKDOWN_FILTER_GUIDS[key]);
+                let f = with_key.next().unwrap_or_else(|| panic!("key {key} names no filter"));
+                assert!(with_key.next().is_none(), "key {key} names two filters");
+                (key, f.layer, f.action, f.condition.clone())
+            })
+            .collect();
+        assert_eq!(
+            held,
+            [
+                (12, PacketV4, Permit, Condition::Loopback),
+                (13, PacketV6, Permit, Condition::Loopback),
+                (14, PacketV4, Block, Condition::Group),
+                (15, PacketV6, Block, Condition::Group),
+                (16, ConnectV6, Permit, link(0)),
+                (17, PacketV6, Permit, link(0)),
+                (18, ConnectV6, Permit, link(1)),
+                (19, PacketV6, Permit, link(1)),
+                (20, ConnectV6, Permit, link(2)),
+                (21, PacketV6, Permit, link(2)),
+                (22, ConnectV6, Permit, link(3)),
+                (23, PacketV6, Permit, link(3)),
+                (24, ConnectV6, Permit, link(4)),
+                (25, PacketV6, Permit, link(4)),
+                (26, ConnectV4, Permit, link(5)),
+                (27, PacketV4, Permit, link(5)),
+            ]
+        );
+    }
+}
+
+#[skuld::test]
 fn lockdown_spec_permits_outweigh_block() {
     // Weight-only arbitration in one sublayer (see the const assert above).
     let s = build_lockdown_spec(v6(), luid(), &[plugin_path()]);
@@ -1783,6 +1829,8 @@ fn a_condition_carrying_a_runtime_value_is_told_apart_from_one_that_merely_holds
         Condition::Loopback,
         Condition::LoopbackNet(v4()),
         Condition::LoopbackNet(v6()),
+        Condition::Link(LINK_MESSAGES[0]),
+        Condition::Group,
         Condition::Any,
     ] {
         assert!(!fixed.carries_runtime_value(), "{fixed:?} is fixed by its key");

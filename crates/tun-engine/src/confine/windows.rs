@@ -31,6 +31,7 @@ use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
 use super::spec::{Action, Condition, ConfineSpec, FilterSpec, Layer, L4};
+use crate::link::platform as link;
 
 /// IANA protocol numbers (RFC 790).
 const IPPROTO_TCP: u8 = 6;
@@ -226,11 +227,7 @@ unsafe fn add_filter(engine: HANDLE, spec: &ConfineSpec, f: &FilterSpec) -> Resu
     let mut v6mask = FWP_V6_ADDR_AND_MASK::default();
     #[allow(unused_assignments)]
     let mut luid_buf: u64 = 0;
-    // Every element is in place before a condition points at one.
-    let mut destinations = match &f.condition {
-        Condition::Link(message) => vec![FWP_V6_ADDR_AND_MASK::default(); message.destinations.len()],
-        _ => Vec::new(),
-    };
+    let mut link_masks = link::Masks::default();
     let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::new();
 
     match &f.condition {
@@ -348,59 +345,8 @@ unsafe fn add_filter(engine: HANDLE, spec: &ConfineSpec, f: &FilterSpec) -> Resu
                 },
             });
         }
-        // `fwpmu.h` defines the ICMP type and code conditions as the local and the remote port.
-        Condition::Link(message) => {
-            conditions.push(FWPM_FILTER_CONDITION0 {
-                fieldKey: FWPM_CONDITION_IP_PROTOCOL,
-                matchType: FWP_MATCH_EQUAL,
-                conditionValue: FWP_CONDITION_VALUE0 {
-                    r#type: FWP_UINT8,
-                    Anonymous: FWP_CONDITION_VALUE0_0 {
-                        uint8: message.protocol,
-                    },
-                },
-            });
-            for (field, value) in [
-                (FWPM_CONDITION_IP_LOCAL_PORT, message.from),
-                (FWPM_CONDITION_IP_REMOTE_PORT, message.to),
-            ] {
-                conditions.push(FWPM_FILTER_CONDITION0 {
-                    fieldKey: field,
-                    matchType: FWP_MATCH_EQUAL,
-                    conditionValue: FWP_CONDITION_VALUE0 {
-                        r#type: FWP_UINT16,
-                        Anonymous: FWP_CONDITION_VALUE0_0 { uint16: value },
-                    },
-                });
-            }
-            // Conditions on one field hold when any of them does.
-            for (net, value) in message.destinations.iter().zip(&mut destinations) {
-                value.addr = net.addr().octets();
-                value.prefixLength = net.prefix_len();
-                conditions.push(FWPM_FILTER_CONDITION0 {
-                    fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                    matchType: FWP_MATCH_EQUAL,
-                    conditionValue: FWP_CONDITION_VALUE0 {
-                        r#type: FWP_V6_ADDR_MASK,
-                        Anonymous: FWP_CONDITION_VALUE0_0 { v6AddrMask: value },
-                    },
-                });
-            }
-        }
-        Condition::Multicast => {
-            v6mask.addr[0] = 0xff;
-            v6mask.prefixLength = 8;
-            conditions.push(FWPM_FILTER_CONDITION0 {
-                fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS,
-                matchType: FWP_MATCH_EQUAL,
-                conditionValue: FWP_CONDITION_VALUE0 {
-                    r#type: FWP_V6_ADDR_MASK,
-                    Anonymous: FWP_CONDITION_VALUE0_0 {
-                        v6AddrMask: &mut v6mask,
-                    },
-                },
-            });
-        }
+        Condition::Link(message) => conditions = link::message(message, &mut link_masks),
+        Condition::Group => conditions.extend(link::to_a_group()),
         Condition::Any => {}
         Condition::AnyTo { l4, remote_port } => {
             conditions.push(FWPM_FILTER_CONDITION0 {

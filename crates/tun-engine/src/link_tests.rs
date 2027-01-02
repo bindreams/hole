@@ -1,0 +1,59 @@
+use std::net::IpAddr;
+
+use super::{Destinations, LINK_MESSAGES};
+
+const UDP: u8 = 17;
+const ICMPV6: u8 = 58;
+
+/// Whether a message of `protocol` from port `from` to port `to` of `address` is let out.
+fn leaves(protocol: u8, from: u16, to: u16, address: &str) -> bool {
+    let address: IpAddr = address.parse().unwrap();
+    LINK_MESSAGES
+        .iter()
+        .filter(|m| (m.protocol, m.from, m.to) == (protocol, from, to))
+        .any(|m| match (m.destinations, address) {
+            (Destinations::V4(nets), IpAddr::V4(address)) => nets.iter().any(|net| net.contains(&address)),
+            (Destinations::V6(nets), IpAddr::V6(address)) => nets.iter().any(|net| net.contains(&address)),
+            _ => false,
+        })
+}
+
+/// A neighbour, such as a router with an address set by hand, is asked for at any of its addresses.
+#[skuld::test]
+fn a_neighbour_is_found_at_any_of_its_addresses_and_the_rest_stays_on_the_link() {
+    // (destination, neighbour messages go there, router solicitations and listener reports go there)
+    let table = [
+        ("fe80::1", true, true),
+        ("ff02::1:ff00:1", true, true),
+        ("2001:db8:1::1", true, false),
+        ("fd00::1", true, false),
+        ("ff05::2", false, false),
+        ("ff0e::1", false, false),
+    ];
+    for (address, neighbour, link) in table {
+        for (kind, expected) in [(133, link), (135, neighbour), (136, neighbour), (143, link)] {
+            assert_eq!(leaves(ICMPV6, kind, 0, address), expected, "type {kind} to {address}");
+        }
+    }
+}
+
+/// An address is asked for where any server of the link hears it, and nowhere else.
+#[skuld::test]
+fn a_dhcp_client_reaches_the_servers_of_its_link_only() {
+    let table = [
+        (68, 67, "255.255.255.255", true),
+        (68, 67, "192.168.1.255", false),
+        (68, 67, "192.168.1.1", false),
+        (68, 67, "224.0.0.1", false),
+        (68, 53, "255.255.255.255", false),
+        (67, 68, "255.255.255.255", false),
+        (546, 547, "ff02::1:2", true),
+        (546, 547, "ff05::1:3", false),
+        (546, 547, "fe80::1", false),
+        (546, 53, "ff02::1:2", false),
+        (547, 546, "ff02::1:2", false),
+    ];
+    for (from, to, address, expected) in table {
+        assert_eq!(leaves(UDP, from, to, address), expected, "{from} to {address} {to}");
+    }
+}

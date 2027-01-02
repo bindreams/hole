@@ -72,6 +72,7 @@ pub mod engine;
 pub mod error;
 pub mod gateway;
 pub mod helpers;
+pub mod link;
 #[cfg(target_os = "windows")]
 mod mib_notification;
 #[cfg(target_os = "windows")]

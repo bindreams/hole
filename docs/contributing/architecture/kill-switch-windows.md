@@ -10,16 +10,20 @@ terms are defined in [the kill switch](kill-switch.md#vocabulary).
 `build_lockdown_spec` is a pure builder of the data that `engage_lockdown` installs, in one FWPM transaction, under a
 provider and a sublayer with fixed GUIDs:
 
-| Filter                            | Layer                            | Condition                                    | Lifetime   |
-| --------------------------------- | -------------------------------- | -------------------------------------------- | ---------- |
-| Loopback permit (flag)            | `ALE_AUTH_CONNECT_V4`, `_V6`     | `IS_LOOPBACK`                                | persistent |
-| Loopback permit (range)           | `ALE_AUTH_CONNECT_V4`, `_V6`     | remote address in `127.0.0.0/8`, `::1/128`   | persistent |
-| Loopback permit (accept)          | `ALE_AUTH_RECV_ACCEPT_V4`, `_V6` | remote address in `127.0.0.0/8`, `::1/128`   | persistent |
-| TUN permit                        | `ALE_AUTH_CONNECT_V4`, `_V6`     | local interface LUID                         | persistent |
-| App-ID permits, one pair per path | `ALE_AUTH_CONNECT_V4`, `_V6`     | the plugin binary, and the bridge executable | persistent |
-| Server permit                     | the server address's own family  | remote address is the server                 | persistent |
-| Block-all                         | `ALE_AUTH_CONNECT_V4`, `_V6`     | none                                         | persistent |
-| Block-all boot-time twins         | `ALE_AUTH_CONNECT_V4`, `_V6`     | none                                         | boot-time  |
+| Filter                            | Layer                            | Condition                                       | Lifetime   |
+| --------------------------------- | -------------------------------- | ----------------------------------------------- | ---------- |
+| Loopback permit (flag)            | `ALE_AUTH_CONNECT_V4`, `_V6`     | `IS_LOOPBACK`                                   | persistent |
+| Loopback permit (range)           | `ALE_AUTH_CONNECT_V4`, `_V6`     | remote address in `127.0.0.0/8`, `::1/128`      | persistent |
+| Loopback permit (accept)          | `ALE_AUTH_RECV_ACCEPT_V4`, `_V6` | remote address in `127.0.0.0/8`, `::1/128`      | persistent |
+| TUN permit                        | `ALE_AUTH_CONNECT_V4`, `_V6`     | local interface LUID                            | persistent |
+| App-ID permits, one pair per path | `ALE_AUTH_CONNECT_V4`, `_V6`     | the plugin binary, and the bridge executable    | persistent |
+| Server permit                     | the server address's own family  | remote address is the server                    | persistent |
+| Link permits, one per message     | the message's own family         | [the message](#messages-of-the-local-network)   | persistent |
+| Block-all                         | `ALE_AUTH_CONNECT_V4`, `_V6`     | none                                            | persistent |
+| Loopback permit (packets)         | `OUTBOUND_TRANSPORT_V4`, `_V6`   | `IS_LOOPBACK`                                   | persistent |
+| Link permits (packets)            | `OUTBOUND_TRANSPORT_V4`, `_V6`   | [the message](#messages-of-the-local-network)   | persistent |
+| Multicast and broadcast block     | `OUTBOUND_TRANSPORT_V4`, `_V6`   | destination is a multicast or broadcast address | persistent |
+| Block-all boot-time twins         | `ALE_AUTH_CONNECT_V4`, `_V6`     | none                                            | boot-time  |
 
 **Why the loopback permits are matched by address range.** `IS_LOOPBACK` is not reliably set at either ALE layer under an
 elevated token, so a permit that relied on the flag alone left a loopback connect blocked and its accept side dropped.
@@ -49,6 +53,43 @@ pre-update `hole.exe` path after a cutover, or a twin spent by the boot it cover
 on such a filter. The persistent block-all is never in the pre-delete set; it stays live through the transaction. A
 pre-delete that returns a code other than success or not-found aborts the engage, which means "cannot connect" and never
 "leaks".
+
+## Messages of the local network
+
+Windows sends its own network messages through the firewall too, so a block of everything would stop the ones that keep a
+computer on its network. `LINK_MESSAGES` ({src}`crates/tun-engine/src/link.rs`) lists those the cover lets out. The
+[IPv6 block of a session](route-failure-policy.md) lets out the IPv6 ones.
+
+| Message                                                                    | Only to                                                                                         |
+| -------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| ICMPv6 types 133 (router solicitation) and 143 (multicast listener report) | Link-local unicast and multicast: `fe80::/10`, `ff02::/16`                                      |
+| ICMPv6 types 135 and 136 (neighbor solicitation and advertisement)         | Link-local unicast and multicast, and global and unique local addresses: `2000::/3`, `fc00::/7` |
+| DHCPv6 from a client, UDP port 546 to 547                                  | `ff02::1:2`                                                                                     |
+| DHCPv4 from a client, UDP port 68 to 67                                    | `255.255.255.255`                                                                               |
+
+Without the permits, under the kill switch:
+
+- a computer whose DHCPv4 lease runs out, or that releases it, is left without an address;
+- a computer that restarts gets neither an address nor a router;
+- after the network cable was out, the IPv6 router and addresses are gone, and a server on the local network is out of
+  reach once its neighbor entry is gone.
+
+ARP needs no permit: the filters see IP traffic only. A DHCPv4 renewal goes to the DHCP server's own address first, which
+stays blocked. Windows then broadcasts it before the lease ends.
+
+The filter matches the destination because the firewall does not see the hop limit, which is what keeps most of the IPv6
+messages on the link. A router can have a global address set by hand, and Windows asks for it at that address, so types 135
+and 136 cannot be held to the link's own addresses.
+
+**Multicast and broadcast are filtered a second time, packet by packet.** Where connections are filtered
+(`ALE_AUTH_CONNECT`), Windows answers once for all that a port [sends to multicast and broadcast addresses within a few
+seconds](https://learn.microsoft.com/en-us/windows/win32/fwp/ale-multicast-broadcast-traffic), so behind one permitted
+message another would leave. The block also holds in the tunnel, where Hole
+[drops such packets](datapath.md#udp-is-dropped-never-bypassed) anyway.
+
+**A cover that an older Hole loaded has none of these filters.** A start of the bridge adopts a cover as it is. The next
+connect adds them, inside the transaction of `engage_lockdown`. Each has a key of its own in `LOCKDOWN_FILTER_GUIDS`, so
+every release deletes it.
 
 ## The boot window
 

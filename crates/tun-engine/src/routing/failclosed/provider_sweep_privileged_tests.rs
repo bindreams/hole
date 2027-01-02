@@ -68,8 +68,8 @@ pub(crate) const PROBE_GUIDS: [GUID; 5] = [
 
 fn probe(guid: GUID, layer: Layer, lifetime: FilterLifetime) -> FilterSpec {
     let addr = match layer {
-        Layer::ConnectV4 | Layer::RecvAcceptV4 => "203.0.113.1",
-        Layer::ConnectV6 | Layer::RecvAcceptV6 => "2001:db8::1",
+        Layer::ConnectV4 | Layer::RecvAcceptV4 | Layer::PacketV4 => "203.0.113.1",
+        Layer::ConnectV6 | Layer::RecvAcceptV6 | Layer::PacketV6 => "2001:db8::1",
     };
     FilterSpec {
         guid,
