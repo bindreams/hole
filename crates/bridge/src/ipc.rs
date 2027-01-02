@@ -856,7 +856,8 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
             attempt_id,
         }
     };
-    // Nothing refuses the start from here on, and one that is refused is no command.
+    // One that is refused is no command. From here on a start is made, or finds that the connection it asks for is there
+    // or is being tried.
     let command = state.lifecycle.note_command();
 
     // Persist while still holding the proxy lock: `handle_stop`/`stop_with`
@@ -873,8 +874,11 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
             let result = pm.start_cancellable(&source, coverage, token.clone()).await;
             // Logged here, since the client may be gone.
             if let Err(e) = &result {
-                // AlreadyRunning is success-equivalent GUI-side; Cancelled is user-asked.
-                if !matches!(e, ProxyError::Cancelled | ProxyError::AlreadyRunning) {
+                // AlreadyRunning is success-equivalent GUI-side; Cancelled is user-asked; the tries log their own failures.
+                if !matches!(
+                    e,
+                    ProxyError::Cancelled | ProxyError::AlreadyRunning | ProxyError::Reconnecting
+                ) {
                     error!(error = e as &dyn std::error::Error, "proxy start failed");
                 }
             }
@@ -1102,7 +1106,7 @@ async fn handle_change_settings<P: Proxy + 'static, R: Routing + 'static>(
                     // Begun before this change counts as finished, so a shutdown that has waited for the change waits
                     // for it too.
                     LiveEffect::SwapFilters => swap_session_filters(&state),
-                    LiveEffect::NextConnect => {}
+                    LiveEffect::NextConnect => retry_with_new_settings(&state),
                 }
             }
             changed
@@ -1152,6 +1156,12 @@ fn swap_session_filters<P: Proxy + 'static, R: Routing + 'static>(state: &IpcSta
         }
     });
     drop(swap);
+}
+
+/// Lets a connection that is tried again try the settings as they are now, once it is this work's turn for the proxy.
+/// Nobody waits for it but a shutdown.
+fn retry_with_new_settings<P: Proxy + 'static, R: Routing + 'static>(state: &IpcState<P, R>) {
+    drop(state.proxy.run(|mut pm| async move { pm.retry_with_new_settings() }));
 }
 
 /// Withdraws the requests that the body of a Disconnect or an Unblock names. One that cannot be read names none.

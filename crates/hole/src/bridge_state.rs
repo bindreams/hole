@@ -55,6 +55,7 @@ impl BridgeState {
         match self {
             BridgeState::Answered(ConnectionState::Stopped) => "Disconnected",
             BridgeState::Answered(ConnectionState::Connecting) => "Connecting...",
+            BridgeState::Answered(ConnectionState::Reconnecting) => "Reconnecting...",
             BridgeState::Answered(ConnectionState::Connected) => "Connected",
             BridgeState::Answered(ConnectionState::Disconnecting) => "Disconnecting...",
             BridgeState::Unanswered(why) => why.status_text(),

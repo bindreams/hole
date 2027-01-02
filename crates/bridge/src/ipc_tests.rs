@@ -373,7 +373,13 @@ impl Routing for MockRouting {
     /// through the server-scoped mock instead,
     /// `the_diagnostics_probe_does_not_take_a_server` would catch it.
     fn upstream(&self) -> Result<Upstream, RoutingError> {
-        unreachable!("the product does not read it yet")
+        Ok(crate::test_support::upstream::over_ipv4(1))
+    }
+
+    type NetChanges = crate::test_support::net_changes::StatedNetChanges;
+
+    fn net_changes(&self) -> std::io::Result<Self::NetChanges> {
+        Ok(crate::test_support::net_changes::StatedNetChanges::none())
     }
 
     fn has_default_route(&self) -> Result<bool, RoutingError> {
@@ -665,9 +671,18 @@ struct TestClient {
 impl TestClient {
     /// Connect to a test IPC server and perform HTTP/1.1 handshake.
     async fn connect(path: &Path) -> Self {
-        let stream = LocalStream::connect(path).await.unwrap();
-        let io = TokioIo::new(stream);
-        let (sender, conn) = http1::handshake(io).await.unwrap();
+        Self::over(LocalStream::connect(path).await.unwrap()).await
+    }
+
+    /// For a clock that stands still, in which the socket accepts nobody on Windows.
+    async fn without_socket(router: axum::Router) -> Self {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(serve_connection(TokioIo::new(server), router));
+        Self::over(client).await
+    }
+
+    async fn over(stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static) -> Self {
+        let (sender, conn) = http1::handshake(TokioIo::new(stream)).await.unwrap();
         let _conn = tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -5055,6 +5070,8 @@ mod one_measurement_tests;
 mod ownership_tests;
 #[path = "ipc_tests/public_status_tests.rs"]
 mod public_status_tests;
+#[path = "ipc_tests/reconnect_tests.rs"]
+mod reconnect_tests;
 
 #[path = "ipc_tests/settings_tests.rs"]
 mod settings_tests;

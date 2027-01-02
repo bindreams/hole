@@ -3278,6 +3278,7 @@ pub(crate) enum Outcome {
     StatusRunning,
     StatusStopped,
     StatusConnecting,
+    StatusReconnecting,
     StatusDisconnecting,
     BridgeError,
     StopIncomplete,
@@ -3291,6 +3292,7 @@ pub(crate) enum Outcome {
     StartTargetNotRecorded,
     StartFailed,
     StartAlreadyRunning,
+    StartReconnecting,
     Metrics,
     Diagnostics,
     TestServerResult,
@@ -3316,13 +3318,14 @@ pub(crate) enum Outcome {
     Withdrawn,
 }
 
-pub(crate) const EVERY_OUTCOME: [Outcome; 40] = {
+pub(crate) const EVERY_OUTCOME: [Outcome; 42] = {
     use Outcome::*;
     [
         Ack,
         StatusRunning,
         StatusStopped,
         StatusConnecting,
+        StatusReconnecting,
         StatusDisconnecting,
         BridgeError,
         StopIncomplete,
@@ -3336,6 +3339,7 @@ pub(crate) const EVERY_OUTCOME: [Outcome; 40] = {
         StartTargetNotRecorded,
         StartFailed,
         StartAlreadyRunning,
+        StartReconnecting,
         Metrics,
         Diagnostics,
         TestServerResult,
@@ -3370,6 +3374,7 @@ impl Outcome {
             Ok(BridgeResponse::Status { state, .. }) => match state {
                 ConnectionState::Stopped => Self::StatusStopped,
                 ConnectionState::Connecting => Self::StatusConnecting,
+                ConnectionState::Reconnecting => Self::StatusReconnecting,
                 ConnectionState::Connected => Self::StatusRunning,
                 ConnectionState::Disconnecting => Self::StatusDisconnecting,
             },
@@ -3385,6 +3390,7 @@ impl Outcome {
             Ok(BridgeResponse::StartFailed(StartError::TargetNotRecorded)) => Self::StartTargetNotRecorded,
             Ok(BridgeResponse::StartFailed(StartError::Failed { .. })) => Self::StartFailed,
             Ok(BridgeResponse::StartFailed(StartError::AlreadyRunning)) => Self::StartAlreadyRunning,
+            Ok(BridgeResponse::StartFailed(StartError::Reconnecting)) => Self::StartReconnecting,
             Ok(BridgeResponse::Metrics { .. }) => Self::Metrics,
             Ok(BridgeResponse::Diagnostics { .. }) => Self::Diagnostics,
             Ok(BridgeResponse::TestServerResult { .. }) => Self::TestServerResult,
@@ -3419,6 +3425,7 @@ impl Outcome {
             Self::StatusRunning => Ok(status_resp(ConnectionState::Connected)),
             Self::StatusStopped => Ok(status_resp(ConnectionState::Stopped)),
             Self::StatusConnecting => Ok(status_resp(ConnectionState::Connecting)),
+            Self::StatusReconnecting => Ok(status_resp(ConnectionState::Reconnecting)),
             Self::StatusDisconnecting => Ok(status_resp(ConnectionState::Disconnecting)),
             Self::BridgeError => Ok(err_resp("teardown failed")),
             Self::StopIncomplete => Ok(BridgeResponse::StopFailed(StopError::Incomplete {
@@ -3439,6 +3446,7 @@ impl Outcome {
             Self::StartTargetNotRecorded => Ok(BridgeResponse::StartFailed(StartError::TargetNotRecorded)),
             Self::StartFailed => Ok(BridgeResponse::StartFailed(StartError::Failed { message: message() })),
             Self::StartAlreadyRunning => Ok(BridgeResponse::StartFailed(StartError::AlreadyRunning)),
+            Self::StartReconnecting => Ok(BridgeResponse::StartFailed(StartError::Reconnecting)),
             Self::Metrics => Ok(BridgeResponse::Metrics {
                 bytes_in: 0,
                 bytes_out: 0,
@@ -3551,6 +3559,7 @@ fn seen_after(outcome: Outcome) -> ([Seen; 4], [Seen; 4]) {
         // The restart gap of a cutover is no Disconnected.
         Outcome::StatusStopped => ([F, X, X, N], [N, X, X, N]),
         Outcome::StatusConnecting => ([In(ConnectionState::Connecting), X, X, N], [N, X, X, N]),
+        Outcome::StatusReconnecting => ([In(ConnectionState::Reconnecting), X, X, N], [N, X, X, N]),
         Outcome::StatusDisconnecting => ([In(ConnectionState::Disconnecting), X, X, N], [N, X, X, N]),
         Outcome::BridgeError => same([N, X, X, N]),
         // What it left, and so whether a block is in force, only a Status says.
@@ -3566,6 +3575,7 @@ fn seen_after(outcome: Outcome) -> ([Seen; 4], [Seen; 4]) {
         Outcome::StartTargetNotRecorded => same([X, T, X, N]),
         Outcome::StartFailed => same([X, F, X, N]),
         Outcome::StartAlreadyRunning => same([X, T, X, N]),
+        Outcome::StartReconnecting => same([X, In(ConnectionState::Reconnecting), X, N]),
         Outcome::Metrics => same([X, X, X, N]),
         Outcome::Diagnostics => same([X, X, X, N]),
         Outcome::TestServerResult => same([X, X, X, N]),

@@ -179,6 +179,7 @@ fn public_connection(state: ConnectionState) -> PublicConnection {
     match state {
         ConnectionState::Connected => PublicConnection::Connected,
         ConnectionState::Connecting => PublicConnection::Connecting,
+        ConnectionState::Reconnecting => PublicConnection::Connecting,
         ConnectionState::Disconnecting => PublicConnection::Disconnecting,
         ConnectionState::Stopped => PublicConnection::Disconnected,
     }

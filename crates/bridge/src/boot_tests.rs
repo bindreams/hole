@@ -101,13 +101,12 @@ fn the_boot_reap_spares_the_plugin_of_the_boot_auto_connect() {
         let proxy = Arc::new(Mutex::new(pm));
         #[allow(clippy::disallowed_methods)]
         // Test-side root token; production roots live at the three entry points.
-        let lifecycle = Lifecycle::new(
-            CancellationToken::new(),
-            crate::test_support::stated_boot::first_start(),
-        );
+        let root = CancellationToken::new();
+        let lifecycle = Lifecycle::new(root.clone(), crate::test_support::stated_boot::first_start());
 
         let left_plugins = end_left_plugins(dir.path()).await;
-        recover_then_reconcile(&proxy, &lifecycle, left_plugins, async {}).await;
+        let serve = crate::test_support::stated_boot::stop_after_the_start(&proxy, &root);
+        recover_then_reconcile(&proxy, &lifecycle, left_plugins, serve).await;
 
         assert_eq!(
             proxy.lock().await.state(),
@@ -149,10 +148,8 @@ fn the_boot_reconcile_sees_the_cover_route_recovery_adopted() {
         let proxy = Arc::new(Mutex::new(pm));
         #[allow(clippy::disallowed_methods)]
         // Test-side root token; production roots live at the three entry points.
-        let lifecycle = Lifecycle::new(
-            CancellationToken::new(),
-            crate::test_support::stated_boot::first_start(),
-        );
+        let root = CancellationToken::new();
+        let lifecycle = Lifecycle::new(root.clone(), crate::test_support::stated_boot::first_start());
 
         let left_plugins = end_left_plugins(dir.path()).await;
         let recovered = |_: &Path, _| Recovery {
@@ -160,7 +157,8 @@ fn the_boot_reconcile_sees_the_cover_route_recovery_adopted() {
             record_intent_on: false,
             presence: CoverPresence::Live,
         };
-        recover_then_reconcile_with(&proxy, &lifecycle, left_plugins, async {}, recovered).await;
+        let serve = crate::test_support::stated_boot::stop_after_the_start(&proxy, &root);
+        recover_then_reconcile_with(&proxy, &lifecycle, left_plugins, serve, recovered).await;
 
         assert_eq!(
             routing_state.release_all_calls.load(Ordering::SeqCst),

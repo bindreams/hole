@@ -123,6 +123,7 @@ The dashboards draw one state, which one function makes of these three (`ShownCo
 | -------------------- | ----------------- | -------------------- | ----------------- | --------------------------- | ------------------------------ |
 | nothing runs         | Connecting...     | Disconnecting...     | Disconnected      | Connection failed           | Disconnected                   |
 | connecting           | Connecting...     | Disconnecting...     | Connecting...     | Connecting...               | Connecting...                  |
+| reconnecting         | Connecting...     | Disconnecting...     | Reconnecting...   | Reconnecting...             | Reconnecting...                |
 | connected            | Connecting...     | Disconnecting...     | Connected         | Connected                   | Disconnect failed              |
 | disconnecting        | Connecting...     | Disconnecting...     | Disconnecting...  | Disconnecting...            | Disconnecting...               |
 | refused, unreachable | Connecting...     | Disconnecting...     | the reason        | the reason                  | the reason                     |

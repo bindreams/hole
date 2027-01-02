@@ -1,6 +1,8 @@
-//! Who asked for a start, and what follows from it when the start loses its TUN device.
+//! Who asked for a start, and what follows from it when the start fails.
 //!
-//! The decision is one exhaustive match in [`StartedBy::after_lost_device`]; no call site matches a variant.
+//! Each decision is one exhaustive match in a method of [`StartedBy`]; no call site matches a variant.
+
+use crate::target::Target;
 
 /// Who asked for a start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9,6 +11,8 @@ pub(crate) enum StartedBy {
     Person,
     /// The bridge, which connects to the recorded target as it starts.
     Boot,
+    /// The bridge, which tries again after a start that failed.
+    Retry,
 }
 
 /// What a start does when the operating system removed its TUN device under it.
@@ -25,6 +29,23 @@ impl StartedBy {
         match self {
             StartedBy::Person => LostDevicePlan::StartAgain,
             StartedBy::Boot => LostDevicePlan::HandBack,
+            StartedBy::Retry => LostDevicePlan::HandBack,
+        }
+    }
+
+    /// Whether the bridge tries again after this start has failed, over `target` as recorded by then. A start of the
+    /// bridge's own was for a connected one, and an Unblock that records another since does not end it. `had_config`:
+    /// whether there was a config to connect with. A person is told that there is none, and a config given on the command
+    /// line then still connects.
+    pub(crate) fn is_tried_again(self, target: &Target, had_config: bool) -> bool {
+        match self {
+            StartedBy::Person => match target {
+                Target::Connected { .. } => had_config,
+                Target::Off => false,
+                Target::Unreadable => false,
+            },
+            StartedBy::Boot => true,
+            StartedBy::Retry => true,
         }
     }
 }

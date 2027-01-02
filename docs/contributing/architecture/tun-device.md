@@ -273,10 +273,11 @@ it](../../getting-started/troubleshooting.md#connection-failures).
 
 What follows a lost device depends on who made the start (`StartedBy::after_lost_device` in
 {src}`crates/bridge/src/started_by.rs`). A person's own Connect runs again, with no limit on the number of runs, until it
-succeeds, fails for another reason, or is cancelled by Disconnect. The connection that the bridge makes at boot fails.
+succeeds, fails for another reason, or is cancelled by Disconnect. A start of the bridge's own, at boot or as a [later
+try](crash-recovery.md#trying-a-failed-connection-again), fails, and the next try comes after the wait.
 
 Before the next run everything the last one held is released, in the order of `Session::teardown`. The [kill
-switch's](kill-switch.md) standing cover is released too, as after any other failed connect, so traffic can leave
+switch's](kill-switch.md) standing cover is settled as after any other failed connect (T6). At a first Connect it is released, so traffic can leave
 directly until the next run installs its own. The manager stays locked from the first run to the last, so a change of the
 kill switch or of the filters, an update, and the startup choice of a power-on that the bridge process outlived (Fast
 Startup) wait until the start ends.

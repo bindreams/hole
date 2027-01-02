@@ -1566,6 +1566,7 @@ pub(crate) fn start_error_cli(e: &hole_common::protocol::StartError) -> (i32, Op
     use hole_common::protocol::StartError;
     match e {
         StartError::Cancelled | StartError::AlreadyRunning => (0, None),
+        StartError::Reconnecting => (1, Some(hole_common::protocol::RECONNECTING_MESSAGE.to_string())),
         StartError::NetworkBlocked => (1, Some(hole_common::protocol::NETWORK_BLOCKED_MESSAGE.to_string())),
         StartError::Exiting => (1, Some(hole_common::protocol::EXITING_MESSAGE.to_string())),
         StartError::NoServerSelected => (1, Some("no server is selected in Hole's settings".to_string())),

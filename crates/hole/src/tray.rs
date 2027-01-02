@@ -49,6 +49,7 @@ fn outcome_for_start_error(e: &StartError) -> ToggleResult {
     match e {
         StartError::Cancelled => Ok(ToggleOutcome::Cancelled),
         StartError::AlreadyRunning => Ok(ToggleOutcome::Running),
+        StartError::Reconnecting => Err(hole_common::protocol::RECONNECTING_MESSAGE.to_string()),
         StartError::TargetNotRecorded => Ok(ToggleOutcome::Unrecorded(
             hole_common::protocol::TARGET_NOT_RECORDED_MESSAGE.to_string(),
         )),
@@ -440,6 +441,7 @@ fn tray_actions(bridge: BridgeState, own: Option<OwnChange>, block: HostBlock) -
         ConnectionState::Stopped => (ID_CONNECT, "Connect"),
         // A Disconnect ends a connect that is under way.
         ConnectionState::Connecting => (ID_DISCONNECT, "Disconnect"),
+        ConnectionState::Reconnecting => (ID_DISCONNECT, "Disconnect"),
         ConnectionState::Connected => (ID_DISCONNECT, "Disconnect"),
         // A Connect waits for the disconnect that is under way.
         ConnectionState::Disconnecting => (ID_CONNECT, "Connect"),

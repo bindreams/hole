@@ -66,9 +66,40 @@ the reconcile runs in a task of its own while the bridge serves:
   Disconnect for done before the bridge has it.
 - **If it panics, the bridge serves on**, so Unblock Network still works. Status tells that the connect ended unexpectedly, and
   Diagnostics says `error` for the bridge.
+- **If it fails, or panics, the bridge [tries again](#trying-a-failed-connection-again).**
 
 At a power-on that the process was kept for, the reconcile runs again by the same rules (`OwnStart`,
 {src}`crates/bridge/src/boot.rs`).
+
+### Trying a failed connection again
+
+A connection that should exist is tried again after each failure of any kind, with no limit on the number of tries. That is
+so for the connect at system startup, and for a person's Connect while the saved target is `Connected`. A person's Connect
+over any other target, or with no usable settings to connect from, fails once, and the person is told. The tries live in
+the process: a bridge that starts goes by the saved target.
+
+`Driver` ({src}`crates/bridge/src/reconciler/driver.rs`) makes the tries, in the same task as the reconcile, so the two never
+start at once. Each try reads the settings as they are then. A try that loses its TUN device counts as failed.
+
+Every look reads the machine's default routes and decides with `net_step`
+({src}`crates/bridge/src/reconciler/net_step.rs`), whatever woke it:
+
+| The last try, which failed                                                         | The step                                                                 |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
+| Full tunnel: a default route differs from the one last read, or there is a new one | Start now; the wait after a failure is 5 seconds again                   |
+| The wait is over, and the routes are the last read, or could not be read           | Start; the wait after a failure is twice the last one, 5 minutes at most |
+| The wait is not over, and the routes are the last read, or could not be read       | Wait                                                                     |
+
+- **What wakes it:** a change of the routes or interfaces that the operating system announces (`NetChanges`,
+  {src}`crates/tun-engine/src/net_change.rs`), the end of the wait, and, for a full tunnel, 30 seconds since the last
+  look, because macOS does not announce every change.
+- **A SOCKS-only connection** reads no routes and only follows the wait.
+- **The routes are first read before the try**, so a change during the try counts as one.
+- **A change of the settings** is tried at once, unless the command line gave the connection a config of its own.
+- **A connection that was made** resets the wait only if it still runs at the next look, 30 seconds later.
+- **A Disconnect ends the tries**, and so does a startup choice that is applied. A Connect is refused with
+  `StartError::Reconnecting`. An Unblock saves `Off` and lifts the block, and the tries go on.
+- **During an Exit no try begins.** If the Exit fails, the tries go on.
 
 ### "On system startup" applies once per boot
 

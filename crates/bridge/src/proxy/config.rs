@@ -184,6 +184,9 @@ pub enum ProxyError {
     NoConfig(#[from] NoConfig),
     #[error("proxy already running")]
     AlreadyRunning,
+    /// The bridge tries to connect again by itself, and only a Disconnect ends that.
+    #[error("Hole tries to connect again already")]
+    Reconnecting,
     /// The start was cancelled via `CancellationToken` before it could complete.
     /// Not recorded as `last_error` — the user asked for the cancel, so it is not
     /// a diagnostic failure.
@@ -363,6 +366,7 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
         match e {
             ProxyError::Cancelled => StartError::Cancelled,
             ProxyError::AlreadyRunning => StartError::AlreadyRunning,
+            ProxyError::Reconnecting => StartError::Reconnecting,
             ProxyError::NetworkBlocked => StartError::NetworkBlocked,
             ProxyError::NoConfig(NoConfig::NoServerSelected) => StartError::NoServerSelected,
             ProxyError::NoConfig(NoConfig::SettingsUnreadable) => StartError::SettingsUnreadable,

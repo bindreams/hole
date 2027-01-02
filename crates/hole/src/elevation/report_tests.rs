@@ -36,6 +36,7 @@ fn an_answer_crosses_the_result_file() {
     for error in [
         StartError::Cancelled,
         StartError::AlreadyRunning,
+        StartError::Reconnecting,
         StartError::NetworkBlocked,
         StartError::Failed { message: text() },
     ] {

@@ -1179,7 +1179,7 @@ fn session_event_policy_lives_on_the_type_not_at_call_sites() {
 /// The same rule for [`crate::coverage::Coverage`] and the [`crate::coverage::CoverPlan`] it yields: whether a
 /// start engages, hands over or releases the transient cover is decided once, by `Coverage::plan`, and a call
 /// site that matched a `Coverage` variant would make its own decision. `CoverPlan` has no methods; the one
-/// sanctioned `match` on it is the dispatch in `ProxyManager::start_begun`, each arm exactly once.
+/// sanctioned `match` on it is the dispatch in `ProxyManager::start_once`, each arm exactly once.
 #[skuld::test]
 fn coverage_policy_lives_on_the_type_not_at_call_sites() {
     let offenders = decisions_outside(&["coverage.rs"], "Coverage::");
@@ -1191,12 +1191,12 @@ fn coverage_policy_lives_on_the_type_not_at_call_sites() {
     );
 
     // `proxy_manager.rs` is scanned apart: its `CoverPlan` decisions must be exactly the dispatch arms, each once,
-    // inside `start_begun`. A moved or duplicated arm, or a decision elsewhere in the file, is an offender.
+    // inside `start_once`. A moved or duplicated arm, or a decision elsewhere in the file, is an offender.
     let offenders = decisions_outside(&["coverage.rs", "proxy_manager.rs"], "CoverPlan::");
     assert!(
         offenders.is_empty(),
         "per-variant CoverPlan policy decided outside `coverage.rs` and the one dispatch match in \
-         `start_begun`:\n  {}\n\
+         `start_once`:\n  {}\n\
          Add a method to `CoverPlan` (one exhaustive match) and ask it instead.",
         offenders.join("\n  ")
     );
@@ -1210,13 +1210,13 @@ fn coverage_policy_lives_on_the_type_not_at_call_sites() {
         .collect();
     let mut want: Vec<(String, String)> = DISPATCH_ARMS
         .iter()
-        .map(|arm| ("start_begun".to_string(), (*arm).to_string()))
+        .map(|arm| ("start_once".to_string(), (*arm).to_string()))
         .collect();
     found.sort();
     want.sort();
     assert_eq!(
         found, want,
-        "the `CoverPlan` decisions in `proxy_manager.rs` must be the dispatch arms, once each, in `start_begun`"
+        "the `CoverPlan` decisions in `proxy_manager.rs` must be the dispatch arms, once each, in `start_once`"
     );
 }
 

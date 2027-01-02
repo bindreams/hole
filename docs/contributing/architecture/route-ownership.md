@@ -246,7 +246,8 @@ interface-bound sockets look up, gets one:
   gateway nor the Mac itself;
 - otherwise by the interface of its direct route.
 
-A start fails with `GatewayError::NoServerRoute` when the machine has no route to the server. On macOS it also fails so
+A start fails with `GatewayError::NoServerRoute` when the machine has no route to the server. A connection that should
+exist is [tried again](crash-recovery.md#trying-a-failed-connection-again). On macOS it also fails so
 when the route rejects or drops its traffic (`RTF_REJECT`, `RTF_BLACKHOLE`), which `bridge.log` then names at `WARN`.
 
 Hole does not add a bypass by the interface to every direct server, because macOS already holds a single-address network

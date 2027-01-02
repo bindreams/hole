@@ -307,7 +307,7 @@ impl BridgeLink {
     ) {
         let wedged = match resolved {
             _ if decision != CutoverDecision::UnmaskFailed => None,
-            Resolved::Connected | Resolved::Connecting | Resolved::Disconnecting => None,
+            Resolved::Connected | Resolved::Connecting | Resolved::Reconnecting | Resolved::Disconnecting => None,
             // The answer to a Start or a Stop tells what that request made.
             Resolved::Stopped(Stopped::Answered) => status.is_some().then_some(Stopped::Answered),
             Resolved::Stopped(Stopped::Disconnected) => None,
@@ -331,6 +331,7 @@ impl BridgeLink {
         let connection = match resolved {
             Resolved::Connected => ConnectionState::Connected,
             Resolved::Connecting => ConnectionState::Connecting,
+            Resolved::Reconnecting => ConnectionState::Reconnecting,
             Resolved::Disconnecting => ConnectionState::Disconnecting,
             Resolved::Stopped(Stopped::Answered) => ConnectionState::Stopped,
             Resolved::Stopped(Stopped::Disconnected) => return cell.commit_disconnected(),
@@ -403,6 +404,7 @@ impl BridgeLink {
         let resolved = match observation {
             Observation::Answered(ConnectionState::Stopped) => Resolved::Stopped(Stopped::Answered),
             Observation::Answered(ConnectionState::Connecting) => Resolved::Connecting,
+            Observation::Answered(ConnectionState::Reconnecting) => Resolved::Reconnecting,
             Observation::Answered(ConnectionState::Connected) => Resolved::Connected,
             Observation::Answered(ConnectionState::Disconnecting) => Resolved::Disconnecting,
             Observation::Disconnected => Resolved::Stopped(Stopped::Disconnected),
@@ -800,6 +802,7 @@ impl OwnChange {
 pub enum ShownConnection {
     Stopped,
     Connecting,
+    Reconnecting,
     Connected,
     Disconnecting,
     /// Nothing runs, and the last thing this app did was a Connect that failed.
@@ -822,6 +825,7 @@ impl ShownConnection {
             (ConnectionState::Stopped, Some(OwnChange::Connecting)) => Self::ConnectFailed,
             (ConnectionState::Stopped, Some(OwnChange::Disconnecting) | None) => Self::Stopped,
             (ConnectionState::Connecting, _) => Self::Connecting,
+            (ConnectionState::Reconnecting, _) => Self::Reconnecting,
             (ConnectionState::Connected, Some(OwnChange::Disconnecting)) => Self::DisconnectFailed,
             (ConnectionState::Connected, Some(OwnChange::Connecting) | None) => Self::Connected,
             (ConnectionState::Disconnecting, _) => Self::Disconnecting,
@@ -885,6 +889,7 @@ impl ProxySnapshot {
     fn breakdown_at(&self, now: BridgeState, told: Option<String>, update: Option<&'static str>) -> Option<Breakdown> {
         match now.connection() {
             ConnectionState::Connecting => return None,
+            ConnectionState::Reconnecting => return None,
             ConnectionState::Connected => return None,
             ConnectionState::Disconnecting => {}
             ConnectionState::Stopped => {}
@@ -895,9 +900,11 @@ impl ProxySnapshot {
             (ConnectionState::Disconnecting, _) => return self.breakdown.clone(),
             // This app asked for the end, or its Connect tells its own failure.
             (ConnectionState::Connecting, Some(_)) => None,
+            (ConnectionState::Reconnecting, Some(_)) => None,
             (ConnectionState::Connected, Some(_)) => None,
             // Only the bridge knows whether its own connect broke off, or had connected before it ended.
             (ConnectionState::Connecting, None) => told,
+            (ConnectionState::Reconnecting, None) => told,
             (ConnectionState::Connected, None) => update.map(str::to_owned).or(told),
         };
         reason.map(|reason| Breakdown {
@@ -1452,6 +1459,7 @@ impl Stopped {
 enum Resolved {
     Connected,
     Connecting,
+    Reconnecting,
     Disconnecting,
     Stopped(Stopped),
 }
@@ -1574,6 +1582,7 @@ pub(crate) fn observe(
         (Start, Ok(R::StartFailed(StartError::TargetNotRecorded))) => answered(ConnectionState::Connected),
         (Start, Ok(R::StartFailed(StartError::Failed { .. }))) => answered(ConnectionState::Stopped),
         (Start, Ok(R::StartFailed(StartError::AlreadyRunning))) => answered(ConnectionState::Connected),
+        (Start, Ok(R::StartFailed(StartError::Reconnecting))) => answered(ConnectionState::Reconnecting),
         (Start, Ok(R::Status { .. })) => contract_breach(kind, result),
         (Start, Ok(R::StopFailed(_))) => contract_breach(kind, result),
         (Start, Ok(R::Error { .. })) => contract_breach(kind, result),

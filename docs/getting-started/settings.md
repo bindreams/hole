@@ -68,7 +68,8 @@ What Hole does when the computer starts.
 | **Always connect**     | Hole connects to the last server it connected to, even if you had disconnected.                                                         |
 
 The {term}`bridge` carries out the choice, so the connection can come up before you sign in and without the dashboard open.
-If it fails, see [When connecting fails](troubleshooting.md#connection-failures).
+If the connection fails, for example because the network is not there yet, Hole
+[keeps trying](troubleshooting.md#a-connection-that-hole-keeps-trying) until it is up or you disconnect.
 
 The choice applies once each time the computer starts, after **Restart** and after **Shut down**. Waking from sleep or
 hibernation does not count. What you do in Hole after turning the computer on comes first: the choice never undoes it.
@@ -155,8 +156,8 @@ everything else. Choose another resolver, or Disconnect and connect again.
 ## The right-hand column
 
 - **The power button and status.** Click the button to connect or disconnect. The status reads **Disconnected**,
-  **Connecting...**, **Connected**, **Disconnecting...**, **Connection failed** or **Disconnect failed**. A click while it
-  connects disconnects. That also lifts a [block](#lockdown) that was already up, and **Lockdown** stays on. The status
+  **Connecting...**, **Reconnecting...**, **Connected**, **Disconnecting...**, **Connection failed** or **Disconnect
+  failed**. A click while it connects or reconnects disconnects. That also lifts a [block](#lockdown) that was already up, and **Lockdown** stays on. The status
   also shows a connect or disconnect that Hole runs by itself, such as the connection it makes when the computer starts.
   In place of **Disconnected** it names why Hole cannot reach its
   bridge, as the [tray](connect.md#the-tray) does.

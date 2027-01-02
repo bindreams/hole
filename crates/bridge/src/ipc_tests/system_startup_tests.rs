@@ -557,6 +557,30 @@ fn a_connect_after_a_late_answer_is_told_and_a_disconnect_ends_it() {
     });
 }
 
+/// The computer starts while the bridge still tries a connection of the time before.
+#[skuld::test]
+fn the_startup_choice_replaces_a_connection_that_is_tried_again() {
+    for (on_startup, state, target) in [
+        (DoNotConnect, ConnectionState::Stopped, Target::Off),
+        (AlwaysConnect, ConnectionState::Connected, FROM_SETTINGS),
+    ] {
+        rt().block_on(async {
+            let starting = Starting::new("startup-retry", ManagerProxy::failing_start());
+            set_up(&starting, FROM_SETTINGS, on_startup);
+            let (booted, mut side) = start_over(starting, [NotDue, Due]).await;
+            let mut client = TestClient::connect(&booted.socket).await;
+            assert_eq!(get_status(&mut client).await.state, ConnectionState::Reconnecting);
+            booted.proxy.fail_start.store(false, Ordering::SeqCst);
+
+            assert!(start_the_computer(&booted, &mut side).await);
+
+            assert_eq!(get_status(&mut client).await.state, state, "{on_startup:?}");
+            assert_eq!(booted.target(), target, "{on_startup:?}");
+            booted.stop().await;
+        });
+    }
+}
+
 /// A connect has panicked at a start of the computer: the bridge serves on, and follows the next one.
 async fn assert_serves_on_after_a_panic(booted: Booted, mut side: BootSide) {
     let mut client = TestClient::connect(&booted.socket).await;

@@ -821,17 +821,21 @@ fn a_connect_or_disconnect_under_lockdown_offers_unblock_before_the_bridge_repor
     for connection in EVERY_CONNECTION {
         for own in EVERY_OWN_CHANGE {
             let offered = |lockdown| unblock_in_menu(connection, own, lockdown, CoverReport::NONE, false);
-            let under_way =
-                own.is_some() || matches!(connection, ConnectionState::Connecting | ConnectionState::Disconnecting);
+            let under_way = own.is_some()
+                || matches!(
+                    connection,
+                    ConnectionState::Connecting | ConnectionState::Reconnecting | ConnectionState::Disconnecting
+                );
             assert_eq!(offered(true), under_way, "{connection:?} {own:?}");
             assert!(!offered(false), "{connection:?} {own:?}");
         }
     }
 }
 
-const EVERY_CONNECTION: [ConnectionState; 4] = [
+const EVERY_CONNECTION: [ConnectionState; 5] = [
     ConnectionState::Stopped,
     ConnectionState::Connecting,
+    ConnectionState::Reconnecting,
     ConnectionState::Connected,
     ConnectionState::Disconnecting,
 ];
@@ -845,6 +849,11 @@ fn a_connect_or_disconnect_of_the_bridges_own_is_named_and_can_be_countered() {
             (
                 ConnectionState::Connecting,
                 "Connecting...",
+                (ID_DISCONNECT, "Disconnect"),
+            ),
+            (
+                ConnectionState::Reconnecting,
+                "Reconnecting...",
                 (ID_DISCONNECT, "Disconnect"),
             ),
             (

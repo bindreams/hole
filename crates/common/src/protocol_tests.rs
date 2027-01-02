@@ -186,6 +186,7 @@ fn start_error_round_trips() {
     for (e, json) in [
         (StartError::Cancelled, r#"{"kind":"cancelled"}"#),
         (StartError::AlreadyRunning, r#"{"kind":"already_running"}"#),
+        (StartError::Reconnecting, r#"{"kind":"reconnecting"}"#),
         (StartError::NetworkBlocked, r#"{"kind":"network_blocked"}"#),
         (StartError::Exiting, r#"{"kind":"exiting"}"#),
         (StartError::NoServerSelected, r#"{"kind":"no_server_selected"}"#),
@@ -367,9 +368,10 @@ fn empty_response_serializes_to_empty_object() {
 fn each_connection_state_has_its_wire_name_and_says_whether_it_carries_traffic_or_is_changing() {
     use crate::protocol::ConnectionState::{self, *};
     // (state, wire name, connected, under way)
-    let table: [(ConnectionState, &str, bool, bool); 4] = [
+    let table: [(ConnectionState, &str, bool, bool); 5] = [
         (Stopped, "stopped", false, false),
         (Connecting, "connecting", false, true),
+        (Reconnecting, "reconnecting", false, true),
         (Connected, "connected", true, false),
         (Disconnecting, "disconnecting", false, true),
     ];

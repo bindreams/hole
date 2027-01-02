@@ -69,6 +69,7 @@ fn each_state_names_itself() {
     for (connection, text) in [
         (ConnectionState::Stopped, "Disconnected"),
         (ConnectionState::Connecting, "Connecting..."),
+        (ConnectionState::Reconnecting, "Reconnecting..."),
         (ConnectionState::Connected, "Connected"),
         (ConnectionState::Disconnecting, "Disconnecting..."),
     ] {

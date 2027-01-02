@@ -8,6 +8,7 @@ use std::sync::{mpsc, Arc, Mutex};
 
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use crate::boot_session::{BootSession, EveryStart, SharedBootSession, StartupChoice, StartupDecision, SystemStartup};
 
@@ -88,6 +89,13 @@ pub(crate) fn stalled_boot(answers: impl IntoIterator<Item = StartupChoice>) -> 
 /// For a reconcile whose boot is not what the test is about.
 pub(crate) fn first_start() -> SharedBootSession {
     Arc::new(EveryStart::default())
+}
+
+/// The `serve` of a bridge with a [`first_start`] that serves nobody: asks it to stop once it has made that start.
+pub(crate) async fn stop_after_the_start<T>(proxy: &tokio::sync::Mutex<T>, root: &CancellationToken) {
+    // The start has had the proxy since before the bridge served.
+    drop(proxy.lock().await);
+    root.cancel();
 }
 
 /// What `session` decides when the bridge returns `applied`.

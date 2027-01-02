@@ -24,6 +24,7 @@ impl ConnectionState {
         match self {
             ConnectionState::Stopped => false,
             ConnectionState::Connecting => false,
+            ConnectionState::Reconnecting => false,
             ConnectionState::Connected => true,
             ConnectionState::Disconnecting => false,
         }
@@ -34,6 +35,7 @@ impl ConnectionState {
         match self {
             ConnectionState::Stopped => false,
             ConnectionState::Connecting => true,
+            ConnectionState::Reconnecting => true,
             ConnectionState::Connected => false,
             ConnectionState::Disconnecting => true,
         }
@@ -305,6 +307,9 @@ pub const TARGET_NOT_RECORDED_MESSAGE: &str =
 /// Shown when a start is refused because Hole is exiting.
 pub const EXITING_MESSAGE: &str = "Hole is exiting.";
 
+/// Shown when a start is refused because Hole already tries to connect again by itself.
+pub const RECONNECTING_MESSAGE: &str = "Hole is reconnecting. Disconnect first.";
+
 /// Typed outcome of a failed `POST /v1/start` (the 500 body). The concurrent-start
 /// rejection is a `ClientError::ConcurrentStart`, not a variant here, so `Failed`
 /// is always a genuine `ProxyError`. A connection is up after `AlreadyRunning` and
@@ -316,6 +321,8 @@ pub enum StartError {
     Cancelled,
     /// The proxy was already running — idempotent success GUI-side.
     AlreadyRunning,
+    /// Hole tries to connect again by itself, and only a Disconnect ends that.
+    Reconnecting,
     /// The network reset/dropped the server handshake (DPI / censorship).
     NetworkBlocked,
     /// Hole is exiting: the bridge took on no start.

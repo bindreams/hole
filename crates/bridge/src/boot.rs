@@ -19,6 +19,7 @@ use crate::lifecycle::{AdmissionError, Lifecycle};
 use crate::own_folders::JudgedLock;
 use crate::proxy::Proxy;
 use crate::proxy_manager::ProxyManager;
+use crate::reconciler::driver::Driver;
 use crate::reconciler::{Occasion, Plan};
 use crate::state_folder::StateFolder;
 
@@ -81,7 +82,7 @@ pub async fn end_left_plugins(state_dir: &Path) -> LeftPluginsEnded {
 /// The boot session of `lifecycle` says whether the startup choice is due at this start. If the system has told by then
 /// which start of the computer this is, the reconcile has the proxy and has decided before `serve` runs. Otherwise `serve`
 /// runs at once, and the reconcile takes the proxy when the system tells. The same task then applies the choice at each
-/// start of the computer that this process lives through.
+/// start of the computer that this process lives through, and tries a connection that failed to start again.
 pub async fn recover_then_reconcile<P, R, D>(
     proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
     lifecycle: &Lifecycle,
@@ -155,7 +156,7 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
                 }
             };
             planned.carry_out().await;
-            follow_startups(&proxy, &lifecycle, &boot, startups, &connection, pending).await;
+            keep_connected(&proxy, &lifecycle, &boot, startups, &connection, pending).await;
         }
     });
     serve.await;
@@ -231,7 +232,7 @@ where
 
 /// Runs `step` of a start that has the proxy. If it panics, the bridge serves on, so that the person keeps Unblock. That is
 /// recorded before the proxy is let go: the next start forgets it.
-async fn told_if_it_panics<T>(connection: &Connection, step: impl Future<Output = T>) -> Option<T> {
+pub(crate) async fn told_if_it_panics<T>(connection: &Connection, step: impl Future<Output = T>) -> Option<T> {
     let done = AssertUnwindSafe(step).catch_unwind().await;
     if done.is_err() {
         tracing::error!("{STARTUP_CONNECT_PANICKED}: it panicked");
@@ -262,9 +263,9 @@ fn admit_before_serving(lifecycle: &Lifecycle) -> Result<CancellationToken, Admi
     admitted
 }
 
-/// Applies the startup choice at each of `startups`, until the process is asked to stop or no more can come. `pending`: the
-/// choice that an earlier start could not decide.
-async fn follow_startups<P, R, D>(
+/// Applies the startup choice at each of `startups`, and tries a connection that failed to start again, until the process
+/// is asked to stop. `pending`: the choice that an earlier start could not decide.
+async fn keep_connected<P, R, D>(
     proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
     lifecycle: &Lifecycle,
     boot: &SharedBootSession,
@@ -277,13 +278,18 @@ async fn follow_startups<P, R, D>(
     D: Dns,
 {
     let stop = lifecycle.shutdown_token();
+    let mut driver = Driver::new(proxy, lifecycle).await;
     loop {
-        let startup = tokio::select! {
+        tokio::select! {
             biased;
             () = stop.cancelled() => return,
-            startup = startups.recv() => startup,
-        };
-        let Some(SystemStartup) = startup else { return };
+            // No branch once no more can come.
+            Some(SystemStartup) = startups.recv() => {}
+            () = driver.due() => {
+                driver.look().await;
+                continue;
+            }
+        }
         let choice = pending.take().unwrap_or_else(|| connection.await_startup_choice());
         let start = OwnStart::take(proxy, lifecycle).await;
         let (planned, still_pending) = start.plan(boot, Occasion::SystemStartup, choice).await;
