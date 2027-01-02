@@ -242,7 +242,7 @@ fn whole_cover() -> Vec<Key> {
 fn load(wanted: impl Fn(&Key) -> bool) {
     use super::platform::{app_id::ProgramIds, boottime_probe, build_lockdown_spec};
 
-    let this = ProgramIds::of(&this_program()).expect("HARNESS: the id of this program");
+    let this = ProgramIds::of(&this_program());
     let filters = build_lockdown_spec("192.0.2.1".parse().expect("literal"), 1, this.as_ref()).filters;
     for key in lockdown_keys().into_iter().filter(wanted) {
         let like = match key.kind {

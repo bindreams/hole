@@ -1,12 +1,10 @@
 //! How a filter names programs ([`ProgramIds`]).
 
-use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::AsRawHandle;
 
 use util::dir::Dir;
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 use windows::Win32::Storage::FileSystem::{
     GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_NT,
 };
@@ -20,15 +18,14 @@ pub struct AppId(Vec<u16>);
 
 impl AppId {
     /// The id of the program in `file`, which need not be there yet: a block that stands must let out what galoshes
-    /// unpacks later. `None` if its folder is not there either, so no program can be.
-    fn of(file: &Path) -> Result<Option<Self>, RoutingError> {
-        match Self::of_present(file) {
-            Ok(id) => Ok(Some(id)),
-            Err(code) if code == ERROR_FILE_NOT_FOUND.0 || code == ERROR_PATH_NOT_FOUND.0 => {
-                Self::of_absent(file).map_err(|e| failed(file, &e))
-            }
-            Err(code) => Err(failed(file, &io::Error::from_raw_os_error(code as i32))),
-        }
+    /// unpacks later. Nor need the system be able to open it. `None` if its folder is not there either, so no program can
+    /// be.
+    fn of(file: &Path) -> io::Result<Option<Self>> {
+        Self::of_with(file, Self::of_present)
+    }
+
+    fn of_with(file: &Path, of_present: impl FnOnce(&Path) -> Result<Self, u32>) -> io::Result<Option<Self>> {
+        of_present(file).map_or_else(|_| Self::from_its_folder(file), |id| Ok(Some(id)))
     }
 
     /// The system's own answer, or its code. It has none for a file that is not there.
@@ -52,8 +49,8 @@ impl AppId {
         }
     }
 
-    /// What [`Self::of_present`] will answer once the file is there.
-    fn of_absent(file: &Path) -> io::Result<Option<Self>> {
+    /// What [`Self::of_present`] will answer once it can open the file.
+    fn from_its_folder(file: &Path) -> io::Result<Option<Self>> {
         let (Some(folder), Some(name)) = (file.parent(), file.file_name()) else {
             return Err(io::ErrorKind::InvalidInput.into());
         };
@@ -88,11 +85,6 @@ impl AppId {
     }
 }
 
-fn failed(file: &Path, e: &io::Error) -> RoutingError {
-    let name = file.file_name().unwrap_or(OsStr::new("a program")).display();
-    RoutingError::RouteSetup(format!("could not tell by what id the firewall knows {name}: {e}"))
-}
-
 /// The path of `folder` from the volume's device on, without a NUL.
 fn device_path(folder: &Dir) -> io::Result<Vec<u16>> {
     let handle = HANDLE(folder.file().as_raw_handle());
@@ -118,19 +110,26 @@ fn device_path(folder: &Dir) -> io::Result<Vec<u16>> {
 pub struct ProgramIds(Vec<AppId>);
 
 impl ProgramIds {
-    /// The ids of `programs`, or `None` if that names none.
-    pub fn of(programs: &OwnPrograms) -> Result<Option<Self>, RoutingError> {
+    /// The ids of `programs`, or `None` if that names none. One without an id is left out: it must not stop a connect that
+    /// does not need it.
+    pub fn of(programs: &OwnPrograms) -> Option<Self> {
         let mut ids = Vec::new();
         for file in &programs.files {
-            match AppId::of(file)? {
-                Some(id) => ids.push(id),
-                None => tracing::warn!(
-                    program = %file.file_name().unwrap_or_default().display(),
+            let program = file.file_name().unwrap_or_default().display();
+            match AppId::of(file) {
+                Ok(Some(id)) => ids.push(id),
+                Ok(None) => tracing::warn!(
+                    %program,
                     "the folder of this program is not there, so the kill switch is not told to let it out"
+                ),
+                Err(e) => tracing::warn!(
+                    %program,
+                    error = &e as &dyn std::error::Error,
+                    "the firewall's id of this program cannot be told, so the kill switch is not told to let it out"
                 ),
             }
         }
-        Ok((!ids.is_empty()).then_some(Self(ids)))
+        (!ids.is_empty()).then_some(Self(ids))
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &AppId> {

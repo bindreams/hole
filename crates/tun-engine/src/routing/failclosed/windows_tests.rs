@@ -397,8 +397,7 @@ fn luid() -> u64 {
 fn programs() -> ProgramIds {
     let this = std::env::current_exe().unwrap();
     let other = this.with_file_name("not-there.exe");
-    let programs = ProgramIds::of(&OwnPrograms::of_files(vec![this, other])).unwrap();
-    programs.expect("two programs")
+    ProgramIds::of(&OwnPrograms::of_files(vec![this, other])).expect("two programs")
 }
 
 fn program_permits(spec: &CoverSpec) -> Vec<(GUID, Layer, ProgramIds)> {
@@ -1740,6 +1739,15 @@ fn a_refresh_is_for_the_families_whose_block_all_stands() {
         let error = blocked(v4, v6).unwrap_err();
         assert!(error.contains(named) && error.contains("0x00000005"), "{error}");
     }
+}
+
+/// A bridge without elevation starts in socks-only mode while Lockdown is recorded as on.
+#[skuld::test]
+fn a_refresh_by_a_process_that_may_not_change_the_firewall_changes_nothing() {
+    assert!(may_change(ERROR_SUCCESS.0).unwrap());
+    assert!(!may_change(ERROR_ACCESS_DENIED_DWORD).unwrap());
+    let error = may_change(FWP_E_FILTER_NOT_FOUND_DWORD).unwrap_err().to_string();
+    assert!(error.contains("FwpmTransactionBegin0"), "{error}");
 }
 
 #[skuld::test]

@@ -22,7 +22,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use windows::core::{GUID, PCWSTR, PWSTR};
-use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SUCCESS, HANDLE};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows::Win32::System::Rpc::RPC_C_AUTHN_WINNT;
 
@@ -589,7 +589,7 @@ pub fn engage_lockdown(
     own: Option<&OwnPrograms>,
     owner: Option<(u32, u32)>,
 ) -> Result<Cover, RoutingError> {
-    let programs = own.map(ProgramIds::of).transpose()?.flatten();
+    let programs = own.and_then(ProgramIds::of);
     let spec = build_lockdown_spec(server_ip, tun_luid, programs.as_ref());
     unsafe {
         let mut engine = HANDLE::default();
@@ -1224,7 +1224,7 @@ unsafe fn filter_code(engine: HANDLE, key: &GUID) -> u32 {
 /// See [`super::admit_own_traffic`]. One transaction, so the cover has every filter at every moment.
 #[allow(clippy::disallowed_methods)] // sanctioned FWPM call site
 pub fn admit_own_traffic(_lock: &CoverLock, own: Option<&OwnPrograms>) -> Result<(), RoutingError> {
-    let Some(programs) = own.map(ProgramIds::of).transpose()?.flatten() else {
+    let Some(programs) = own.and_then(ProgramIds::of) else {
         return Ok(());
     };
     unsafe {
@@ -1234,7 +1234,10 @@ pub fn admit_own_traffic(_lock: &CoverLock, own: Option<&OwnPrograms>) -> Result
             "FwpmEngineOpen0",
         )?;
         let result = (|| -> Result<(), RoutingError> {
-            wfp_check(FwpmTransactionBegin0(engine, 0), "FwpmTransactionBegin0")?;
+            if !may_change(FwpmTransactionBegin0(engine, 0))? {
+                tracing::warn!("this process may not change the firewall, so a kill switch that is on stays as it is");
+                return Ok(());
+            }
             let spec = build_refresh_spec(&blocked_families(|guid| filter_code(engine, guid))?, &programs);
             issue_pre_deletes(engine, &spec.pre_delete, spec.stale_key)?;
             for f in &spec.filters {
@@ -1248,6 +1251,15 @@ pub fn admit_own_traffic(_lock: &CoverLock, own: Option<&OwnPrograms>) -> Result
         let _ = FwpmEngineClose0(engine);
         result
     }
+}
+
+/// Whether this process may change filters, by the code of the `begin` of a transaction. One without elevation may not,
+/// and can still connect where nothing blocks.
+fn may_change(begin: u32) -> Result<bool, RoutingError> {
+    if begin == ERROR_ACCESS_DENIED.0 {
+        return Ok(false);
+    }
+    wfp_check(begin, "FwpmTransactionBegin0").map(|()| true)
 }
 
 /// The families whose block-all stands, by one by-key `read` each.

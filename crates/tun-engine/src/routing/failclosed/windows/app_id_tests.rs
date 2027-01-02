@@ -1,3 +1,5 @@
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SHARING_VIOLATION};
+
 use super::*;
 
 /// The id of `file` while it is missing, then the one the system gives it once it is there.
@@ -31,6 +33,17 @@ fn a_program_that_is_not_there_yet_has_the_id_that_the_system_gives_it_later() {
     }
 }
 
+/// A virus scanner can hold a plugin that this connect does not use.
+#[skuld::test]
+fn a_program_that_the_system_cannot_identify_is_named_from_its_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("galoshes.exe");
+    std::fs::write(&file, b"").unwrap();
+    let id = AppId::of_present(&file).expect("the system's id");
+    let of_held = AppId::of_with(&file, |_| Err(ERROR_SHARING_VIOLATION.0)).unwrap();
+    assert_eq!(of_held, Some(id));
+}
+
 /// The plugins beside the bridge are named by canonical paths.
 #[skuld::test]
 fn a_canonical_path_has_the_same_id_as_the_plain_one() {
@@ -54,21 +67,24 @@ fn the_blob_of_an_id_holds_its_nul() {
     assert_eq!(bytes, [b'a', 0, 0, 0]);
 }
 
-/// A plugin folder that went away must not stop a connect that needs no plugin, and a filter that names no program would
+/// A plugin that cannot be named must not stop a connect that needs no plugin, and a filter that names no program would
 /// match every one.
 #[skuld::test]
-fn a_program_without_a_folder_is_left_out_and_a_list_of_none_is_no_list() {
+fn a_program_that_cannot_be_named_is_left_out_and_a_list_of_none_is_no_list() {
     let dir = tempfile::tempdir().unwrap();
     let gone = dir.path().join("gone").join("ex-ray.exe");
+    let in_a_file = dir.path().join("file").join("ex-ray.exe");
+    std::fs::write(dir.path().join("file"), b"").unwrap();
+    assert!(AppId::of(&in_a_file).is_err(), "HARNESS: its folder cannot be opened");
     let present = std::env::current_exe().unwrap();
     let ids = |files: &[&PathBuf]| {
         let files = files.iter().map(|&file| file.clone()).collect();
-        ProgramIds::of(&OwnPrograms::of_files(files)).unwrap()
+        ProgramIds::of(&OwnPrograms::of_files(files))
     };
     assert_eq!(
-        ids(&[&gone, &present]),
+        ids(&[&gone, &in_a_file, &present]),
         Some(ProgramIds(vec![AppId::of_present(&present).unwrap()]))
     );
-    assert_eq!(ids(&[&gone]), None);
+    assert_eq!(ids(&[&gone, &in_a_file]), None);
     assert_eq!(ids(&[]), None);
 }
