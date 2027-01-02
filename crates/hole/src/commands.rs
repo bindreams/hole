@@ -379,6 +379,12 @@ fn listed_of(offered: Vec<String>, view: Option<&SettingsView>) -> Vec<String> {
     }
 }
 
+/// What the app knows of the connection, as the `proxy-state-changed` event carries it. Asks the bridge nothing.
+#[tauri::command]
+pub fn get_snapshot(state: State<AppState>) -> crate::state::ProxySnapshot {
+    state.proxy_snapshot()
+}
+
 /// Poll the proxy's status. The exchange commits the observation to the
 /// `ProxyStateCell` (inside `BridgeLink::send`); `seq`, `state` and
 /// `breakdown` all come from the committed snapshot so the frontend applies

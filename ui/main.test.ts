@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as filters from "./filters";
 import * as servers from "./servers";
 import * as sidebar from "./sidebar";
+import * as snapshot from "./snapshot";
 import * as toast from "./toast";
 
 /// Records the interleaving of listen() registrations and invoke() calls
@@ -11,6 +12,15 @@ const callOrder: string[] = [];
 const defaultInvokeImpl = (cmd: string, _args?: unknown): Promise<unknown> => {
   callOrder.push(`invoke:${cmd}`);
   if (cmd === "get_settings") return Promise.resolve({ kind: "none", notice: "" });
+  if (cmd === "get_snapshot")
+    return Promise.resolve({
+      state: "stopped",
+      seq: 0,
+      breakdown: null,
+      bridge_notice: null,
+      disconnect_lifts_block: false,
+      may_still_run: false,
+    });
   if (cmd === "get_proxy_status")
     return Promise.resolve({
       state: "stopped",
@@ -18,7 +28,8 @@ const defaultInvokeImpl = (cmd: string, _args?: unknown): Promise<unknown> => {
       uptime_secs: 0,
       breakdown: null,
       bridge_notice: null,
-      block_in_force: false,
+      disconnect_lifts_block: false,
+      may_still_run: false,
       invalid_filters: [],
       udp_proxy_available: null,
       folder_repair: null,
@@ -48,6 +59,9 @@ function deferred() {
   return { promise, resolve };
 }
 
+/** Runs until no promise can make progress. */
+const settled = () => new Promise<void>((resolve) => setImmediate(resolve));
+
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...a: [string, unknown?]) => invokeMock(...a) }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: (...a: [string, unknown]) => listenMock(...a) }));
 vi.mock("@tauri-apps/plugin-log", () => ({
@@ -74,10 +88,11 @@ vi.mock("./servers", () => ({
   renderServers: vi.fn(),
 }));
 vi.mock("./settings", () => ({ initSettings: vi.fn(), renderSettings: vi.fn(), showTheme: vi.fn() }));
+vi.mock("./snapshot", () => ({ applySnapshot: vi.fn() }));
 vi.mock("./sidebar", () => ({
-  applySnapshot: vi.fn(),
   initSidebar: vi.fn(),
   updateDiagnostics: vi.fn(),
+  passSecondOnGraph: vi.fn(),
   updateMetrics: vi.fn(),
   updatePublicIp: vi.fn().mockResolvedValue(undefined),
   startPublicIpAutoRefresh: vi.fn(),
@@ -157,14 +172,23 @@ describe("init ordering", () => {
     expect(sidebar.startPublicIpAutoRefresh).toHaveBeenCalledTimes(1);
   });
 
-  it("hands what the app says of the connection to the sidebar, from a poll as from an event", async () => {
+  it("shows what the app says of the connection, from a poll as from an event", async () => {
     const handlers = captureListeners();
     const { initDone } = await import("./main");
     await initDone;
-    expect(vi.mocked(sidebar.applySnapshot).mock.calls).toEqual([[expect.objectContaining({ seq: 0 })]]);
-    const event = { seq: 1, state: "connected", bridge_notice: null, breakdown: null, block_in_force: false };
+    await settled();
+    const first = [expect.objectContaining({ seq: 0 })];
+    expect(vi.mocked(snapshot.applySnapshot).mock.calls).toEqual([first, first]);
+    const event = {
+      seq: 1,
+      state: "connected",
+      bridge_notice: null,
+      breakdown: null,
+      disconnect_lifts_block: false,
+      may_still_run: false,
+    };
     await handlers["proxy-state-changed"]({ payload: event });
-    expect(sidebar.applySnapshot).toHaveBeenLastCalledWith(event);
+    expect(snapshot.applySnapshot).toHaveBeenLastCalledWith(event);
   });
 
   it.each([
@@ -181,6 +205,7 @@ describe("init ordering", () => {
     });
     const { initDone } = await import("./main");
     await initDone;
+    await settled();
     expect(vi.mocked(sidebar.setCapabilityFlags).mock.calls).toEqual([[null, null, runs]]);
   });
 
@@ -193,6 +218,7 @@ describe("init ordering", () => {
     });
     const { initDone } = await import("./main");
     await initDone;
+    await settled();
 
     const [ofTheSettings, ofTheFolder] = ["settings-notice", "folder-notice"].map((id) => document.getElementById(id)!);
     expect([ofTheSettings.hidden, ofTheFolder.hidden]).toEqual([false, false]);

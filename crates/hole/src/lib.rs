@@ -17,6 +17,7 @@ pub mod dock_icon;
 pub mod elevation;
 pub mod handover;
 pub mod launch;
+pub mod lockdown_setting;
 pub mod logging;
 pub mod path_management;
 pub mod questions;

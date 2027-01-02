@@ -138,6 +138,7 @@ fn connect(link: &BridgeLink, asked: Asked) -> impl Future<Output = ToggleResult
         Prompts::Allowed,
         async |start: ElevatedStart<'_>| nobody(start),
         async |stop| nobody(stop),
+        || {},
     )
 }
 
@@ -153,6 +154,7 @@ fn disconnect(link: &BridgeLink) -> impl Future<Output = ToggleResult> + '_ {
         Prompts::Allowed,
         async |start: ElevatedStart<'_>| nobody(start),
         async |stop| nobody(stop),
+        || {},
     )
 }
 
@@ -220,8 +222,8 @@ fn disconnect_is_offered_while_this_app_connects() {
     let silent = every_no_answer().into_iter().map(BridgeState::Unanswered);
     for bridge in answered.chain(silent) {
         for block in EVERY_BLOCK {
-            let acts = tray_actions(bridge, Some(OwnChange::Connecting), block);
-            let items = connection_items(&acts, false, block);
+            let acts = tray_actions(bridge, Some(OwnChange::Connecting), block, false);
+            let items = connection_items(&acts, Some(false), block);
             let disconnects = items.iter().filter(|item| item.id == ID_DISCONNECT);
             assert_eq!(disconnects.count(), 1, "{bridge:?} {block:?} {items:?}");
         }
@@ -266,6 +268,7 @@ async fn a_connect_that_succeeds_after_a_disconnect_is_told_as_cancelled() {
         Prompts::Allowed,
         async |start: ElevatedStart<'_>| nobody(start),
         async |stop| nobody(stop),
+        || {},
     )
     .await;
 
@@ -278,32 +281,77 @@ async fn a_connect_that_succeeds_after_a_disconnect_is_told_as_cancelled() {
 async fn a_disconnect_without_a_bridge_ends_a_connect_that_was_not_sent() {
     use crate::bridge_state::ServiceState;
     use ConnectionState::{Connected, Stopped};
+    /// What the app learned after the bridge told that.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Since {
+        Nothing,
+        Gone,
+        Silent,
+    }
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum TakenBack {
         Nothing,
         Unsent,
         OneOfTwoSent,
     }
-    // (what the bridge told last, whether it was seen to be gone since, the Connects, whether the Disconnect is done)
+    // (what the bridge told last, what was learned since, the Connects, whether the Disconnect is done)
     let table = [
-        (Stopped, HostBlock::Open, false, TakenBack::Unsent, true),
-        (Stopped, HostBlock::Open, true, TakenBack::Unsent, true),
-        (Connected, HostBlock::Open, true, TakenBack::Unsent, false),
-        (Connected, HostBlock::Open, false, TakenBack::Unsent, false),
-        (Stopped, HostBlock::KillSwitch, true, TakenBack::Unsent, false),
-        (Stopped, HostBlock::Open, true, TakenBack::OneOfTwoSent, false),
-        (Stopped, HostBlock::Open, true, TakenBack::Nothing, false),
+        (None, Since::Gone, TakenBack::Unsent, true),
+        (None, Since::Silent, TakenBack::Unsent, true),
+        (
+            Some((Connected, HostBlock::Open)),
+            Since::Silent,
+            TakenBack::Unsent,
+            false,
+        ),
+        (None, Since::Nothing, TakenBack::Unsent, true),
+        (
+            Some((Stopped, HostBlock::Open)),
+            Since::Nothing,
+            TakenBack::Unsent,
+            true,
+        ),
+        (Some((Stopped, HostBlock::Open)), Since::Gone, TakenBack::Unsent, true),
+        (
+            Some((Connected, HostBlock::Open)),
+            Since::Gone,
+            TakenBack::Unsent,
+            false,
+        ),
+        (
+            Some((Connected, HostBlock::Open)),
+            Since::Nothing,
+            TakenBack::Unsent,
+            false,
+        ),
+        (
+            Some((Stopped, HostBlock::KillSwitch)),
+            Since::Gone,
+            TakenBack::Unsent,
+            false,
+        ),
+        (
+            Some((Stopped, HostBlock::Open)),
+            Since::Gone,
+            TakenBack::OneOfTwoSent,
+            false,
+        ),
+        (Some((Stopped, HostBlock::Open)), Since::Gone, TakenBack::Nothing, false),
     ];
     for row in table {
-        let (told, block, gone, connects, done) = row;
+        let (told, since, connects, done) = row;
         let link = test_link(test_socket_path("disconnect-no-bridge"), noop_hook());
-        let cover = match block {
-            HostBlock::KillSwitch => crate::state::state_tests::standing(CoverPresence::Live),
-            HostBlock::ConnectFailed | HostBlock::Open => crate::state::CoverReport::NONE,
-        };
-        link.cell().commit_status(told, None, false, cover, false);
-        if gone {
-            link.cell().commit_unanswered(ServiceState::Unmanaged);
+        if let Some((connection, block)) = told {
+            let cover = match block {
+                HostBlock::KillSwitch => crate::state::state_tests::standing(CoverPresence::Live),
+                HostBlock::ConnectFailed | HostBlock::Open | HostBlock::Untold => crate::state::CoverReport::NONE,
+            };
+            link.cell().commit_status(connection, None, false, cover, false);
+        }
+        match since {
+            Since::Nothing => {}
+            Since::Gone => link.cell().commit_unanswered(ServiceState::Unmanaged),
+            Since::Silent => link.cell().commit_silent(),
         }
         let ask = || link.asks().ask(Ask::Connect);
         let _sent = (connects == TakenBack::OneOfTwoSent).then(|| {

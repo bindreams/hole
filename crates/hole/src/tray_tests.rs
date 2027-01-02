@@ -7,7 +7,7 @@
 
 use super::*;
 use crate::bridge_client::ClientError;
-use hole_common::protocol::{BridgeResponse, StartError, NETWORK_BLOCKED_MESSAGE};
+use hole_common::protocol::{BridgeResponse, CoverPresence, StartError, NETWORK_BLOCKED_MESSAGE};
 use std::sync::Mutex;
 
 #[skuld::test]
@@ -18,6 +18,7 @@ fn tray_actions_blocked_offers_retry_and_disconnect() {
         BridgeState::Answered(ConnectionState::Stopped),
         None,
         HostBlock::ConnectFailed,
+        false,
     );
     assert_eq!(a.status, "Blocked — connect failed");
     assert_eq!(a.action_id, ID_BLOCKED_RETRY);
@@ -25,7 +26,12 @@ fn tray_actions_blocked_offers_retry_and_disconnect() {
     assert!(a.show_disconnect, "blocked state must offer the cover-release escape");
 }
 
-const EVERY_BLOCK: [HostBlock; 3] = [HostBlock::Open, HostBlock::ConnectFailed, HostBlock::KillSwitch];
+const EVERY_BLOCK: [HostBlock; 4] = [
+    HostBlock::Open,
+    HostBlock::ConnectFailed,
+    HostBlock::KillSwitch,
+    HostBlock::Untold,
+];
 
 /// Connecting under the kill switch's block keeps the network blocked until the tunnel is up, so Connect stays.
 #[skuld::test]
@@ -33,7 +39,7 @@ fn the_kill_switch_block_offers_disconnect_beside_connect() {
     let answered = BridgeState::Answered(ConnectionState::Stopped);
     let silent = every_no_answer().into_iter().map(BridgeState::Unanswered);
     for bridge in silent.chain([answered]) {
-        let a = tray_actions(bridge, None, HostBlock::KillSwitch);
+        let a = tray_actions(bridge, None, HostBlock::KillSwitch, false);
         assert!(a.show_disconnect, "{bridge:?}");
         assert_eq!((a.action_id, a.action_text), (ID_CONNECT, "Connect"), "{bridge:?}");
         assert_eq!(a.status, bridge.status_text());
@@ -43,10 +49,15 @@ fn the_kill_switch_block_offers_disconnect_beside_connect() {
 #[skuld::test]
 fn disconnect_is_offered_once_with_a_connection_and_not_at_all_with_nothing_to_end() {
     for block in EVERY_BLOCK {
-        let a = tray_actions(BridgeState::Answered(ConnectionState::Connected), None, block);
+        let a = tray_actions(BridgeState::Answered(ConnectionState::Connected), None, block, false);
         assert_eq!((a.action_id, a.show_disconnect), (ID_DISCONNECT, false), "{block:?}");
     }
-    let a = tray_actions(BridgeState::Answered(ConnectionState::Stopped), None, HostBlock::Open);
+    let a = tray_actions(
+        BridgeState::Answered(ConnectionState::Stopped),
+        None,
+        HostBlock::Open,
+        false,
+    );
     assert_eq!((a.action_id, a.show_disconnect), (ID_CONNECT, false));
 }
 
@@ -58,6 +69,7 @@ fn tray_actions_running_and_transition_take_precedence_over_blocked() {
         BridgeState::Answered(ConnectionState::Connected),
         None,
         HostBlock::ConnectFailed,
+        false,
     );
     assert_eq!(running.action_id, ID_DISCONNECT);
     assert!(!running.show_disconnect);
@@ -65,6 +77,7 @@ fn tray_actions_running_and_transition_take_precedence_over_blocked() {
         BridgeState::Answered(ConnectionState::Stopped),
         Some(OwnChange::Connecting),
         HostBlock::ConnectFailed,
+        false,
     );
     assert_eq!(connecting.status, "Connecting...");
     assert!(!connecting.show_disconnect);
@@ -73,19 +86,43 @@ fn tray_actions_running_and_transition_take_precedence_over_blocked() {
 #[skuld::test]
 fn tray_actions_normal_states_unchanged() {
     assert_eq!(
-        tray_actions(BridgeState::Answered(ConnectionState::Stopped), None, HostBlock::Open).action_id,
+        tray_actions(
+            BridgeState::Answered(ConnectionState::Stopped),
+            None,
+            HostBlock::Open,
+            false
+        )
+        .action_id,
         ID_CONNECT
     );
     assert_eq!(
-        tray_actions(BridgeState::Answered(ConnectionState::Stopped), None, HostBlock::Open).status,
+        tray_actions(
+            BridgeState::Answered(ConnectionState::Stopped),
+            None,
+            HostBlock::Open,
+            false
+        )
+        .status,
         "Disconnected"
     );
     assert_eq!(
-        tray_actions(BridgeState::Answered(ConnectionState::Connected), None, HostBlock::Open).action_id,
+        tray_actions(
+            BridgeState::Answered(ConnectionState::Connected),
+            None,
+            HostBlock::Open,
+            false
+        )
+        .action_id,
         ID_DISCONNECT
     );
     assert_eq!(
-        tray_actions(BridgeState::Answered(ConnectionState::Connected), None, HostBlock::Open).status,
+        tray_actions(
+            BridgeState::Answered(ConnectionState::Connected),
+            None,
+            HostBlock::Open,
+            false
+        )
+        .status,
         "Connected"
     );
 }
@@ -227,21 +264,15 @@ fn a_dashboard_is_told_what_its_power_button_does_not_say() {
 
 /// The connection an elevated run made is up, whatever the bridge could not save about it.
 #[skuld::test]
-async fn an_elevated_connect_that_was_not_recorded_is_running() {
-    use crate::state::state_tests::{noop_hook, serve_router, status_response, test_link, test_socket_path};
-    use axum::{routing::get, Json, Router};
+fn an_elevated_connect_that_was_not_recorded_is_running() {
+    use crate::state::state_tests::{noop_hook, test_link, test_socket_path};
     let path = test_socket_path("elevated-unrecorded");
-    let bridge = Router::new().route(
-        hole_common::protocol::ROUTE_STATUS,
-        get(|| async { Json(status_response(ConnectionState::Connected)) }),
-    );
-    let _bridge = serve_router(&path, bridge).await;
     let link = test_link(path, noop_hook());
 
     let asked = link.asks().ask(crate::asked::Ask::Connect);
 
     let reply = StartReply::Error(StartError::TargetNotRecorded);
-    let outcome = settle_elevated_start(&link, link.begin_elevated_run(), &asked, reply).await;
+    let outcome = settle_elevated_start(&link, link.begin_elevated_run(), &asked, reply, &|| {});
 
     assert_eq!(outcome, Ok(ToggleOutcome::Unrecorded(UNRECORDED.into())));
     assert!(link.cell().snapshot().running(), "the app shows the connection");
@@ -286,6 +317,7 @@ async fn a_connect_taken_back_while_it_waits_ends_at_once() {
             Prompts::Allowed,
             async |start: ElevatedStart<'_>| panic!("nobody was asked: {start:?}"),
             async |stop| panic!("nobody was asked: {stop:?}"),
+            || {},
         ));
         assert!(poll_once(connect.as_mut()).is_pending(), "{name}: it waits");
 
@@ -323,16 +355,19 @@ async fn a_failed_connect_is_not_shown_over_an_unblock_after_it() {
         );
     let _bridge = serve_router(&path, bridge).await;
     let link = test_link(path, noop_hook());
-    let mut connect = Box::pin(carry_out(
+    let connect = carry_out(
         &link,
         Errand::Connect(link.asks().ask(crate::asked::Ask::Connect)),
         false,
         Prompts::Allowed,
         async |start: ElevatedStart<'_>| panic!("nobody was asked: {start:?}"),
         async |stop| panic!("nobody was asked: {stop:?}"),
-    ));
+        || {},
+    );
+    connect.await.unwrap_err();
+    let mut status = Box::pin(link.send(PlainRequest::Status));
     tokio::select! {
-        ended = connect.as_mut() => panic!("ended before its Status: {ended:?}"),
+        answer = status.as_mut() => panic!("it was answered: {answer:?}"),
         _ = status_arrived.recv() => {}
     }
 
@@ -340,7 +375,7 @@ async fn a_failed_connect_is_not_shown_over_an_unblock_after_it() {
 
     assert!(matches!(unblocked, Ok(BridgeResponse::Ack)), "{unblocked:?}");
     answer.notify_one();
-    connect.await.unwrap_err();
+    status.await.unwrap();
     assert_eq!(
         link.cell().snapshot().connection(),
         crate::state::ShownConnection::Stopped
@@ -375,6 +410,7 @@ async fn a_connect_waits_for_a_change_and_asks_for_no_settings_after_it() {
         Prompts::Allowed,
         async |start: ElevatedStart<'_>| panic!("nobody was asked: {start:?}"),
         async |stop| panic!("nobody was asked: {stop:?}"),
+        || {},
     ));
     assert!(poll_once(connect.as_mut()).is_pending(), "it waits for the change");
 
@@ -386,38 +422,18 @@ async fn a_connect_waits_for_a_change_and_asks_for_no_settings_after_it() {
     }
 }
 
-/// The Status after an elevated run may tell nothing. The answer that the run brought back is shown all the same.
+/// The answer that the run brought back is shown at once, and the Status that is asked for tells of the block.
 #[skuld::test]
-async fn an_elevated_success_is_shown_with_or_without_the_status_after_it() {
-    use crate::state::state_tests::{noop_hook, serve_router, standing, status_response, test_link, test_socket_path};
-    use axum::{routing::get, Json, Router};
-    let tells = || {
-        Router::new().route(
-            hole_common::protocol::ROUTE_STATUS,
-            get(|| async { Json(status_response(ConnectionState::Connected)) }),
-        )
-    };
+fn an_elevated_success_is_shown_before_the_status_after_it() {
+    use crate::state::state_tests::{noop_hook, standing, test_link, test_socket_path};
     let cases = [
-        ("start", false, tells(), ToggleOutcome::Running, HostBlock::Open),
-        (
-            "start-mute",
-            false,
-            Router::new(),
-            ToggleOutcome::Running,
-            HostBlock::KillSwitch,
-        ),
-        (
-            "stop-mute",
-            true,
-            Router::new(),
-            ToggleOutcome::Stopped,
-            HostBlock::Open,
-        ),
+        (false, ToggleOutcome::Running, HostBlock::KillSwitch),
+        (true, ToggleOutcome::Stopped, HostBlock::Open),
     ];
-    for (name, is_stop, bridge, outcome, block) in cases {
-        let path = test_socket_path(&format!("elevated-{name}"));
-        let _bridge = serve_router(&path, bridge).await;
-        let link = test_link(path, noop_hook());
+    for (is_stop, outcome, block) in cases {
+        let link = test_link(test_socket_path("elevated-shown"), noop_hook());
+        let rechecks = std::cell::Cell::new(0);
+        let recheck = || rechecks.set(rechecks.get() + 1);
         link.cell().commit_status(
             ConnectionState::Stopped,
             None,
@@ -427,15 +443,16 @@ async fn an_elevated_success_is_shown_with_or_without_the_status_after_it() {
         );
 
         let settled = if is_stop {
-            settle_elevated_stop(&link, StopReply::Stopped).await
+            settle_elevated_stop(&link, StopReply::Stopped, &recheck)
         } else {
             let asked = link.asks().ask(crate::asked::Ask::Connect);
-            settle_elevated_start(&link, link.begin_elevated_run(), &asked, StartReply::Started).await
+            let began = link.begin_elevated_run();
+            settle_elevated_start(&link, began, &asked, StartReply::Started, &recheck)
         };
 
-        assert_eq!(settled, Ok(outcome), "{name}");
+        assert_eq!((settled, rechecks.get()), (Ok(outcome), 1), "stop: {is_stop}");
         let snap = link.cell().snapshot();
-        assert_eq!((snap.running(), snap.block()), (!is_stop, block), "{name}");
+        assert_eq!((snap.running(), snap.block()), (!is_stop, block), "stop: {is_stop}");
     }
 }
 
@@ -453,10 +470,11 @@ async fn an_elevated_connect_that_a_disconnect_overtook_is_not_shown_as_connecte
     let link = test_link(path, noop_hook());
     let asked = link.asks().ask(crate::asked::Ask::Connect);
     let began = link.begin_elevated_run();
+    let _disconnect = link.asks().ask_disconnect();
     let stopped = link.stop(&[]).await;
     assert!(matches!(stopped, Ok(BridgeResponse::Ack)), "{stopped:?}");
 
-    let _ = settle_elevated_start(&link, began, &asked, StartReply::Started).await;
+    let _ = settle_elevated_start(&link, began, &asked, StartReply::Started, &|| {});
 
     assert!(!link.cell().snapshot().running());
 }
@@ -514,11 +532,11 @@ async fn a_disconnect_withdraws_the_ways_out_only_from_a_block_the_bridge_could_
             };
             answer.expect(&case);
             let snap = link.cell().snapshot();
-            let acts = tray_actions(snap.bridge, None, snap.block());
+            let acts = tray_actions(snap.bridge, None, snap.block(), snap.may_still_run());
             let escapes = escape_items(
                 snap.block(),
                 acts.under_way,
-                snap.lockdown_enabled,
+                snap.lockdown.shown(),
                 acts.show_disconnect,
             );
             assert_eq!(escapes, offered, "{case}");
@@ -526,16 +544,44 @@ async fn a_disconnect_withdraws_the_ways_out_only_from_a_block_the_bridge_could_
     }
 }
 
-// lockdown_menu_label =================================================================================================
+// lockdown_item =======================================================================================================
 
 #[skuld::test]
-fn lockdown_enabled_but_absent_renders_warning_label() {
-    // enabled && == Absent must never render silent green — it is a warning.
-    let label = lockdown_menu_label(true, CoverPresence::Absent);
-    assert!(
-        label.to_lowercase().contains("warning") || label.contains('!'),
-        "enabled+absent must signal a warning, got {label:?}"
-    );
+fn the_lockdown_item_shows_the_setting_and_warns_of_a_missing_cover() {
+    use crate::state::state_tests::standing;
+    use CoverPresence::{Absent, Indeterminate, Live, Recorded, Unreachable};
+    let on = ("lockdown_off", "Lockdown: On", true, true);
+    let not_engaged = ("lockdown_off", "Lockdown: On (warning: not engaged)", true, true);
+    let off = ("lockdown_on", "Lockdown", false, true);
+    let unknown = ("lockdown_unknown", "Lockdown: Unknown", false, false);
+    // (the setting, the standing cover, what a click asks for, the item's text, its tick, whether it can be clicked)
+    let table = [
+        (Some(true), Some(Live), on),
+        (Some(true), Some(Recorded), on),
+        (Some(true), Some(Indeterminate), on),
+        (Some(true), Some(Unreachable), on),
+        (Some(true), None, on),
+        (Some(true), Some(Absent), not_engaged),
+        (Some(false), Some(Absent), off),
+        (Some(false), Some(Live), off),
+        (Some(false), None, off),
+        (None, None, unknown),
+        (None, Some(Absent), unknown),
+        (None, Some(Unreachable), unknown),
+    ];
+    for (enabled, cover, (id, text, ticked, clickable)) in table {
+        let item = LockdownItem {
+            id,
+            text,
+            ticked,
+            clickable,
+        };
+        assert_eq!(
+            lockdown_item(enabled, cover.map(standing)),
+            item,
+            "{enabled:?} {cover:?}"
+        );
+    }
 }
 
 /// A transient cover that may still block does not stand in for the kill switch's own: the label still warns, and the
@@ -555,25 +601,13 @@ fn an_unconfirmed_release_offers_unblock_and_keeps_the_lockdown_warning() {
         let (enabled, cover, connect_failed) =
             crate::state::observed_lockdown(&Ok(status)).expect("a Status tells the covers");
         (
-            lockdown_menu_label(enabled, cover.standing),
+            lockdown_item(Some(enabled), Some(cover)).text,
             unblock_in_menu(ConnectionState::Stopped, None, enabled, cover, connect_failed),
         )
     };
     let not_engaged = "Lockdown: On (warning: not engaged)";
-    assert_eq!(answer(false), (not_engaged.to_owned(), false));
-    assert_eq!(answer(true), (not_engaged.to_owned(), true));
-}
-
-#[skuld::test]
-fn lockdown_live_renders_on_label() {
-    let label = lockdown_menu_label(true, CoverPresence::Live);
-    assert!(label.to_lowercase().contains("on") || label.to_lowercase().contains("lockdown"));
-}
-
-#[skuld::test]
-fn lockdown_off_renders_plain_label() {
-    let label = lockdown_menu_label(false, CoverPresence::Absent);
-    assert!(!label.to_lowercase().contains("warning"));
+    assert_eq!(answer(false), (not_engaged, false));
+    assert_eq!(answer(true), (not_engaged, true));
 }
 
 // update_items ========================================================================================================
@@ -761,7 +795,7 @@ fn escape_items_offers_unblock_and_disconnect_independently() {
         let block = cell.snapshot().block();
         for disconnect in [false, true] {
             assert_eq!(
-                escape_items(block, false, false, disconnect),
+                escape_items(block, false, Some(false), disconnect),
                 EscapeItems { disconnect, unblock },
                 "{cover:?} offers_disconnect={disconnect}"
             );
@@ -780,8 +814,8 @@ fn unblock_in_menu(
     let cell = crate::state::ProxyStateCell::new();
     cell.commit_status(connection, None, lockdown_enabled, cover, connect_failed);
     let snap = cell.snapshot();
-    let acts = tray_actions(snap.bridge, own, snap.block());
-    connection_items(&acts, snap.lockdown_enabled, snap.block())
+    let acts = tray_actions(snap.bridge, own, snap.block(), snap.may_still_run());
+    connection_items(&acts, snap.lockdown.shown(), snap.block())
         .iter()
         .any(|item| item.id == ID_UNBLOCK)
 }
@@ -853,7 +887,7 @@ fn a_connect_or_disconnect_of_the_bridges_own_is_named_and_can_be_countered() {
                 (ID_CONNECT, "Connect"),
             ),
         ] {
-            let acts = tray_actions(BridgeState::Answered(connection), None, block);
+            let acts = tray_actions(BridgeState::Answered(connection), None, block, false);
             assert_eq!(acts.status, status, "{block:?}");
             assert_eq!((acts.action_id, acts.action_text), action, "{connection:?} {block:?}");
             assert!(!acts.show_disconnect, "{connection:?} {block:?}");
@@ -869,28 +903,28 @@ fn this_apps_own_change_names_the_status_over_what_the_bridge_reports() {
             (OwnChange::Connecting, "Connecting..."),
             (OwnChange::Disconnecting, "Disconnecting..."),
         ] {
-            let acts = tray_actions(BridgeState::Answered(connection), Some(own), HostBlock::Open);
+            let acts = tray_actions(BridgeState::Answered(connection), Some(own), HostBlock::Open, false);
             assert_eq!(acts.status, status, "{connection:?}");
         }
     }
 }
 
 #[cfg(target_os = "windows")]
-const UNBLOCK_ADVICE: &str = "\
-Restart the computer. If the network is still blocked after that, choose Unblock Network again.
-
-Without a restart, run these as an administrator. In PowerShell:
+const UNLOCK_BY_HAND: &str = "\
+In PowerShell:
 Stop-Service -Name HoleBridge -Force
-hole bridge unlock";
+(Start-Process -Wait -PassThru -FilePath hole -ArgumentList 'bridge', 'unlock').ExitCode
+
+The number it prints is the result. 0 means the block is lifted. Anything else means unlock refused, could not lift \
+the block, or could not save that the kill switch is off: run both lines again.";
 
 #[cfg(target_os = "macos")]
-const UNBLOCK_ADVICE: &str = "\
-Restart the computer. If the network is still blocked after that, choose Unblock Network again.
-
-Without a restart, run these as an administrator. In Terminal:
+const UNLOCK_BY_HAND: &str = "\
+In Terminal:
 sudo launchctl bootout system/com.hole.bridge
 sudo /Applications/Hole.app/Contents/MacOS/hole bridge unlock
 
+If the first one answers that it could not find the service, it is already stopped: run the next one.
 If the last one answers that a bridge is running, wait a moment and run it again.";
 
 const NO_ANSWER_YET: &str = "Hole has not answered, so the network may still be blocked.";
@@ -899,7 +933,15 @@ const REFUSED: &str =
 const UNREACHABLE: &str = "Hole's background service could not be reached, so the network may still be blocked.";
 
 fn unblock_text(what: &str) -> String {
-    format!("{what}\n\n{UNBLOCK_ADVICE}")
+    format!(
+        "{what}\n\n\
+         1. If an uninstall, a repair or an update of Hole is in progress, let it finish. Then choose Unblock Network \
+         again.\n\
+         2. If none is in progress, or it does not finish, write down the commands of step 3, because a restart closes \
+         this message. Then restart the computer and choose Unblock Network again.\n\
+         3. If you still have no internet after that, or you cannot restart, run these as \
+         an administrator. {UNLOCK_BY_HAND}"
+    )
 }
 
 /// An Unblock clicked in the tray against `bridge`, whose person is told of the silence at once: the bound is over
@@ -1595,7 +1637,7 @@ fn tray_names_a_bridge_that_did_not_answer() {
         ),
     ];
     for (why, status) in table {
-        let a = tray_actions(BridgeState::Unanswered(why), None, HostBlock::Open);
+        let a = tray_actions(BridgeState::Unanswered(why), None, HostBlock::Open, false);
         assert_eq!(a.status, status, "{why:?}");
         // Connect is the existing route to the install, repair and access prompts.
         assert_eq!(a.action_id, ID_CONNECT, "{why:?}");
@@ -1605,23 +1647,31 @@ fn tray_names_a_bridge_that_did_not_answer() {
 
 #[skuld::test]
 fn tray_tooltip_names_the_connection_state() {
-    let a = tray_actions(BridgeState::Answered(ConnectionState::Connected), None, HostBlock::Open);
+    let a = tray_actions(
+        BridgeState::Answered(ConnectionState::Connected),
+        None,
+        HostBlock::Open,
+        false,
+    );
     assert_eq!(tray_tooltip(&a), "Hole: Connected");
     let a = tray_actions(
         BridgeState::Answered(ConnectionState::Stopped),
         Some(OwnChange::Connecting),
         HostBlock::Open,
+        false,
     );
     assert_eq!(tray_tooltip(&a), "Hole: Connecting...");
 }
 
-/// Every state of a bridge that did not answer.
+/// Every state of a bridge that did not answer, and told of no connection.
 fn every_no_answer() -> Vec<crate::bridge_state::NoAnswer> {
     use crate::bridge_state::{NoAnswer, ServiceState};
     use crate::setup::BridgeInstallStatus::*;
     use hole_bridge::disable_record::DisabledBy;
     let mut all = vec![
+        NoAnswer::NotYet(ConnectionState::Stopped),
         NoAnswer::NoAccess,
+        NoAnswer::Silent(ConnectionState::Stopped),
         NoAnswer::Unreachable(ServiceState::Unmanaged),
         NoAnswer::Unreachable(ServiceState::Unreadable),
     ];
@@ -1640,14 +1690,19 @@ fn every_no_answer() -> Vec<crate::bridge_state::NoAnswer> {
 }
 
 #[skuld::test]
-fn a_blocked_host_is_named_over_a_bridge_that_did_not_answer() {
+fn a_failed_connect_hides_no_reason_why_the_bridge_does_not_answer() {
+    use crate::bridge_state::NoAnswer;
     // The host is fail-closed whatever this account can learn of the bridge: Retry and Disconnect stay offered.
     for why in every_no_answer() {
-        let a = tray_actions(BridgeState::Unanswered(why), None, HostBlock::ConnectFailed);
-        assert_eq!(a.status, "Blocked — connect failed", "{why:?}");
+        let a = tray_actions(BridgeState::Unanswered(why), None, HostBlock::ConnectFailed, false);
+        let status = match why {
+            NoAnswer::NotYet(_) => "Blocked — connect failed",
+            NoAnswer::NoAccess | NoAnswer::Silent(_) | NoAnswer::Unreachable(_) => why.status_text(),
+        };
+        assert_eq!(a.status, status, "{why:?}");
         assert_eq!(a.action_id, ID_BLOCKED_RETRY, "{why:?}");
         assert!(a.show_disconnect, "{why:?}");
-        assert_eq!(tray_tooltip(&a), "Hole: Blocked — connect failed", "{why:?}");
+        assert_eq!(tray_tooltip(&a), format!("Hole: {status}"), "{why:?}");
     }
 }
 
@@ -1659,7 +1714,7 @@ fn a_transition_is_named_over_a_bridge_that_did_not_answer() {
                 (OwnChange::Connecting, "Connecting...", ID_DISCONNECT),
                 (OwnChange::Disconnecting, "Disconnecting...", ID_CONNECT),
             ] {
-                let a = tray_actions(BridgeState::Unanswered(why), Some(own), block);
+                let a = tray_actions(BridgeState::Unanswered(why), Some(own), block, false);
                 let case = format!("{why:?} block={block:?} {own:?}");
                 assert_eq!(a.status, status, "{case}");
                 assert_eq!(a.action_id, action_id, "{case}");
@@ -1673,3 +1728,11 @@ fn a_transition_is_named_over_a_bridge_that_did_not_answer() {
 mod click_tests;
 #[path = "tray_tests/not_admitted_tests.rs"]
 mod not_admitted_tests;
+#[path = "tray_tests/report_order_tests.rs"]
+mod report_order_tests;
+#[path = "tray_tests/silent_bridge_tests.rs"]
+mod silent_bridge_tests;
+#[path = "tray_tests/told_first_tests.rs"]
+mod told_first_tests;
+#[path = "tray_tests/unblock_advice_tests.rs"]
+mod unblock_advice_tests;

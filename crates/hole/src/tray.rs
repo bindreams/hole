@@ -7,12 +7,12 @@ use crate::elevation::report::{StartReply, StopReply};
 use crate::elevation::{prompt_elevation, ElevatedStart, ElevatedStop, ElevationResult};
 use crate::questions::{InstallStop, Panicked, Questions};
 use crate::setup::{InstallGate, CHANGE_IN_PROGRESS_ERROR};
-use crate::state::{AppState, BridgeLink, CoverReport, ExchangeStart, HostBlock, OwnChange, ProxySnapshot};
+use crate::state::{
+    AppState, BridgeLink, CoverReport, EscapeItems, ExchangeStart, HostBlock, OwnChange, ProxySnapshot,
+};
 use crate::toggle::{ToggleOutcome, ToggleResult};
 use hole::tray_icons;
-use hole_common::protocol::{
-    BridgeResponse, ConnectionState, CoverPresence, Leftover, PlainRequest, StartError, StopError,
-};
+use hole_common::protocol::{BridgeResponse, ConnectionState, Leftover, PlainRequest, StartError, StopError};
 use hole_common::version::ReleaseVersion;
 use tauri::ipc::Channel;
 use tauri::menu::{CheckMenuItem, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -223,7 +223,12 @@ const ID_AUTOSTART: &str = "autostart";
 const ID_SETTINGS: &str = "settings";
 const ID_EXIT: &str = "exit";
 const ID_VERSION_WITHDRAWN: &str = "version_withdrawn";
-const ID_LOCKDOWN: &str = "lockdown";
+/// A click on it turns Lockdown on.
+const ID_LOCKDOWN_ON: &str = "lockdown_on";
+/// A click on it turns Lockdown off.
+const ID_LOCKDOWN_OFF: &str = "lockdown_off";
+/// It cannot be clicked.
+const ID_LOCKDOWN_UNKNOWN: &str = "lockdown_unknown";
 const ID_BLOCKED_RETRY: &str = "blocked_retry";
 const ID_UNBLOCK: &str = "unblock";
 
@@ -232,7 +237,7 @@ const UNBLOCK_ITEM_LABEL: &str = "Unblock Network (disconnects, turns Lockdown o
 /// What the person is told of the answer to a change of Lockdown: `None` where there is nothing to say.
 ///
 /// A 5xx from the bridge (e.g. turning the switch off failed to release a cover) is an `Ok(BridgeResponse::Error)`, not
-/// an `Err`. It must be shown: the checkmark snaps back while the host may still be blocked.
+/// an `Err`. It must be shown: the host may still be blocked.
 fn lockdown_dialog_message(response: &Result<BridgeResponse, ClientError>) -> Option<String> {
     match response {
         Ok(BridgeResponse::Ack) => None,
@@ -263,14 +268,10 @@ fn lockdown_dialog_message(response: &Result<BridgeResponse, ClientError>) -> Op
     }
 }
 
-/// How long an Unblock, its connection included, may go unanswered before the person is told so. Nothing else follows
-/// from it: the request stays open.
-const UNBLOCK_ANSWER_BOUND: std::time::Duration = std::time::Duration::from_secs(10);
-
 /// Why an Unblock has not, or not yet, lifted the block.
 #[derive(Debug, PartialEq, Eq)]
 enum UnblockProblem {
-    /// No answer within [`UNBLOCK_ANSWER_BOUND`]. It may still come.
+    /// No answer within [`ANSWER_BOUND`](crate::state::ANSWER_BOUND). It may still come.
     NoAnswerYet,
     /// The bridge could not be reached, or its answer could not be used.
     Unreachable,
@@ -292,12 +293,20 @@ impl UnblockProblem {
 }
 
 /// `what` happened, and what the person can do when the bridge does not lift the block.
+///
+/// The steps are the same in every state of the bridge service, which can change while the message is read. Their order
+/// matters: a restart during a change of the service can leave it disabled. A restart also closes the message, and the
+/// app started then may offer no Unblock Network.
 fn unblock_advice(what: &str) -> String {
+    let by_hand = crate::platform::unlock_by_hand();
     format!(
         "{what}, so the network may still be blocked.\n\n\
-         Restart the computer. If the network is still blocked after that, choose Unblock Network again.\n\n\
-         Without a restart, run these as an administrator. {}",
-        crate::platform::unlock_by_hand()
+         1. If an uninstall, a repair or an update of Hole is in progress, let it finish. Then choose Unblock Network \
+         again.\n\
+         2. If none is in progress, or it does not finish, write down the commands of step 3, because a restart closes \
+         this message. Then restart the computer and choose Unblock Network again.\n\
+         3. If you still have no internet after that, or you cannot restart, run these as \
+         an administrator. {by_hand}"
     )
 }
 
@@ -309,26 +318,21 @@ async fn unblock_telling(
     bound: impl std::future::Future<Output = ()>,
     tell: impl Fn(String, Message),
 ) {
-    let mut answer = std::pin::pin!(link.unblock(&asked));
-    let in_time = tokio::select! {
-        biased;
-        response = &mut answer => Some(response),
-        () = bound => None,
+    let advised = std::sync::atomic::AtomicBool::new(false);
+    let advise = async {
+        bound.await;
+        warn!("tray: unblock has no answer yet");
+        tell(UnblockProblem::NoAnswerYet.message(), asked.unanswered());
+        advised.store(true, std::sync::atomic::Ordering::Relaxed);
     };
-    if let Some(response) = in_time {
-        if let Err(problem) = unblock_outcome(&response) {
-            tell(problem.message(), asked.failed());
-        }
-        return;
-    }
-    warn!("tray: unblock has no answer yet");
-    tell(UnblockProblem::NoAnswerYet.message(), asked.unanswered());
-    let Err(problem) = unblock_outcome(&answer.await) else {
+    let answer = crate::state::tell_while_unanswered(link.unblock(&asked), advise).await;
+    let Err(problem) = unblock_outcome(&answer) else {
         return;
     };
+    // No await from here on: an Exit begun during one would quit the app before the person is told.
     let failed = asked.failed();
-    // The advice has been given: only the bridge's own words are news, and that Hole did not exit after all.
-    if matches!(problem, UnblockProblem::Failed(_)) || failed.ends_exit() {
+    // Once the advice has been given, only the bridge's own words are news, and that Hole did not exit after all.
+    if !advised.into_inner() || matches!(problem, UnblockProblem::Failed(_)) || failed.ends_exit() {
         tell(problem.message(), failed);
     }
 }
@@ -339,11 +343,11 @@ async fn change_lockdown(link: &BridgeLink, mut asked: Asked, repaint: impl Fn()
     let failure = lockdown_dialog_message(&response).map(|message| (message, asked.failed()));
     drop(asked);
     repaint();
-    let _ = link.send(PlainRequest::Status).await;
-    repaint();
     if let Some((message, failed)) = failure {
         tell(message, failed);
     }
+    let _ = link.send(PlainRequest::Status).await;
+    repaint();
 }
 
 /// Shows `text` until the person has closed it, on a thread of its own.
@@ -391,16 +395,36 @@ fn unblock_outcome(response: &Result<BridgeResponse, ClientError>) -> Result<(),
 
 // Tray creation =======================================================================================================
 
-/// Tray label for the lockdown toggle from the intent and the measured
+/// The Lockdown item of the menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LockdownItem {
+    /// What a click asks for.
+    id: &'static str,
+    text: &'static str,
+    ticked: bool,
+    clickable: bool,
+}
+
+/// The Lockdown item from the intent and the measured
 /// standing cover. `enabled && standing == Absent` is a warning state, never
 /// silent green. Every non-`Absent` reading — including
 /// `Indeterminate`/`Unreachable`, an uncertain probe — renders as engaged: an
 /// uncertain probe must never resolve toward "nothing is blocking".
-fn lockdown_menu_label(enabled: bool, standing: CoverPresence) -> String {
-    match (enabled, !standing.is_present()) {
-        (true, false) => "Lockdown: On".into(),
-        (true, true) => "Lockdown: On (warning: not engaged)".into(),
-        (false, _) => "Lockdown".into(),
+///
+/// A click asks for the opposite of what is shown, so a setting that nobody told of cannot be clicked.
+fn lockdown_item(enabled: Option<bool>, cover: Option<CoverReport>) -> LockdownItem {
+    let is_absent = cover.is_some_and(|cover| !cover.standing.is_present());
+    let (id, text, ticked, clickable) = match enabled {
+        None => (ID_LOCKDOWN_UNKNOWN, "Lockdown: Unknown", false, false),
+        Some(false) => (ID_LOCKDOWN_ON, "Lockdown", false, true),
+        Some(true) if is_absent => (ID_LOCKDOWN_OFF, "Lockdown: On (warning: not engaged)", true, true),
+        Some(true) => (ID_LOCKDOWN_OFF, "Lockdown: On", true, true),
+    };
+    LockdownItem {
+        id,
+        text,
+        ticked,
+        clickable,
     }
 }
 
@@ -412,19 +436,23 @@ struct TrayActions {
     status: &'static str,
     action_id: &'static str,
     action_text: &'static str,
-    /// Offer Disconnect beside the primary action: nothing runs, and it lifts the block.
+    /// Offer Disconnect beside a primary action that connects: nothing runs and it lifts the block, the bridge fell
+    /// silent while it disconnected, or a connection [may still run](ProxySnapshot::may_still_run).
     show_disconnect: bool,
     /// A connect or a disconnect is under way: this app's own, or one that the bridge tells of.
     under_way: bool,
 }
 
-fn tray_actions(bridge: BridgeState, own: Option<OwnChange>, block: HostBlock) -> TrayActions {
+fn tray_actions(bridge: BridgeState, own: Option<OwnChange>, block: HostBlock, may_still_run: bool) -> TrayActions {
     let connection = own.map_or(bridge.connection(), OwnChange::connection);
     let under_way = connection.is_under_way();
     let idle = !under_way && !connection.is_connected();
     if block == HostBlock::ConnectFailed && idle {
         return TrayActions {
-            status: "Blocked — connect failed",
+            status: match bridge.is_named_over_a_failed_connect() {
+                true => bridge.status_text(),
+                false => "Blocked — connect failed",
+            },
             action_id: ID_BLOCKED_RETRY,
             action_text: "Retry",
             show_disconnect: true,
@@ -448,7 +476,9 @@ fn tray_actions(bridge: BridgeState, own: Option<OwnChange>, block: HostBlock) -
         status,
         action_id,
         action_text,
-        show_disconnect: idle && block.in_force(),
+        show_disconnect: (idle && block.escapes().disconnect)
+            || (own.is_none() && bridge.fell_silent_while_disconnecting())
+            || may_still_run,
         under_way,
     }
 }
@@ -458,24 +488,18 @@ fn tray_tooltip(acts: &TrayActions) -> String {
     format!("Hole: {}", acts.status)
 }
 
-/// Which escape items from a fail-closed cover the menu should render — both
-/// are independent and may apply at once. Both release every cover;
-/// `disconnect` leaves Lockdown on, `unblock` turns it off. Both are shown when both apply.
-/// A user must never be unable to release a cover, so the menu favours more escapes over fewer, never fewer
-/// for the sake of a tidier menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct EscapeItems {
-    disconnect: bool,
-    unblock: bool,
-}
-
-/// Resolve which escape items to show. The two conditions are independent.
-/// `unblock` follows what may block, whatever the connection does. While a connect or a disconnect is under way under
-/// Lockdown that is more than the last report says: a connect installs the block before it ends.
-fn escape_items(block: HostBlock, under_way: bool, lockdown_enabled: bool, offers_disconnect: bool) -> EscapeItems {
+/// The items to show beside the primary action: Disconnect where `offers_disconnect`, and Unblock
+/// [over a block](HostBlock::escapes), whatever the connection does. `unblock` is also offered while a connect or
+/// disconnect is under way under Lockdown, whatever the last report says: a connect installs the block before it ends.
+fn escape_items(
+    block: HostBlock,
+    under_way: bool,
+    lockdown_enabled: Option<bool>,
+    offers_disconnect: bool,
+) -> EscapeItems {
     EscapeItems {
         disconnect: offers_disconnect,
-        unblock: block.in_force() || (under_way && lockdown_enabled),
+        unblock: block.escapes().unblock || (under_way && lockdown_enabled == Some(true)),
     }
 }
 
@@ -488,7 +512,7 @@ struct ConnectionItem {
 
 /// The primary action, then the escapes on offer, in menu order. Each can be used: what is under way gives way to it, or
 /// it waits for that.
-fn connection_items(acts: &TrayActions, lockdown_enabled: bool, block: HostBlock) -> Vec<ConnectionItem> {
+fn connection_items(acts: &TrayActions, lockdown_enabled: Option<bool>, block: HostBlock) -> Vec<ConnectionItem> {
     let escapes = escape_items(block, acts.under_way, lockdown_enabled, acts.show_disconnect);
     let mut items = vec![ConnectionItem {
         id: acts.action_id,
@@ -497,7 +521,10 @@ fn connection_items(acts: &TrayActions, lockdown_enabled: bool, block: HostBlock
     if escapes.disconnect {
         items.push(ConnectionItem {
             id: ID_DISCONNECT,
-            text: "Disconnect (lifts the block)",
+            text: match block.escapes().disconnect {
+                true => "Disconnect (lifts the block)",
+                false => "Disconnect",
+            },
         });
     }
     if escapes.unblock {
@@ -507,6 +534,26 @@ fn connection_items(acts: &TrayActions, lockdown_enabled: bool, block: HostBlock
         });
     }
     items
+}
+
+/// What the menu and the tooltip show of a snapshot.
+#[derive(Debug)]
+struct TrayView {
+    acts: TrayActions,
+    connection: Vec<ConnectionItem>,
+    lockdown: LockdownItem,
+}
+
+impl TrayView {
+    fn of(snap: &ProxySnapshot) -> Self {
+        let (block, lockdown) = (snap.block(), snap.lockdown.shown());
+        let acts = tray_actions(snap.bridge, snap.own_change(), block, snap.may_still_run());
+        Self {
+            connection: connection_items(&acts, lockdown, block),
+            lockdown: lockdown_item(lockdown, snap.current_cover()),
+            acts,
+        }
+    }
 }
 
 /// An update menu item's id. The two kinds carry the version their label shows, so a click acts on
@@ -600,39 +647,27 @@ fn whats_new_target(shown: &ReleaseVersion, stored: &hole::update::UpdateCheck) 
 
 /// Build the tray menu, including an "Install Update" item when `update` carries an offer, and the icon's tooltip.
 ///
-/// `bridge` is the bridge's actual state (from the `ProxyStateCell`,
-/// never persisted config); `own` is what this app is doing to the
-/// connection, rendered as Connecting…/Disconnecting…. `lockdown_enabled`/`cover` render
-/// the standing kill-switch toggle.
+/// `snap` is from the `ProxyStateCell`, never persisted config.
 fn build_tray_menu(
     app: &AppHandle,
     update: &hole::update::UpdateCheck,
-    bridge: BridgeState,
-    own: Option<OwnChange>,
-    lockdown_enabled: bool,
-    cover: CoverReport,
-    block: HostBlock,
+    snap: &ProxySnapshot,
 ) -> Result<(tauri::menu::Menu<tauri::Wry>, String), tauri::Error> {
     // The action item carries the intent its label displays: a click dispatches
     // on the item ID, with no state read at click time.
-    let acts = tray_actions(bridge, own, block);
+    let TrayView {
+        acts,
+        connection,
+        lockdown: item,
+    } = TrayView::of(snap);
 
     let status = MenuItem::with_id(app, ID_STATUS, acts.status, false, None::<&str>)?;
-    let connection = connection_items(&acts, lockdown_enabled, block)
+    let connection = connection
         .into_iter()
         .map(|item| MenuItem::with_id(app, item.id, item.text, true, None::<&str>))
         .collect::<Result<Vec<_>, _>>()?;
     let autostart = CheckMenuItem::with_id(app, ID_AUTOSTART, "Start at Login", true, false, None::<&str>)?;
-    // Checked tracks intent; the warning label covers the enabled-but-inactive
-    // state since a checkmark alone can't signal "armed but not engaged".
-    let lockdown = CheckMenuItem::with_id(
-        app,
-        ID_LOCKDOWN,
-        lockdown_menu_label(lockdown_enabled, cover.standing),
-        true,
-        lockdown_enabled,
-        None::<&str>,
-    )?;
+    let lockdown = CheckMenuItem::with_id(app, item.id, item.text, item.clickable, item.ticked, None::<&str>)?;
     let settings = MenuItem::with_id(app, ID_SETTINGS, "Dashboard...", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
@@ -711,15 +746,7 @@ fn sync_autostart_state(app: &AppHandle, menu: &tauri::menu::Menu<tauri::Wry>) {
 /// bridge-survived-a-GUI-crash case.
 pub fn create_tray(app: &tauri::App) -> Result<TrayIcon, tauri::Error> {
     let snap = app.state::<AppState>().proxy_snapshot();
-    let (menu, tooltip) = build_tray_menu(
-        app.handle(),
-        &hole::update::UpdateCheck::default(),
-        snap.bridge,
-        snap.own,
-        snap.lockdown_enabled,
-        snap.cover,
-        snap.block(),
-    )?;
+    let (menu, tooltip) = build_tray_menu(app.handle(), &hole::update::UpdateCheck::default(), &snap)?;
     let icon = tray_icons::tray_image(snap.running().into());
 
     #[allow(unused_mut)]
@@ -766,15 +793,7 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
         let update_state = handle.state::<hole::update::UpdateState>();
         let update = update_state.rx.borrow().clone();
         let snap = handle.state::<AppState>().proxy_snapshot();
-        match build_tray_menu(
-            &handle,
-            &update,
-            snap.bridge,
-            snap.own,
-            snap.lockdown_enabled,
-            snap.cover,
-            snap.block(),
-        ) {
+        match build_tray_menu(&handle, &update, &snap) {
             Ok((menu, tooltip)) => {
                 sync_autostart_state(&handle, &menu);
                 if let Err(e) = tray.set_tooltip(Some(tooltip)) {
@@ -805,9 +824,9 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
 
 /// The outcome of an elevated run. This app's own connections saw none of it, so `settle` commits what the bridge
 /// answered. Each failure is told as what it was: only a run that the person declined was cancelled.
-async fn settle_elevated_run<R>(run: ElevationResult<R>, settle: impl AsyncFnOnce(R) -> ToggleResult) -> ToggleResult {
+fn settle_elevated_run<R>(run: ElevationResult<R>, settle: impl FnOnce(R) -> ToggleResult) -> ToggleResult {
     match run {
-        ElevationResult::Answered(reply) => settle(reply).await,
+        ElevationResult::Answered(reply) => settle(reply),
         ElevationResult::Failed(failure) => {
             error!(?failure, "the bridge gave the elevated helper no answer");
             Err(send_failed_text(failure.detail))
@@ -820,12 +839,13 @@ async fn settle_elevated_run<R>(run: ElevationResult<R>, settle: impl AsyncFnOnc
     }
 }
 
-/// `began`: see [`BridgeLink::begin_elevated_run`].
-async fn settle_elevated_start(
+/// `began`: see [`BridgeLink::begin_elevated_run`]. `recheck`: see [`carry_out`].
+fn settle_elevated_start(
     link: &BridgeLink,
     began: ExchangeStart,
     asked: &Asked,
     reply: StartReply,
+    recheck: &impl Fn(),
 ) -> ToggleResult {
     let outcome = match &reply {
         StartReply::Started => Ok(ToggleOutcome::Running),
@@ -834,16 +854,16 @@ async fn settle_elevated_start(
     };
     link.start_answered_to_elevated_run(began, asked, &reply.into_answer());
     if outcome.is_ok() {
-        let _ = link.send(PlainRequest::Status).await;
+        recheck();
     }
     outcome
 }
 
-async fn settle_elevated_stop(link: &BridgeLink, reply: StopReply) -> ToggleResult {
+fn settle_elevated_stop(link: &BridgeLink, reply: StopReply, recheck: &impl Fn()) -> ToggleResult {
     match reply {
         StopReply::Stopped => {
             link.stop_answered_to_elevated_run(BridgeResponse::Ack);
-            let _ = link.send(PlainRequest::Status).await;
+            recheck();
             Ok(ToggleOutcome::Stopped)
         }
         StopReply::Error(error) => {
@@ -901,7 +921,7 @@ async fn connect_silently(app: &AppHandle, asked: Asked) -> ToggleResult {
 ///
 /// There is no optimistic state flip and no revert: the bridge exchange
 /// itself commits the observed truth to the `ProxyStateCell`, and the state-sync watcher repaints the tray and notifies
-/// the webview. On failure, one follow-up Status commits
+/// the webview. On failure, a Status that nobody waits for commits
 /// reality — a failed Disconnect cannot re-assert "Connected"
 /// over a stopped tunnel. What is under way meanwhile is shown from the
 /// registry of what the person asked for ([`OwnChange`]). Used by the tray menu items and the
@@ -958,6 +978,12 @@ async fn set_proxy_enabled_inner(app: &AppHandle, toggle: Toggle, prompts: Promp
         prompts,
         async |start: ElevatedStart<'_>| prompt_elevation(app, start).await,
         async |stop: ElevatedStop<'_>| prompt_elevation(app, stop).await,
+        || {
+            let app = app.clone();
+            tauri::async_runtime::spawn(async move {
+                let _ = app.state::<AppState>().bridge_send(PlainRequest::Status).await;
+            });
+        },
     )
     .await
 }
@@ -971,6 +997,11 @@ enum Errand {
 
 /// Sends the request of `errand` to the bridge, to its end. `elevate_start` and `elevate_stop` ask an administrator to
 /// send it.
+///
+/// `recheck` asks the bridge for a Status without waiting for it. It is called where this link did not see all that the
+/// bridge did: a failed exchange may have committed nothing (a Stop that did not run to its end) or a pessimistic false, a
+/// Disconnect may have left something, and the answer to an elevated run says nothing of the block. The person is told
+/// first, since the bridge may never answer.
 async fn carry_out(
     link: &BridgeLink,
     errand: Errand,
@@ -978,24 +1009,30 @@ async fn carry_out(
     prompts: Prompts,
     elevate_start: impl AsyncFnOnce(ElevatedStart<'_>) -> ElevationResult<StartReply>,
     elevate_stop: impl AsyncFnOnce(ElevatedStop<'_>) -> ElevationResult<StopReply>,
+    recheck: impl Fn(),
 ) -> ToggleResult {
     let result = match errand {
         Errand::Connect(mut asked) => {
-            carry_out_connect(link, &mut asked, externally_supervised, prompts, elevate_start).await
+            carry_out_connect(
+                link,
+                &mut asked,
+                externally_supervised,
+                prompts,
+                elevate_start,
+                &recheck,
+            )
+            .await
         }
         Errand::Disconnect(open) => {
-            let result = carry_out_disconnect(link, &open, externally_supervised, prompts, elevate_stop).await;
+            let result =
+                carry_out_disconnect(link, &open, externally_supervised, prompts, elevate_stop, &recheck).await;
             open.end(&result);
             result
         }
     };
-
-    // One linearized Status commits truth: a failed exchange may have committed nothing (a Stop that did not run to
-    // its end) or a pessimistic false, and what a Disconnect left may be a block.
     if matches!(result, Err(_) | Ok(ToggleOutcome::Incomplete(_))) {
-        let _ = link.send(PlainRequest::Status).await;
+        recheck();
     }
-
     result
 }
 
@@ -1005,6 +1042,7 @@ async fn carry_out_connect(
     externally_supervised: bool,
     prompts: Prompts,
     elevate: impl AsyncFnOnce(ElevatedStart<'_>) -> ElevationResult<StartReply>,
+    recheck: &impl Fn(),
 ) -> ToggleResult {
     let outcome = match outcome_for_start_response(&link.send_asked(asked).await) {
         StartDecision::Outcome(outcome) => {
@@ -1015,10 +1053,7 @@ async fn carry_out_connect(
             ElevationDecision::Elevate => {
                 let began = link.begin_elevated_run();
                 let run = elevate(ElevatedStart(asked)).await;
-                settle_elevated_run(run, async |reply| {
-                    settle_elevated_start(link, began, asked, reply).await
-                })
-                .await
+                settle_elevated_run(run, |reply| settle_elevated_start(link, began, asked, reply, recheck))
             }
             // Externally-supervised bridge, or a no-prompt Retry
             // (`connect_silently`): no UAC; fail into Disconnected.
@@ -1047,6 +1082,7 @@ async fn carry_out_disconnect(
     externally_supervised: bool,
     prompts: Prompts,
     elevate: impl AsyncFnOnce(ElevatedStop<'_>) -> ElevationResult<StopReply>,
+    recheck: &impl Fn(),
 ) -> ToggleResult {
     let answer = link.stop(open.let_out()).await;
     if open.is_done_after(&answer) {
@@ -1061,7 +1097,7 @@ async fn carry_out_disconnect(
         StartDecision::NeedsElevation => match decide_elevation(externally_supervised, prompts, true) {
             ElevationDecision::Elevate => {
                 let run = elevate(ElevatedStop(open)).await;
-                settle_elevated_run(run, async |reply| settle_elevated_stop(link, reply).await).await
+                settle_elevated_run(run, |reply| settle_elevated_stop(link, reply, recheck))
             }
             ElevationDecision::Decline(msg) => Err(msg),
         },
@@ -1202,7 +1238,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<AppState>();
-                let bound = tokio::time::sleep(UNBLOCK_ANSWER_BOUND);
+                let bound = tokio::time::sleep(crate::state::ANSWER_BOUND);
                 unblock_telling(&state.link, asked, bound, |text, told| {
                     show_message(&app_handle, "Unblock Network", text, told)
                 })
@@ -1213,16 +1249,16 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
                 rebuild_tray_menu(&app_handle);
             });
         }
-        ID_LOCKDOWN => {
-            // muda flipped the checkmark before this handler ran. The desired
-            // intent is the inverse of the snapshot we rendered from. The
-            // bridge is the authority (last-writer-wins); its answer commits the
-            // new intent, and the Status after it the rest.
-            let desired = !app.state::<AppState>().proxy_snapshot().lockdown_enabled;
-            info!(desired, "tray: lockdown toggled");
-            let ask = if desired { Ask::LockdownOn } else { Ask::LockdownOff };
+        id @ (ID_LOCKDOWN_ON | ID_LOCKDOWN_OFF) => {
+            // The bridge is the authority (last-writer-wins); its answer commits
+            // the new intent, and the Status after it the rest.
+            let ask = match id == ID_LOCKDOWN_ON {
+                true => Ask::LockdownOn,
+                false => Ask::LockdownOff,
+            };
+            info!(?ask, "tray: lockdown toggled");
             let asked = app.state::<AppState>().link.asks().ask(ask);
-            // Takes the flipped checkmark back until the bridge has answered, which can wait for an Unblock.
+            // muda flipped the checkmark before this handler ran. Takes it back until the bridge has answered, which can wait for an Unblock.
             rebuild_tray_menu(app);
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
@@ -1997,9 +2033,14 @@ pub fn spawn_proxy_state_sync(app: &AppHandle) {
 /// tick doubles as the startup reconcile.
 ///
 /// Startup auto-connect is not this loop's concern: it is the bridge's own
-/// decision, applied at each bridge boot. Each tick only shows what the bridge has: its status, and its settings when
-/// another app or account changed them.
+/// decision, applied at each bridge boot. Each tick only shows what the bridge has: its status, and, in a task of their
+/// own, its settings when another app or account changed them.
 pub fn spawn_status_reconciler(app: &AppHandle, _settled: LaunchWindowsSettled) {
+    let follower = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let state = follower.state::<AppState>();
+        match state.settings.follow(&state.link).await {}
+    });
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -2007,7 +2048,8 @@ pub fn spawn_status_reconciler(app: &AppHandle, _settled: LaunchWindowsSettled) 
         loop {
             tick.tick().await;
             let state = app.state::<AppState>();
-            crate::state::poll_status(&state.link, &state.settings).await;
+            let bound = || tokio::time::sleep(crate::state::ANSWER_BOUND);
+            crate::state::poll_status(&state.link, &state.settings, bound).await;
         }
     });
 }

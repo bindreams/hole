@@ -4,6 +4,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import {
   type Command,
   commandFor,
+  disconnectTextFor,
   isSettled,
   offersDisconnect,
   powerBtnClassFor,
@@ -11,27 +12,19 @@ import {
   statusWordClassFor,
 } from "./connection-state";
 import { updatePublicIp } from "./ip-display";
+import { applySnapshot, newestSnapshot, onSnapshot } from "./snapshot";
 import { showToast } from "./toast";
 import type { Snapshot } from "./types";
 
-/// The newest snapshot. This one is older than any of the app's.
-let shown: Snapshot = { seq: -1, state: "stopped", bridge_notice: null, breakdown: null, block_in_force: false };
-
-/** Initialize: bind the click listeners. */
+/** Initialize: draw each snapshot, and bind the click listeners. */
 export function initPowerButton(): void {
+  onSnapshot(draw);
   document.getElementById("power-btn")!.addEventListener("click", () => click(powerCommand));
   document.getElementById("disconnect-btn")!.addEventListener("click", () => click(() => "stop_proxy"));
 }
 
-/**
- * Shows what the app says, unless something newer is shown: snapshots come with each poll, as events and as the answers to
- * clicks, and overtake each other.
- */
-export function applySnapshot(next: Snapshot): void {
-  if (next.seq <= shown.seq) return;
-  const before = shown;
-  shown = next;
-  paint();
+function draw(next: Snapshot, before: Snapshot): void {
+  paint(next);
   // A dashboard that has just opened is not told of what came before it.
   if (before.seq >= 0 && next.breakdown !== null && next.breakdown.seq > before.seq) {
     showToast(next.breakdown.reason, "error");
@@ -39,13 +32,15 @@ export function applySnapshot(next: Snapshot): void {
   if (next.state !== before.state && isSettled(next.state)) void updatePublicIp();
 }
 
-function paint(): void {
-  const { state, bridge_notice, block_in_force } = shown;
+function paint(shown: Snapshot): void {
+  const { state } = shown;
   const word = document.getElementById("status-word")!;
-  word.textContent = statusTextFor(state, bridge_notice);
+  word.textContent = statusTextFor(shown);
   word.className = statusWordClassFor(state);
   document.getElementById("power-btn")!.className = powerBtnClassFor(state);
-  document.getElementById("disconnect-btn")!.hidden = !offersDisconnect(state, block_in_force);
+  const disconnect = document.getElementById("disconnect-btn")!;
+  disconnect.textContent = disconnectTextFor(shown);
+  disconnect.hidden = !offersDisconnect(shown);
 }
 
 // Clicks ==============================================================================================================
@@ -60,11 +55,12 @@ function click(command: () => Command): void {
 }
 
 function powerCommand(): Command {
+  const { state } = newestSnapshot();
   // A disconnect that hangs looks as if the click did nothing.
-  if (shown.state === "disconnecting") {
+  if (state === "disconnecting") {
     showToast("Hole is still disconnecting. The connection may still be active.", "info");
   }
-  return commandFor(shown.state);
+  return commandFor(state);
 }
 
 /// The app answers at once, with what it shows from the click on. What else there is to tell comes once the request has
