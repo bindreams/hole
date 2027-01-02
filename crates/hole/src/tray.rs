@@ -5,6 +5,7 @@ use crate::bridge_client::ClientError;
 use crate::bridge_state::BridgeState;
 use crate::elevation::report::{StartReply, StopReply, UnblockReply};
 use crate::elevation::{prompt_elevation, ElevatedStart, ElevatedStop, ElevatedUnblock, ElevationResult};
+use crate::lockdown_setting::LockdownSetting;
 use crate::questions::{InstallStop, Panicked, Questions};
 use crate::setup::{InstallGate, CHANGE_IN_PROGRESS_ERROR};
 use crate::state::{
@@ -553,16 +554,12 @@ fn tray_tooltip(acts: &TrayActions) -> String {
 
 /// The items to show beside the primary action: Disconnect where `offers_disconnect`, and Unblock
 /// [over a block](HostBlock::escapes), whatever the connection does. `unblock` is also offered while a connect or
-/// disconnect is under way under Lockdown, whatever the last report says: a connect installs the block before it ends.
-fn escape_items(
-    block: HostBlock,
-    under_way: bool,
-    lockdown_enabled: Option<bool>,
-    offers_disconnect: bool,
-) -> EscapeItems {
+/// disconnect is under way, whatever the last report or the published status says, unless Lockdown is known to be off: a
+/// connect installs the block before it ends.
+fn escape_items(block: HostBlock, under_way: bool, lockdown: LockdownSetting, offers_disconnect: bool) -> EscapeItems {
     EscapeItems {
         disconnect: offers_disconnect,
-        unblock: block.escapes().unblock || (under_way && lockdown_enabled == Some(true)),
+        unblock: block.escapes().unblock || (under_way && lockdown.may_bring_a_block(true)),
     }
 }
 
@@ -575,8 +572,8 @@ struct ConnectionItem {
 
 /// The primary action, then the escapes on offer, in menu order. Each can be used: what is under way gives way to it, or
 /// it waits for that.
-fn connection_items(acts: &TrayActions, lockdown_enabled: Option<bool>, block: HostBlock) -> Vec<ConnectionItem> {
-    let escapes = escape_items(block, acts.under_way, lockdown_enabled, acts.show_disconnect);
+fn connection_items(acts: &TrayActions, lockdown: LockdownSetting, block: HostBlock) -> Vec<ConnectionItem> {
+    let escapes = escape_items(block, acts.under_way, lockdown, acts.show_disconnect);
     let mut items = vec![ConnectionItem {
         id: acts.action_id,
         text: acts.action_text,
@@ -609,11 +606,11 @@ struct TrayView {
 
 impl TrayView {
     fn of(snap: &ProxySnapshot) -> Self {
-        let (block, lockdown) = (snap.block(), snap.lockdown.shown());
+        let block = snap.block();
         let acts = tray_actions(snap.bridge, snap.own_change(), block, snap.may_still_run());
         Self {
-            connection: connection_items(&acts, lockdown, block),
-            lockdown: lockdown_item(lockdown, snap.current_cover()),
+            connection: connection_items(&acts, snap.lockdown, block),
+            lockdown: lockdown_item(snap.lockdown.shown(), snap.current_cover()),
             acts,
         }
     }

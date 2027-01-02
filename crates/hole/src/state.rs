@@ -232,6 +232,8 @@ struct Sightings {
     lockdown_events: u64,
     /// How many may have changed the connection.
     connection_events: u64,
+    /// How often the bridge has refused this account.
+    refusals: u64,
     /// [`Self::connection_events`] when the bridge last told of its connection.
     told_at: u64,
     /// The editions of the public status that are older than an answer that was committed.
@@ -245,6 +247,11 @@ impl Sightings {
         match touched {
             Touched::Lockdown => self.lockdown_events += 1,
             Touched::Connection => self.connection_events += 1,
+            Touched::Access => {
+                self.refusals += 1;
+                self.lockdown_events += 1;
+                self.connection_events += 1;
+            }
         }
         cell.commit_block_possible();
     }
@@ -261,6 +268,8 @@ enum Touched {
     /// The connection is as it was: a change of Lockdown while connected leaves it alone.
     Lockdown,
     Connection,
+    /// The bridge refuses this account, which it then tells nothing of what becomes of either.
+    Access,
 }
 
 /// What was so when an exchange began.
@@ -272,6 +281,8 @@ pub struct ExchangeStart {
     lockdown_events: u64,
     /// See [`Sightings::connection_events`].
     connection_events: u64,
+    /// See [`Sightings::refusals`].
+    refusals: u64,
 }
 
 /// Whom the bridge answers in an exchange.
@@ -410,6 +421,7 @@ impl BridgeLink {
             decision,
             lockdown_events: seen.lockdown_events,
             connection_events: seen.connection_events,
+            refusals: seen.refusals,
         }
     }
 
@@ -509,11 +521,12 @@ impl BridgeLink {
         let observation = observed.filter(|shown| !overtaken || !shown.is_answer());
         let failure = result.as_ref().err().and_then(ClientError::send_failure);
         let may_be_carried_out = reached || failure == Some(SendFailureKind::Unanswered);
-        // `None` if this exchange does not show whether the bridge refuses this account.
+        // `None` if this exchange does not show whether the bridge refuses this account. An answer may be from before a
+        // refusal that came since the request was sent.
         let is_account_refused = match (start.asker, result) {
             (Asker::Administrator, _) => None,
             (Asker::ThisAccount, Err(ClientError::PermissionDenied)) => Some(true),
-            (Asker::ThisAccount, _) => reached.then_some(false),
+            (Asker::ThisAccount, _) => (reached && seen.refusals == start.refusals).then_some(false),
         };
         // The bridge says that it refused the request.
         let is_refused = matches!(result, Err(ClientError::Withdrawn));
@@ -566,7 +579,9 @@ impl BridgeLink {
                 if touches_lockdown {
                     seen.happened(Touched::Lockdown, cell);
                 }
-                if has_broken || touches_connection {
+                if is_account_refused == Some(true) {
+                    seen.happened(Touched::Access, cell);
+                } else if has_broken || touches_connection {
                     seen.happened(Touched::Connection, cell);
                 }
                 if is_known {

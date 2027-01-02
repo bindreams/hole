@@ -77,3 +77,9 @@ tests_of_the_orders! { a_status_and_two_commands:
     no_order_of_lockdown_on_and_another_command_shows_an_old_report_as_current(LockdownOn),
     no_order_of_lockdown_off_and_another_command_shows_an_old_report_as_current(LockdownOff),
 }
+
+tests_of_the_orders! { a_late_status_and_an_elevated_command:
+    no_late_status_around_an_elevated_connect_brings_back_what_a_refusal_ended(Start),
+    no_late_status_around_an_elevated_disconnect_brings_back_what_a_refusal_ended(Stop),
+    no_late_status_around_an_elevated_unblock_brings_back_what_a_refusal_ended(Unblock),
+}

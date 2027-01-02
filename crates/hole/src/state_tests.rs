@@ -2247,6 +2247,41 @@ async fn a_change_of_lockdown_commits_only_its_success() {
     }
 }
 
+/// The bridge may have answered it before the refusal, so it says neither that the account has access now nor, if it tells
+/// of Lockdown, what that is now.
+#[skuld::test]
+fn an_answer_to_a_request_from_before_a_refusal_brings_back_nothing_that_it_ended() {
+    let ack = || Ok(BridgeResponse::Ack);
+    let status = || status_of(ConnectionState::Connected, false, CoverPresence::Absent, false);
+    let late: [(ReqKind, Result<BridgeResponse, ClientError>); 4] = [
+        (ReqKind::Status, Ok(status())),
+        (ReqKind::Other, ack()),
+        (ReqKind::LockdownOn, ack()),
+        (ReqKind::Unblock, ack()),
+    ];
+    for (kind, answer) in late {
+        let link = test_link(test_socket_path("late"), noop_hook());
+        record_status(&link, Ok(status()));
+        let sent = link.begin(kind);
+        let refused = Err(ClientError::PermissionDenied);
+        let _unread = link.record(ReqKind::Start, link.begin(ReqKind::Start), &refused, None);
+
+        assert!(link.record(kind, sent, &answer, None).is_none(), "{kind:?}");
+
+        let snap = link.cell().snapshot();
+        assert_eq!((snap.is_refused, snap.lockdown.shown()), (true, None), "{kind:?}");
+
+        // A request from after it does.
+        record_status(&link, Ok(status()));
+        let snap = link.cell().snapshot();
+        assert_eq!(
+            (snap.is_refused, snap.lockdown.shown()),
+            (false, Some(false)),
+            "{kind:?}"
+        );
+    }
+}
+
 /// The bridge reads its state for a Status, and answers a change of the kill switch before that Status arrives. The Status
 /// says what was so before the change, and a Connect can keep the next one waiting for as long as it takes.
 #[skuld::test]

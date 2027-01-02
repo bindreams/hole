@@ -158,6 +158,7 @@ const FATES: [Fate; 3] = [
 ];
 
 struct Case<'a> {
+    /// The connection that the bridge told of before it refused this account, with Lockdown off.
     told: Option<ConnectionState>,
     lines: [Line; 2],
     elevated: Elevated,
@@ -166,6 +167,19 @@ struct Case<'a> {
 }
 
 impl Case<'_> {
+    /// Whether this account knows after the step `at` that Lockdown is off. Once it is refused, it does not.
+    fn is_lockdown_known_off(&self, at: usize) -> bool {
+        let steps: Vec<_> = self.steps.iter().chain(&POLL).take(at + 1).collect();
+        let is_told_off = self.told.is_some();
+        let is_off = match self.elevated {
+            _ if !steps.contains(&&Step::Answered) => is_told_off,
+            Elevated::Unblocked => true,
+            Elevated::UnblockFailed => false,
+            _ => is_told_off,
+        };
+        is_off && !steps.contains(&&Step::Refused)
+    }
+
     /// The first step after which a rule is broken, and how.
     fn broken(&self, tray: &Tray) -> Option<String> {
         let nowhere = PathBuf::new;
@@ -273,13 +287,17 @@ impl Case<'_> {
             if let (Some((_, unblocks)), true, false) = (&mut allowed, is_refusal, is_published) {
                 unblocks.push(true);
             }
+            let now = shown();
+            let is_under_way = matches!(now.0, "Connecting..." | "Reconnecting..." | "Disconnecting...");
+            if is_under_way && now.1 == self.is_lockdown_known_off(at) {
+                return Some(format!("after step {at} {now:?} is shown"));
+            }
             // While its Connect is under way, the app shows that.
             if connect.is_some() {
                 continue;
             }
-            let now = shown();
             if let Some((texts, unblocks)) = &allowed {
-                if !texts.contains(&now.0) || !unblocks.contains(&now.1) {
+                if !texts.contains(&now.0) || !(is_under_way || unblocks.contains(&now.1)) {
                     return Some(format!(
                         "after step {at} {now:?} is shown, which is from before the answer"
                     ));

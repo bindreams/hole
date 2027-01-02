@@ -324,6 +324,8 @@ struct Request<'a> {
     answer: Option<&'a Answer>,
     /// The app has it still: it waits for an earlier request or for the person.
     is_held: bool,
+    /// The elevated run of Hole sends it, so what the bridge answers is no answer to this account.
+    is_elevated: bool,
 }
 
 impl<'a> Request<'a> {
@@ -332,6 +334,7 @@ impl<'a> Request<'a> {
             kind: answer.kind,
             answer: Some(answer),
             is_held: false,
+            is_elevated: false,
         }
     }
 
@@ -351,6 +354,7 @@ impl<'a> Request<'a> {
             kind,
             answer: None,
             is_held,
+            is_elevated: false,
         };
         // The others wait for nothing.
         let can_be_held = matches!(kind, ReqKind::Start | ReqKind::LockdownOn | ReqKind::LockdownOff);
@@ -455,6 +459,8 @@ struct Dashboard {
     /// The text of the Disconnect beside a power button that connects.
     disconnect: Option<&'static str>,
     missing_settings: &'static str,
+    /// It shows the traffic figures, which are from the bridge's answers to this account.
+    has_figures: bool,
 }
 
 impl Dashboard {
@@ -483,6 +489,7 @@ impl Dashboard {
             power_button_disconnects,
             disconnect: is_offered.then_some(text),
             missing_settings,
+            has_figures: wire.bridge_answers,
         }
     }
 }
@@ -690,8 +697,12 @@ impl Case<'_> {
             match *step {
                 Step::Asked(i) => held.push(Held::of(self.requests[i].kind, link.asks())),
                 Step::Sent(i) => {
-                    let kind = self.requests[i].kind;
-                    under_way[i] = Some((Held::sent(kind, link.asks()), begin(kind)));
+                    let Request { kind, is_elevated, .. } = self.requests[i];
+                    let mut start = begin(kind);
+                    if is_elevated {
+                        start.asker = Asker::Administrator;
+                    }
+                    under_way[i] = Some((Held::sent(kind, link.asks()), start));
                 }
                 Step::Ended(i) => {
                     let (held, start) = under_way[i].take().unwrap();
@@ -908,9 +919,30 @@ impl Case<'_> {
         })
     }
 
+    /// The last step up to `until` at which the bridge refused this account.
+    fn last_refusal(&self, until: usize) -> Option<usize> {
+        let refusals = self.ends_until(until).filter(|(.., end)| *end == End::Refused);
+        refusals.map(|(_, at, ..)| at).max()
+    }
+
+    /// Whether the bridge refuses this account at the step `until`, as far as is known: since it did, it has answered
+    /// nothing that this account sent after that.
+    fn is_refused_at(&self, until: usize) -> bool {
+        let Some(refused) = self.last_refusal(until) else {
+            return false;
+        };
+        let is_heard = self.at(Step::Heard).is_some_and(|at| refused < at && at <= until);
+        let mut ends = self.ends_until(until);
+        let is_answered =
+            ends.any(|(i, _, _, end)| end.is_answer() && !self.requests[i].is_elevated && self.sent(i) > refused);
+        !is_heard && !is_answered
+    }
+
     /// The Lockdown setting as the newest word says it at the step `until`, and whether that is certain: a change that left
-    /// open whether it was carried out, and would have made it the same, makes it uncertain. `None` if nobody told of it since
-    /// the bridge last refused this account, or if such a change may have made it another. A change that is under way has changed nothing yet.
+    /// open whether it was carried out, and would have made it the same, makes it uncertain. `None` if such a change may have
+    /// made it another, or if nobody told of it since the bridge last refused this account. A Status that was sent before the
+    /// refusal may tell what was so before it, and what a change does while the account is refused says nothing of a later
+    /// one. A change that is under way has changed nothing yet.
     fn lockdown_at(&self, until: usize) -> Option<(bool, bool)> {
         struct Change {
             request: usize,
@@ -935,19 +967,19 @@ impl Case<'_> {
         let changes: Vec<_> = changes.collect();
         let done = || changes.iter().filter(|change| change.end == End::Done);
 
-        let refusals = self.ends_until(until).filter(|(.., end)| *end == End::Refused);
-        let refused = refusals.map(|(_, at, ..)| at).max();
+        let refused = self.last_refusal(until);
 
         // For each word: the step from which on it is true, when it came, the value, and the change that it is of.
         let told = self.ends_until(until).filter_map(|(i, at, _, end)| match end {
             End::Told(report) => Some((Some(self.sent(i)), at, report.lockdown, None)),
             _ => None,
         });
+        let told = told.filter(|(since, ..)| *since > refused);
         let first = self.told.filter(|_| refused.is_none());
         let words = first.map(|told| (None, 0, told.lockdown, None)).into_iter();
-        let words = words
-            .chain(told)
-            .chain(done().map(|change| (Some(change.at), change.at, change.turns, Some(change.request))));
+        let changed = done().filter(|change| !self.is_refused_at(change.at));
+        let changed = changed.map(|change| (Some(change.at), change.at, change.turns, Some(change.request)));
+        let words = words.chain(told).chain(changed);
         let is_newer = |change: &Change, since: Option<usize>, by: Option<usize>| {
             // The bridge may have carried out the Unblock that took it back after it.
             let took_it_back = by.is_some_and(|by| {
@@ -1285,6 +1317,14 @@ impl Case<'_> {
                 dashboard.missing_settings
             ));
         }
+        let is_connection_known = !is_stopped || text == text_of(ConnectionState::Stopped);
+        let has_figures = is_connection_known && !self.is_refused_at(self.steps.len());
+        if dashboard.has_figures != has_figures {
+            broken.push(format!(
+                "the dashboard shows figures={} at {text:?}",
+                dashboard.has_figures
+            ));
+        }
         let failure = self.failed(tray).filter(|(.., over)| own.is_none() && *over == text);
         let word = own.unwrap_or(text);
         let is_shown_right = match failure {
@@ -1329,10 +1369,17 @@ impl Case<'_> {
                 "a block is possible, though the bridge told of none and nothing since can have made one".to_owned(),
             );
         }
-        // Under Lockdown it is there while a connect or a disconnect is under way, be it still in the app: it takes it back.
-        let is_under_lockdown = menu.lockdown.0.starts_with("Lockdown: On")
-            && matches!(line, "Connecting..." | "Reconnecting..." | "Disconnecting...");
-        if is_known_open && menu.offers_unblock() && !is_under_lockdown {
+        // While a connect or a disconnect is under way, be it still in the app, only a Lockdown that is known to be off is a
+        // reason to hide it: a connect brings its block before it ends.
+        let known = self.lockdown_at(self.steps.len());
+        let is_under_way = matches!(line, "Connecting..." | "Reconnecting..." | "Disconnecting...");
+        if is_under_way && !matches!(known, Some((false, _))) && !menu.offers_unblock() {
+            broken.push(format!(
+                "Unblock Network is not offered at {line:?}, and Lockdown may be on"
+            ));
+        }
+        let may_bring_one = is_under_way && known != Some((false, true));
+        if is_known_open && menu.offers_unblock() && !may_bring_one {
             broken.push("Unblock Network is offered, and nothing is blocked".to_owned());
         }
         for (place, disconnect) in [
@@ -1356,7 +1403,6 @@ impl Case<'_> {
         }
 
         // Lockdown.
-        let known = self.lockdown_at(self.steps.len());
         let (item, ticked, clickable) = menu.lockdown;
         let (shown, is_warning) = match item {
             "Lockdown: Unknown" => (None, false),
@@ -1610,6 +1656,41 @@ pub(crate) async fn a_status_and_two_commands(tray: &Tray, first: ReqKind) -> Fi
                             findings.check(&[first, second, status], &steps, &tolds).await;
                         }
                     }
+                }
+            }
+        }
+    }
+    findings
+}
+
+/// The answer to a Status that was sent before the bridge refused this account and that comes after that, beside this
+/// command of an elevated run.
+pub(crate) async fn a_late_status_and_an_elevated_command(tray: &Tray, kind: ReqKind) -> Findings<'_> {
+    let answers = every_answer().await;
+    let each = one_of_each(&answers);
+    let tolds = tolds(&FEW_REPORTS);
+    let statuses = each.iter().filter(|a| matches!(a.end, End::Told(_)));
+    let statuses: Vec<_> = statuses.map(|a| Request::ended(a)).collect();
+    let refusals = each
+        .iter()
+        .filter(|a| a.end == End::Refused && COMMANDS.contains(&a.kind));
+    let commands = Request::each(kind, &each).into_iter().filter(|command| {
+        // The helper reports only what the bridge answered.
+        let is_reported = command.answer.is_none_or(|answer| answer.end.is_answer());
+        is_reported && !command.is_held
+    });
+    let commands = commands.map(|command| Request {
+        is_elevated: true,
+        ..command
+    });
+    let commands: Vec<_> = commands.collect();
+    let mut findings = Findings::new(tray);
+    for refused in refusals.map(|a| Request::ended(a)) {
+        for (status, command) in statuses.iter().flat_map(|s| commands.iter().map(move |c| (*s, *c))) {
+            for before in [[Step::Sent(0), Step::Sent(1)], [Step::Sent(1), Step::Sent(0)]] {
+                for after in interleaved(&[Step::Ended(0)], &command.steps(2)) {
+                    let steps = [&before[..], &[Step::Ended(1)], &after].concat();
+                    findings.check(&[status, refused, command], &steps, &tolds).await;
                 }
             }
         }

@@ -543,12 +543,7 @@ async fn a_disconnect_withdraws_the_ways_out_only_from_a_block_the_bridge_could_
             answer.expect(&case);
             let snap = link.cell().snapshot();
             let acts = tray_actions(snap.bridge, None, snap.block(), snap.may_still_run());
-            let escapes = escape_items(
-                snap.block(),
-                acts.under_way,
-                snap.lockdown.shown(),
-                acts.show_disconnect,
-            );
+            let escapes = escape_items(snap.block(), acts.under_way, snap.lockdown, acts.show_disconnect);
             assert_eq!(escapes, offered, "{case}");
         }
     }
@@ -805,9 +800,40 @@ fn escape_items_offers_unblock_and_disconnect_independently() {
         let block = cell.snapshot().block();
         for disconnect in [false, true] {
             assert_eq!(
-                escape_items(block, false, Some(false), disconnect),
+                escape_items(block, false, LockdownSetting::Told(false), disconnect),
                 EscapeItems { disconnect, unblock },
                 "{cover:?} offers_disconnect={disconnect}"
+            );
+        }
+    }
+}
+
+#[skuld::test]
+fn escape_items_offers_unblock_while_something_is_under_way_unless_lockdown_is_known_to_be_off() {
+    use LockdownSetting::{Asked, Open, Told, Untold};
+    let asked = |before, enabled| Asked {
+        before,
+        after: Some(enabled),
+    };
+    // (the setting, whether Unblock is offered while something is under way)
+    let table = [
+        (Told(true), true),
+        (Told(false), false),
+        (Untold, true),
+        (Open, true),
+        (asked(Some(false), true), true),
+        (asked(None, true), true),
+        (asked(Some(true), false), true),
+        (asked(Some(false), false), false),
+        (asked(None, false), true),
+    ];
+    for (lockdown, unblock) in table {
+        for (under_way, unblock) in [(true, unblock), (false, false)] {
+            let disconnect = false;
+            assert_eq!(
+                escape_items(HostBlock::Open, under_way, lockdown, disconnect),
+                EscapeItems { disconnect, unblock },
+                "{lockdown:?} under_way={under_way}"
             );
         }
     }
@@ -825,7 +851,7 @@ fn unblock_in_menu(
     cell.commit_status(connection, None, lockdown_enabled, cover, connect_failed);
     let snap = cell.snapshot();
     let acts = tray_actions(snap.bridge, own, snap.block(), snap.may_still_run());
-    connection_items(&acts, snap.lockdown.shown(), snap.block())
+    connection_items(&acts, snap.lockdown, snap.block())
         .iter()
         .any(|item| item.id == ID_UNBLOCK)
 }

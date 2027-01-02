@@ -11,7 +11,7 @@ use crate::state::state_tests::{
     noop_hook, poll_once, serve_router, standing, status_response, test_link, test_link_reading, test_socket_path,
     PublicPlace,
 };
-use crate::state::{ProxyStateCell, ReqKind};
+use crate::state::{OwnRequest, ProxyStateCell, ReqKind};
 use hole_bridge::public_status::{PublicBlock, PublicConnection, PublicStatus, Publication};
 use hole_common::edition::Edition;
 use std::cell::Cell;
@@ -45,13 +45,14 @@ fn offers_unblock(link: &BridgeLink) -> bool {
 #[skuld::test]
 fn no_access_table() {
     use PublicConnection::{Connected, Connecting, Disconnected, Disconnecting};
-    // (the connection, the status line, the icon, the menu without a block and over one, the dashboard's state)
+    // (the connection, the status line, the icon, the menu without a block and over one, the dashboard's state). What is
+    // under way may bring a block: this account does not know that Lockdown is off.
     type Row<'a> = (PublicConnection, &'a str, bool, &'a [&'a str], &'a [&'a str], &'a str);
     #[rustfmt::skip]
     let table: [Row; 4] = [
         (Connected, "Connected", true, &[DISCONNECT], &[DISCONNECT, UNBLOCK_ITEM_LABEL], "connected"),
-        (Connecting, "Connecting...", false, &[DISCONNECT], &[DISCONNECT, UNBLOCK_ITEM_LABEL], "connecting"),
-        (Disconnecting, "Disconnecting...", false, &[CONNECT], &[CONNECT, UNBLOCK_ITEM_LABEL], "disconnecting"),
+        (Connecting, "Connecting...", false, &[DISCONNECT, UNBLOCK_ITEM_LABEL], &[DISCONNECT, UNBLOCK_ITEM_LABEL], "connecting"),
+        (Disconnecting, "Disconnecting...", false, &[CONNECT, UNBLOCK_ITEM_LABEL], &[CONNECT, UNBLOCK_ITEM_LABEL], "disconnecting"),
         (Disconnected, "Disconnected", false, &[CONNECT], &[CONNECT, LIFTS, UNBLOCK_ITEM_LABEL], "stopped"),
     ];
     let mut rows = vec![(
@@ -327,6 +328,49 @@ async fn an_account_that_lost_its_access_is_shown_no_setting_of_lockdown() {
     }
 }
 
+/// The connect installs the block of Lockdown before it ends, and what is published can say "no block" until then.
+#[skuld::test]
+async fn a_connect_under_way_of_a_refused_account_offers_unblock_over_a_published_block_of_none() {
+    let run = async {
+        // What the bridge told of Lockdown before it refused this account.
+        for told in [None, Some(false), Some(true)] {
+            let (app, mut prompts, _bridge) = App::refused().await;
+            if let Some(enabled) = told {
+                let cover = standing(CoverPresence::Absent);
+                app.link
+                    .cell()
+                    .commit_status(ConnectionState::Stopped, None, enabled, cover, false);
+            }
+            app.place
+                .publish("e", status(PublicConnection::Disconnected, PublicBlock::Off));
+            app.poll().await;
+            assert_eq!(shown(&app.link), ("Disconnected", vec![CONNECT]), "{told:?}");
+
+            let mut clicked = click(&app, Click::Connect);
+            let helper = prompt_of(&mut clicked, &mut prompts).await.allow().await;
+            let under_way = shown(&app.link);
+            drop(helper);
+            clicked.await.unwrap();
+
+            let expected = ("Connecting...", vec![DISCONNECT, UNBLOCK_ITEM_LABEL]);
+            assert_eq!(under_way, expected, "{told:?}");
+        }
+    };
+    LocalSet::new().run_until(run).await;
+}
+
+#[skuld::test]
+fn a_connect_under_way_offers_no_unblock_while_lockdown_is_known_to_be_off() {
+    let cell = ProxyStateCell::new();
+    let cover = standing(CoverPresence::Absent);
+    cell.commit_status(ConnectionState::Stopped, None, false, cover, false);
+    cell.commit_refused(Some(status(PublicConnection::Disconnected, PublicBlock::Off)));
+    cell.show_own_request(Some(OwnRequest::Connect), None);
+    let view = TrayView::of(&cell.snapshot());
+    let items: Vec<_> = view.connection.iter().map(|item| item.text).collect();
+    assert_eq!((view.acts.status, items), ("Connecting...", vec![DISCONNECT]));
+}
+
 /// The bridge refuses this account right after it has answered it.
 #[skuld::test]
 async fn an_answer_to_the_account_itself_is_not_covered_by_what_came_before_it() {
@@ -444,7 +488,7 @@ async fn a_newer_state_is_shown_as_soon_as_the_helper_ends() {
 
             assert_eq!(
                 shown(&app.link),
-                ("Disconnecting...", vec![CONNECT]),
+                ("Disconnecting...", vec![CONNECT, UNBLOCK_ITEM_LABEL]),
                 "{:?}",
                 action.click
             );
