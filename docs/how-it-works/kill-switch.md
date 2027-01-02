@@ -14,7 +14,7 @@ holds it as a ruleset that Hole loads into the `pf` packet filter.
 
 While the block is in force, an outgoing connection is allowed only if it is one of these:
 
-- traffic to the machine itself (loopback), multicast between its programs included;
+- traffic to the machine itself (loopback), multicast and broadcast between its programs included;
 - traffic through Hole's own {term}`TUN` device, so [everything the tunnel carries](tun.md) flows normally;
 - traffic to your {term}`Shadowsocks` server's address, from any program, since Hole's own connection to it has to leave
   outside the tunnel;

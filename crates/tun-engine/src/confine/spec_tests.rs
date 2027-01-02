@@ -168,8 +168,8 @@ fn the_ipv6_confinement_blocks_all_ipv6_but_loopback_the_link_and_the_server() {
         (ConnectV6, Permit, Condition::LoopbackFlag),
         (ConnectV6, Permit, Condition::RemoteIp(Ipv6Addr::LOCALHOST.into())),
         (ConnectV6, Block, Condition::Any),
-        (ConnectV6, Permit, Condition::LoopbackMulticast(Family::V6)),
-        (PacketV6, Permit, Condition::LoopbackGroup),
+        (ConnectV6, Permit, Condition::LoopbackGroup(Family::V6)),
+        (PacketV6, Permit, Condition::LoopbackGroup(Family::V6)),
         (PacketV6, Block, Condition::Group),
     ]
     .into_iter()

@@ -55,10 +55,8 @@ pub enum Condition {
     LoopbackNet { addr: IpAddr, l4: L4, remote_port: u16 },
     /// Match the WFP loopback flag.
     LoopbackFlag,
-    /// Match multicast by the loopback interface.
-    LoopbackMulticast(Family),
-    /// Match multicast and broadcast by the loopback interface. At the PACKET layers only.
-    LoopbackGroup,
+    /// Match multicast and broadcast by the loopback interface.
+    LoopbackGroup(Family),
     /// Match one remote address, on ANY port. For the Shadowsocks server the
     /// missing port condition is deliberate: `server_port` has no validation
     /// forbidding 53 (a standard censorship-evasion configuration), and
@@ -79,8 +77,7 @@ pub enum Condition {
 impl From<link::Condition> for Condition {
     fn from(condition: link::Condition) -> Self {
         match condition {
-            link::Condition::LoopbackMulticast(family) => Condition::LoopbackMulticast(family),
-            link::Condition::LoopbackGroup => Condition::LoopbackGroup,
+            link::Condition::LoopbackGroup(family) => Condition::LoopbackGroup(family),
             link::Condition::Group => Condition::Group,
             link::Condition::Message(message) => Condition::Link(message),
         }
@@ -208,8 +205,7 @@ pub fn ipv6(server_ip: IpAddr) -> ConfineSpec {
     ];
     for entry in link::entries(Family::V6) {
         let name = match entry.condition {
-            link::Condition::LoopbackMulticast(_) => "ipv6-confine-loopback-multicast-permit",
-            link::Condition::LoopbackGroup => "ipv6-confine-loopback-packet-permit",
+            link::Condition::LoopbackGroup(_) => "ipv6-confine-loopback-multicast-permit",
             link::Condition::Group => "ipv6-confine-multicast-block",
             link::Condition::Message(_) => "ipv6-confine-link-permit",
         };

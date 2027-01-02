@@ -53,7 +53,7 @@ pub const LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS: [GUID; 2] = [
     GUID::from_u128(0x227bca1d_5415_4421_a5da_bf5babe1c556), // block-all V6 (boot-time)
 ];
 
-/// The permits of multicast over loopback.
+/// The permits of multicast and broadcast over loopback.
 const LOOPBACK_GROUP_GUIDS: [GUID; 4] = [
     GUID::from_u128(0x05384119_6e03_48ce_b14d_ec5c16ab7cf0), // CONNECT V4
     GUID::from_u128(0xe811a9de_a95e_4642_bf13_2566b070d773), // CONNECT V6
@@ -138,7 +138,7 @@ pub enum KeyKind {
     Program(usize),
     /// Blocks packets to multicast and broadcast addresses.
     MulticastBlock,
-    /// Permits multicast over loopback, at one stage. No other loopback permit matches it.
+    /// Permits multicast and broadcast over loopback, at one stage. No other loopback permit matches it.
     LoopbackGroup(Stage),
     /// Permits one message of the link at one stage.
     Link(MessageKind, Stage),
@@ -296,8 +296,7 @@ impl Key {
     pub(crate) fn of_entry(entry: &Entry) -> Self {
         use crate::link::Condition;
         let kind = match entry.condition {
-            Condition::LoopbackMulticast(_) => KeyKind::LoopbackGroup(Stage::Connect),
-            Condition::LoopbackGroup => KeyKind::LoopbackGroup(Stage::Packet),
+            Condition::LoopbackGroup(_) => KeyKind::LoopbackGroup(entry.stage),
             Condition::Group => KeyKind::MulticastBlock,
             Condition::Message(message) => KeyKind::Link(message.kind, entry.stage),
         };

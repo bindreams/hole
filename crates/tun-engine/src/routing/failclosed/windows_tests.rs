@@ -490,8 +490,8 @@ fn lockdown_spec_lets_loopback_and_the_messages_of_the_link_out_and_no_other_mul
         assert_eq!(
             held,
             [
-                (PacketV4, Permit, Condition::LoopbackGroup),
-                (PacketV6, Permit, Condition::LoopbackGroup),
+                (PacketV4, Permit, Condition::LoopbackGroup(Family::V4)),
+                (PacketV6, Permit, Condition::LoopbackGroup(Family::V6)),
                 (ConnectV6, Permit, link(0)),
                 (PacketV6, Permit, link(0)),
                 (ConnectV6, Permit, link(1)),
@@ -504,8 +504,8 @@ fn lockdown_spec_lets_loopback_and_the_messages_of_the_link_out_and_no_other_mul
                 (PacketV6, Permit, link(4)),
                 (ConnectV4, Permit, link(5)),
                 (PacketV4, Permit, link(5)),
-                (ConnectV4, Permit, Condition::LoopbackMulticast(Family::V4)),
-                (ConnectV6, Permit, Condition::LoopbackMulticast(Family::V6)),
+                (ConnectV4, Permit, Condition::LoopbackGroup(Family::V4)),
+                (ConnectV6, Permit, Condition::LoopbackGroup(Family::V6)),
                 (PacketV4, Block, Condition::Group),
                 (PacketV6, Block, Condition::Group),
             ]
@@ -1773,8 +1773,7 @@ fn no_spec_keeps_a_filter_whose_content_can_differ_from_what_is_stored() {
                 | Condition::LocalInterface(_)
                 | Condition::AppId(_)
                 | Condition::Link(_)
-                | Condition::LoopbackMulticast(_)
-                | Condition::LoopbackGroup
+                | Condition::LoopbackGroup(_)
                 | Condition::Group => true,
             };
             let deleted_first = guids(&spec.pre_delete).contains(&f.guid);

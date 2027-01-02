@@ -143,16 +143,14 @@ impl FilterLifetime {
 pub enum Condition {
     /// Match the WFP loopback flag (`FWP_CONDITION_FLAG_IS_LOOPBACK`).
     Loopback,
-    /// Match multicast by the loopback interface.
-    LoopbackMulticast(Family),
-    /// Match multicast and broadcast by the loopback interface. At the PACKET layers only.
-    LoopbackGroup,
+    /// Match multicast and broadcast by the loopback interface.
+    LoopbackGroup(Family),
     /// Match the loopback network by `FWPM_CONDITION_IP_REMOTE_ADDRESS` range: V4 is 127.0.0.0/8, V6 is ::1/128 (the
     /// carried `IpAddr` selects only the family). `IS_LOOPBACK` is not reliably set at either ALE layer in some
     /// elevated environments, so the flag permit alone leaves a loopback flow denied by block-all. At CONNECT the
     /// remote is the destination and at RECV_ACCEPT the peer, both loopback for a loopback flow, so one range matches
     /// on all four layers. At CONNECT it co-exists with the [`Condition::Loopback`] flag permit; at RECV_ACCEPT it is
-    /// the only matcher. Multicast over loopback has the group as its remote: [`Condition::LoopbackMulticast`] matches it.
+    /// the only matcher. Multicast over loopback has the group as its remote: [`Condition::LoopbackGroup`] matches it.
     LoopbackNet(IpAddr),
     /// Match a single remote host address (`FWPM_CONDITION_IP_REMOTE_ADDRESS`).
     RemoteIp(IpAddr),
@@ -179,8 +177,7 @@ pub enum Condition {
 impl From<crate::link::Condition> for Condition {
     fn from(condition: crate::link::Condition) -> Self {
         match condition {
-            crate::link::Condition::LoopbackMulticast(family) => Condition::LoopbackMulticast(family),
-            crate::link::Condition::LoopbackGroup => Condition::LoopbackGroup,
+            crate::link::Condition::LoopbackGroup(family) => Condition::LoopbackGroup(family),
             crate::link::Condition::Group => Condition::Group,
             crate::link::Condition::Message(message) => Condition::Link(message),
         }
@@ -759,8 +756,7 @@ unsafe fn add_filter(
     let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::new();
     match &f.condition {
         Condition::Loopback => conditions.push(link::loopback()),
-        Condition::LoopbackMulticast(family) => conditions = link::loopback_multicast(*family, &mut link_masks),
-        Condition::LoopbackGroup => conditions = link::loopback_to_a_group(),
+        Condition::LoopbackGroup(family) => conditions = link::loopback_to_a_group(*family, &mut link_masks),
         // IP_REMOTE_ADDRESS against the loopback range (layer-independent). addr and mask are host byte order, like
         // the RemoteIp(V4) arm's `u32::from`.
         Condition::LoopbackNet(IpAddr::V4(_)) => {

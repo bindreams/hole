@@ -4,7 +4,7 @@ use windows::Win32::NetworkManagement::IpHelper::IF_TYPE_SOFTWARE_LOOPBACK;
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows::Win32::Networking::WinSock::{NlatBroadcast, NlatMulticast};
 
-use super::{multicast, Destinations, Family, Layer, LinkMessage};
+use super::{groups, Destinations, Family, Layer, LinkMessage};
 
 /// What the conditions on a remote address point at. It must outlive the add of their filter.
 #[derive(Default)]
@@ -99,18 +99,12 @@ fn remote_in(destinations: Destinations, masks: &mut Masks) -> Vec<FWPM_FILTER_C
     }
 }
 
-/// Match multicast by the loopback interface, at any layer. It does not carry the WFP loopback flag, and its remote
-/// address is the group's. The copy that a computer hears of its own multicast by another adapter has that adapter's type.
-pub(crate) fn loopback_multicast(family: Family, masks: &mut Masks) -> Vec<FWPM_FILTER_CONDITION0> {
+/// Match what goes to any of [`groups`] by the loopback interface, at any layer. Multicast does not carry the WFP
+/// loopback flag, and its remote address is the group's. The copy that a computer hears of its own multicast by another
+/// adapter has that adapter's type.
+pub(crate) fn loopback_to_a_group(family: Family, masks: &mut Masks) -> Vec<FWPM_FILTER_CONDITION0> {
     let mut conditions = vec![by_the_loopback_interface()];
-    conditions.extend(remote_in(multicast(family), masks));
-    conditions
-}
-
-/// Match a packet to a multicast or broadcast address by the loopback interface.
-pub(crate) fn loopback_to_a_group() -> Vec<FWPM_FILTER_CONDITION0> {
-    let mut conditions = vec![by_the_loopback_interface()];
-    conditions.extend(to_a_group());
+    conditions.extend(remote_in(groups(family), masks));
     conditions
 }
 

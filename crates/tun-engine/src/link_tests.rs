@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use super::{multicast, Destinations, Family, LINK_MESSAGES};
+use super::{groups, Destinations, Family, LINK_MESSAGES};
 
 const UDP: u8 = 17;
 const ICMPV6: u8 = 58;
@@ -14,14 +14,17 @@ fn holds(destinations: Destinations, address: IpAddr) -> bool {
 }
 
 #[skuld::test]
-fn multicast_is_every_group_and_no_address_of_one_computer() {
+fn groups_are_multicast_and_the_broadcasts_of_loopback_and_no_address_of_one_computer() {
     let table = [
         ("224.0.0.0", true),
         ("239.255.255.255", true),
         ("223.255.255.255", false),
         ("240.0.0.0", false),
-        ("255.255.255.255", false),
+        ("255.255.255.255", true),
+        ("255.255.255.254", false),
+        ("127.255.255.255", true),
         ("127.0.0.1", false),
+        ("192.168.1.255", false),
         ("ff02::fb", true),
         ("ff0e::1", true),
         ("fe80::1", false),
@@ -30,7 +33,7 @@ fn multicast_is_every_group_and_no_address_of_one_computer() {
     ];
     for (address, expected) in table {
         let address: IpAddr = address.parse().unwrap();
-        assert_eq!(holds(multicast(Family::of(address)), address), expected, "{address}");
+        assert_eq!(holds(groups(Family::of(address)), address), expected, "{address}");
     }
 }
 
