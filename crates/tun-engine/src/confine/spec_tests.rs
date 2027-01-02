@@ -1,7 +1,7 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use super::*;
-use crate::link::{Destinations, LINK_MESSAGES};
+use crate::link::{Destinations, Family, LINK_MESSAGES};
 
 const TUN_LUID: u64 = 0x1234_5678_9abc_def0;
 const SERVER_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
@@ -168,9 +168,9 @@ fn the_ipv6_confinement_blocks_all_ipv6_but_loopback_the_link_and_the_server() {
         (ConnectV6, Permit, Condition::LoopbackFlag),
         (ConnectV6, Permit, Condition::RemoteIp(Ipv6Addr::LOCALHOST.into())),
         (ConnectV6, Block, Condition::Any),
+        (ConnectV6, Permit, Condition::LoopbackMulticast(Family::V6)),
+        (PacketV6, Permit, Condition::LoopbackGroup),
         (PacketV6, Block, Condition::Group),
-        (ConnectV6, Permit, Condition::LoopbackInterface),
-        (PacketV6, Permit, Condition::LoopbackInterface),
     ]
     .into_iter()
     .chain(link)

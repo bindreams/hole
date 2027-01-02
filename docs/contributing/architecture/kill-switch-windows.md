@@ -14,14 +14,14 @@ provider and a sublayer with fixed GUIDs:
 | --------------------------------- | -------------------------------- | ----------------------------------------------- | ---------- |
 | Loopback permit (flag)            | `ALE_AUTH_CONNECT_V4`, `_V6`     | `IS_LOOPBACK`                                   | persistent |
 | Loopback permit (range)           | `ALE_AUTH_CONNECT_V4`, `_V6`     | remote address in `127.0.0.0/8`, `::1/128`      | persistent |
-| Loopback permit (interface)       | `ALE_AUTH_CONNECT_V4`, `_V6`     | interface type is software loopback             | persistent |
+| Loopback permit (multicast)       | `ALE_AUTH_CONNECT_V4`, `_V6`     | multicast, interface type is software loopback  | persistent |
 | Loopback permit (accept)          | `ALE_AUTH_RECV_ACCEPT_V4`, `_V6` | remote address in `127.0.0.0/8`, `::1/128`      | persistent |
 | TUN permit                        | `ALE_AUTH_CONNECT_V4`, `_V6`     | local interface LUID                            | persistent |
 | App-ID permits, one pair per path | `ALE_AUTH_CONNECT_V4`, `_V6`     | the plugin binary, and the bridge executable    | persistent |
 | Server permit                     | the server address's own family  | remote address is the server                    | persistent |
 | Link permits, one per message     | the message's own family         | [the message](#messages-of-the-local-network)   | persistent |
 | Block-all                         | `ALE_AUTH_CONNECT_V4`, `_V6`     | none                                            | persistent |
-| Loopback permit (packets)         | `OUTBOUND_TRANSPORT_V4`, `_V6`   | interface type is software loopback             | persistent |
+| Loopback permit (packets)         | `OUTBOUND_TRANSPORT_V4`, `_V6`   | a group, interface type is software loopback    | persistent |
 | Link permits (packets)            | `OUTBOUND_TRANSPORT_V4`, `_V6`   | [the message](#messages-of-the-local-network)   | persistent |
 | Multicast and broadcast block     | `OUTBOUND_TRANSPORT_V4`, `_V6`   | destination is a multicast or broadcast address | persistent |
 | Block-all boot-time twins         | `ALE_AUTH_CONNECT_V4`, `_V6`     | none                                            | boot-time  |
@@ -32,10 +32,10 @@ The range matches deterministically. The flag permit is kept at CONNECT as a har
 accept side because a loopback connect is authorised in both directions.
 
 **Why multicast over loopback has permits of its own.** It carries no `IS_LOOPBACK` at either layer, and its remote address
-is the group's, so it matches neither the flag nor the range. The interface type does match, at the connect layer and for
-each packet. The copy that a computer hears of its own multicast on another adapter has that adapter's type, and stays
-blocked. Programs of the computer that talk by multicast over loopback therefore do so under the block too, which 0.7.2
-stopped.
+is the group's, so it matches neither the flag nor the range. These permits match the type of the interface, and
+hold for groups only: `224.0.0.0/4` and `ff00::/8` at the connect layer, multicast and broadcast for each packet. The copy
+that a computer hears of its own multicast on another adapter has that adapter's type, and stays blocked. Programs of the
+computer that talk by multicast over loopback therefore do so under the block too, which 0.7.2 stopped.
 
 **One sublayer, arbitrated by weight.** The permits sit at `PERMIT_WEIGHT` and the block-all at `BLOCK_WEIGHT`, so within
 the sublayer the higher-weight permit wins. No persistent filter sets `CLEAR_ACTION_RIGHT`, which makes every persistent
@@ -114,10 +114,10 @@ A release deletes the persistent filters whose keys it has in its own source, an
 for App-ID permits, an IPv4 and an IPv6 one each. It deletes all four slots when it lifts the cover, also those it never
 filled.
 
-| Filters                                                        | Keys                 | Deleted by 0.7.2 and older |
-| -------------------------------------------------------------- | -------------------- | -------------------------- |
-| Multicast and broadcast block                                  | the last App-ID slot | yes                        |
-| Link permits and loopback permits by interface, at both layers | 16 of their own      | no                         |
+| Filters                                                         | Keys                 | Deleted by 0.7.2 and older |
+| --------------------------------------------------------------- | -------------------- | -------------------------- |
+| Multicast and broadcast block                                   | the last App-ID slot | yes                        |
+| Link permits and loopback permits for multicast, at both layers | 16 of their own      | no                         |
 
 So after a return to an older release, lifting the cover leaves nothing that blocks. The 16 permits stay
 ([the stated limit](../maintainers/ship-blockers.md#windows-permits-that-stay-after-going-back-to-an-older-release)).

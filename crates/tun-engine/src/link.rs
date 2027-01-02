@@ -23,6 +23,16 @@ const NEIGHBOURS: &[Ipv6Net] = &[
     Ipv6Net::new_assert(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0), 7),
 ];
 
+/// Every multicast address (RFC 5771, 3; RFC 4291, 2.7).
+pub const fn multicast(family: Family) -> Destinations {
+    const V4: &[Ipv4Net] = &[Ipv4Net::new_assert(Ipv4Addr::new(224, 0, 0, 0), 4)];
+    const V6: &[Ipv6Net] = &[Ipv6Net::new_assert(Ipv6Addr::new(0xff00, 0, 0, 0, 0, 0, 0, 0), 8)];
+    match family {
+        Family::V4 => Destinations::V4(V4),
+        Family::V6 => Destinations::V6(V6),
+    }
+}
+
 /// All_DHCP_Relay_Agents_and_Servers (RFC 8415, 7.1).
 const DHCPV6_SERVERS: &[Ipv6Net] = &[Ipv6Net::new_assert(Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 1, 2), 128)];
 
@@ -179,8 +189,10 @@ pub enum Stage {
 /// What a filter of [`entries`] matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Condition {
-    /// What goes by the loopback interface, which never leaves the computer.
-    LoopbackInterface,
+    /// Multicast by the loopback interface. Unicast over loopback is matched by its flag and address, and is none of this.
+    LoopbackMulticast(Family),
+    /// A packet to a multicast or broadcast address by the loopback interface.
+    LoopbackGroup,
     /// A packet to a multicast or broadcast address.
     Group,
     Message(LinkMessage),
@@ -204,10 +216,10 @@ impl Entry {
     }
 }
 
-/// The filters that a set which blocks all connects of `family` needs beside that block: they permit the loopback
-/// interface and the messages of the link, and no other multicast or broadcast behind these. The connect layer answers once
-/// for all that a socket sends to such addresses within a few seconds, so after a permitted one any other from the same port
-/// would pass. Hence the second block and the second permits, packet by packet.
+/// The filters that a set which blocks all connects of `family` needs beside that block: they permit multicast over
+/// loopback and the messages of the link, and no other multicast or broadcast behind these. The connect layer answers once
+/// for all that a socket sends to such addresses within a few seconds, so after a permitted one any other from the same
+/// port would pass. Hence the second block and the second permits, packet by packet.
 pub fn entries(family: Family) -> Vec<Entry> {
     let entry = |stage, action, condition| Entry {
         family,
@@ -215,14 +227,14 @@ pub fn entries(family: Family) -> Vec<Entry> {
         action,
         condition,
     };
-    let messages = LINK_MESSAGES.iter().filter(|message| message.family() == family);
-    let permits = [Condition::LoopbackInterface]
-        .into_iter()
-        .chain(messages.map(|message| Condition::Message(*message)));
-    let mut entries = vec![entry(Stage::Packet, Action::Block, Condition::Group)];
-    for condition in permits {
+    let mut entries = vec![
+        entry(Stage::Connect, Action::Permit, Condition::LoopbackMulticast(family)),
+        entry(Stage::Packet, Action::Permit, Condition::LoopbackGroup),
+        entry(Stage::Packet, Action::Block, Condition::Group),
+    ];
+    for message in LINK_MESSAGES.iter().filter(|message| message.family() == family) {
         for stage in [Stage::Connect, Stage::Packet] {
-            entries.push(entry(stage, Action::Permit, condition));
+            entries.push(entry(stage, Action::Permit, Condition::Message(*message)));
         }
     }
     entries

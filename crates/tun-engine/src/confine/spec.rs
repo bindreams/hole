@@ -55,8 +55,10 @@ pub enum Condition {
     LoopbackNet { addr: IpAddr, l4: L4, remote_port: u16 },
     /// Match the WFP loopback flag.
     LoopbackFlag,
-    /// Match what goes by the loopback interface, multicast included.
-    LoopbackInterface,
+    /// Match multicast by the loopback interface.
+    LoopbackMulticast(Family),
+    /// Match multicast and broadcast by the loopback interface. At the PACKET layers only.
+    LoopbackGroup,
     /// Match one remote address, on ANY port. For the Shadowsocks server the
     /// missing port condition is deliberate: `server_port` has no validation
     /// forbidding 53 (a standard censorship-evasion configuration), and
@@ -77,7 +79,8 @@ pub enum Condition {
 impl From<link::Condition> for Condition {
     fn from(condition: link::Condition) -> Self {
         match condition {
-            link::Condition::LoopbackInterface => Condition::LoopbackInterface,
+            link::Condition::LoopbackMulticast(family) => Condition::LoopbackMulticast(family),
+            link::Condition::LoopbackGroup => Condition::LoopbackGroup,
             link::Condition::Group => Condition::Group,
             link::Condition::Message(message) => Condition::Link(message),
         }
@@ -196,7 +199,7 @@ pub fn ipv6(server_ip: IpAddr) -> ConfineSpec {
         permit("ipv6-confine-loopback-flag-permit", Condition::LoopbackFlag),
         // The flag is not reliably set at ALE_AUTH_CONNECT in every elevated
         // environment, so the address is matched too. Neither matches multicast
-        // over loopback, which `link::entries` permits by the interface.
+        // over loopback, which `link::entries` permits.
         permit(
             "ipv6-confine-loopback-permit",
             Condition::RemoteIp(Ipv6Addr::LOCALHOST.into()),
@@ -205,7 +208,8 @@ pub fn ipv6(server_ip: IpAddr) -> ConfineSpec {
     ];
     for entry in link::entries(Family::V6) {
         let name = match entry.condition {
-            link::Condition::LoopbackInterface => "ipv6-confine-loopback-interface-permit",
+            link::Condition::LoopbackMulticast(_) => "ipv6-confine-loopback-multicast-permit",
+            link::Condition::LoopbackGroup => "ipv6-confine-loopback-packet-permit",
             link::Condition::Group => "ipv6-confine-multicast-block",
             link::Condition::Message(_) => "ipv6-confine-link-permit",
         };

@@ -33,8 +33,9 @@ const DELETED_BY_EVERY_RELEASE: [u128; 20] = [
     0xf611568d_6af6_4127_8600_2d3239500301,
 ];
 
-/// The keys that releases up to 0.7.2 do not have and so leave behind, all of them permits: packets by the loopback
-/// interface (IPv4, IPv6), connects and packets of each of [`LINK_MESSAGES`], connects by the loopback interface. A build
+/// The keys that releases up to 0.7.2 do not have and so leave behind, all of them permits: packets of
+/// multicast over loopback (IPv4, IPv6), connects and packets of each of [`LINK_MESSAGES`], connects of multicast over
+/// loopback. A build
 /// finds its predecessor's filters by them.
 const LEFT_BY_OLDER_RELEASES: [u128; 16] = [
     0x36df8ae8_47f6_4448_9a36_570a8a8fa736,
@@ -489,8 +490,8 @@ fn lockdown_spec_lets_loopback_and_the_messages_of_the_link_out_and_no_other_mul
         assert_eq!(
             held,
             [
-                (PacketV4, Permit, Condition::LoopbackInterface),
-                (PacketV6, Permit, Condition::LoopbackInterface),
+                (PacketV4, Permit, Condition::LoopbackGroup),
+                (PacketV6, Permit, Condition::LoopbackGroup),
                 (ConnectV6, Permit, link(0)),
                 (PacketV6, Permit, link(0)),
                 (ConnectV6, Permit, link(1)),
@@ -503,8 +504,8 @@ fn lockdown_spec_lets_loopback_and_the_messages_of_the_link_out_and_no_other_mul
                 (PacketV6, Permit, link(4)),
                 (ConnectV4, Permit, link(5)),
                 (PacketV4, Permit, link(5)),
-                (ConnectV4, Permit, Condition::LoopbackInterface),
-                (ConnectV6, Permit, Condition::LoopbackInterface),
+                (ConnectV4, Permit, Condition::LoopbackMulticast(Family::V4)),
+                (ConnectV6, Permit, Condition::LoopbackMulticast(Family::V6)),
                 (PacketV4, Block, Condition::Group),
                 (PacketV6, Block, Condition::Group),
             ]
@@ -1611,7 +1612,7 @@ fn a_refused_removal_of_a_leftover_permit_is_an_error_that_names_it() {
     let refused = remove_leftover_permits(holding(&left), |_| ERROR_ACCESS_DENIED_DWORD);
     let error = refused.expect_err("the delete was refused").to_string();
     assert!(
-        error.contains("lockdown loopback interface permit (connect) V4"),
+        error.contains("lockdown loopback multicast permit (connect) V4"),
         "{error}"
     );
 }
@@ -1772,7 +1773,8 @@ fn no_spec_keeps_a_filter_whose_content_can_differ_from_what_is_stored() {
                 | Condition::LocalInterface(_)
                 | Condition::AppId(_)
                 | Condition::Link(_)
-                | Condition::LoopbackInterface
+                | Condition::LoopbackMulticast(_)
+                | Condition::LoopbackGroup
                 | Condition::Group => true,
             };
             let deleted_first = guids(&spec.pre_delete).contains(&f.guid);
@@ -1866,11 +1868,11 @@ fn every_key_has_a_label_of_its_own() {
         (appid_filter_guid(3, true), "lockdown multicast block V6"),
         (
             GUID::from_u128(LEFT_BY_OLDER_RELEASES[1]),
-            "lockdown loopback interface permit (packets) V6",
+            "lockdown loopback multicast permit (packets) V6",
         ),
         (
             GUID::from_u128(LEFT_BY_OLDER_RELEASES[14]),
-            "lockdown loopback interface permit (connect) V4",
+            "lockdown loopback multicast permit (connect) V4",
         ),
         (
             GUID::from_u128(LEFT_BY_OLDER_RELEASES[4]),

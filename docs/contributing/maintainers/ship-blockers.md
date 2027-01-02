@@ -49,7 +49,7 @@ permit may get a key of its own. Found alone, such a permit is no sign of a bloc
 ### Windows permits that stay after going back to an older release
 
 Releases after 0.7.2 add 16 permits to the kill switch on Windows: for the messages that keep a computer on its network,
-and for the loopback interface ([Windows: filters and the boot
+and for multicast over loopback ([Windows: filters and the boot
 window](../architecture/kill-switch-windows.md#messages-of-the-local-network)). 0.7.2 and older do not delete them. They
 stay when such a release is installed while the kill switch's block is in force, or when an update rolls back to it
 ([#1242](https://github.com/bindreams/hole/issues/1242)).
@@ -58,7 +58,8 @@ stay when such a release is installed while the kill switch's block is in force,
 nothing. Later releases do not take them for a block: with the permits alone, Status and the self-test report none, an
 uninstall is not refused over one, and a start leaves the kill switch's setting as it is. Once 0.7.0, 0.7.1 or 0.7.2 has
 connected with the kill switch on, its block has no separate filter for multicast and broadcast. For a few seconds after
-a permitted message, other multicast from the same port can then leave.
+a permitted message, other multicast from the same port can then leave. Multicast over loopback does not have that
+effect: in a Windows 11 VM, what the same port sent after it on Ethernet, to the same group or another, stayed blocked.
 
 **Way out.** Install the release that added the permits or a later one. Its bridge removes them when it starts and finds
 no block. If the older release's block is still in force, turn the kill switch off: the permits go with the block.

@@ -1,9 +1,38 @@
 use std::net::IpAddr;
 
-use super::{Destinations, LINK_MESSAGES};
+use super::{multicast, Destinations, Family, LINK_MESSAGES};
 
 const UDP: u8 = 17;
 const ICMPV6: u8 = 58;
+
+fn holds(destinations: Destinations, address: IpAddr) -> bool {
+    match (destinations, address) {
+        (Destinations::V4(nets), IpAddr::V4(address)) => nets.iter().any(|net| net.contains(&address)),
+        (Destinations::V6(nets), IpAddr::V6(address)) => nets.iter().any(|net| net.contains(&address)),
+        _ => false,
+    }
+}
+
+#[skuld::test]
+fn multicast_is_every_group_and_no_address_of_one_computer() {
+    let table = [
+        ("224.0.0.0", true),
+        ("239.255.255.255", true),
+        ("223.255.255.255", false),
+        ("240.0.0.0", false),
+        ("255.255.255.255", false),
+        ("127.0.0.1", false),
+        ("ff02::fb", true),
+        ("ff0e::1", true),
+        ("fe80::1", false),
+        ("2001:db8::1", false),
+        ("::1", false),
+    ];
+    for (address, expected) in table {
+        let address: IpAddr = address.parse().unwrap();
+        assert_eq!(holds(multicast(Family::of(address)), address), expected, "{address}");
+    }
+}
 
 /// Whether a message of `protocol` from port `from` to port `to` of `address` is let out.
 fn leaves(protocol: u8, from: u16, to: u16, address: &str) -> bool {
@@ -11,11 +40,7 @@ fn leaves(protocol: u8, from: u16, to: u16, address: &str) -> bool {
     LINK_MESSAGES
         .iter()
         .filter(|m| (m.protocol, m.from, m.to) == (protocol, from, to))
-        .any(|m| match (m.destinations, address) {
-            (Destinations::V4(nets), IpAddr::V4(address)) => nets.iter().any(|net| net.contains(&address)),
-            (Destinations::V6(nets), IpAddr::V6(address)) => nets.iter().any(|net| net.contains(&address)),
-            _ => false,
-        })
+        .any(|m| holds(m.destinations, address))
 }
 
 /// A neighbour, such as a router with an address set by hand, is asked for at any of its addresses.

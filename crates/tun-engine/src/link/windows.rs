@@ -4,9 +4,9 @@ use windows::Win32::NetworkManagement::IpHelper::IF_TYPE_SOFTWARE_LOOPBACK;
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows::Win32::Networking::WinSock::{NlatBroadcast, NlatMulticast};
 
-use super::{Destinations, Layer, LinkMessage};
+use super::{multicast, Destinations, Family, Layer, LinkMessage};
 
-/// What the conditions of [`message`] point at. It must outlive the add of their filter.
+/// What the conditions on a remote address point at. It must outlive the add of their filter.
 #[derive(Default)]
 pub(crate) struct Masks {
     v4: Vec<FWP_V4_ADDR_AND_MASK>,
@@ -54,8 +54,14 @@ pub(crate) fn message(message: &LinkMessage, masks: &mut Masks) -> Vec<FWPM_FILT
         equal(FWPM_CONDITION_IP_LOCAL_PORT, uint16(message.from)),
         equal(FWPM_CONDITION_IP_REMOTE_PORT, uint16(message.to)),
     ];
+    conditions.extend(remote_in(message.destinations, masks));
+    conditions
+}
+
+/// Match a remote address in any of `destinations`.
+fn remote_in(destinations: Destinations, masks: &mut Masks) -> Vec<FWPM_FILTER_CONDITION0> {
     // Conditions on one field hold when any of them does. Every mask is in place before a condition points at one.
-    match message.destinations {
+    match destinations {
         Destinations::V4(nets) => {
             masks.v4 = nets
                 .iter()
@@ -64,13 +70,14 @@ pub(crate) fn message(message: &LinkMessage, masks: &mut Masks) -> Vec<FWPM_FILT
                     mask: net.netmask().into(),
                 })
                 .collect();
-            conditions.extend(masks.v4.iter_mut().map(|mask| {
+            let condition = |mask| {
                 let value = FWP_CONDITION_VALUE0 {
                     r#type: FWP_V4_ADDR_MASK,
                     Anonymous: FWP_CONDITION_VALUE0_0 { v4AddrMask: mask },
                 };
                 equal(FWPM_CONDITION_IP_REMOTE_ADDRESS, value)
-            }));
+            };
+            masks.v4.iter_mut().map(|mask| condition(mask)).collect()
         }
         Destinations::V6(nets) => {
             masks.v6 = nets
@@ -80,22 +87,34 @@ pub(crate) fn message(message: &LinkMessage, masks: &mut Masks) -> Vec<FWPM_FILT
                     prefixLength: net.prefix_len(),
                 })
                 .collect();
-            conditions.extend(masks.v6.iter_mut().map(|mask| {
+            let condition = |mask| {
                 let value = FWP_CONDITION_VALUE0 {
                     r#type: FWP_V6_ADDR_MASK,
                     Anonymous: FWP_CONDITION_VALUE0_0 { v6AddrMask: mask },
                 };
                 equal(FWPM_CONDITION_IP_REMOTE_ADDRESS, value)
-            }));
+            };
+            masks.v6.iter_mut().map(|mask| condition(mask)).collect()
         }
     }
+}
+
+/// Match multicast by the loopback interface, at any layer. It does not carry the WFP loopback flag, and its remote
+/// address is the group's. The copy that a computer hears of its own multicast by another adapter has that adapter's type.
+pub(crate) fn loopback_multicast(family: Family, masks: &mut Masks) -> Vec<FWPM_FILTER_CONDITION0> {
+    let mut conditions = vec![by_the_loopback_interface()];
+    conditions.extend(remote_in(multicast(family), masks));
     conditions
 }
 
-/// Match what goes by the loopback interface, at any layer. Multicast over loopback does not carry the WFP loopback flag,
-/// and its remote address is the group's. The copy that a computer hears of its own multicast by another adapter has that
-/// adapter's type.
-pub(crate) fn loopback_interface() -> FWPM_FILTER_CONDITION0 {
+/// Match a packet to a multicast or broadcast address by the loopback interface.
+pub(crate) fn loopback_to_a_group() -> Vec<FWPM_FILTER_CONDITION0> {
+    let mut conditions = vec![by_the_loopback_interface()];
+    conditions.extend(to_a_group());
+    conditions
+}
+
+fn by_the_loopback_interface() -> FWPM_FILTER_CONDITION0 {
     let value = FWP_CONDITION_VALUE0 {
         r#type: FWP_UINT32,
         Anonymous: FWP_CONDITION_VALUE0_0 {

@@ -253,7 +253,7 @@ fn load(wanted: impl Fn(&Key) -> bool) {
 /// Whether releases up to 0.7.2 do not have this key.
 #[cfg(target_os = "windows")]
 fn is_newer_permit(key: &Key) -> bool {
-    matches!(key.kind, KeyKind::LoopbackInterface(_) | KeyKind::Link(..))
+    matches!(key.kind, KeyKind::LoopbackGroup(_) | KeyKind::Link(..))
 }
 
 /// A cover that a Hole before the permits for the link loaded: a start of this one leaves it as it is, and the next
