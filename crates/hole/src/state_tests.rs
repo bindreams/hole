@@ -2421,19 +2421,29 @@ fn an_overtaken_status_still_tells_of_a_startup_choice_to_come() {
     assert!(link.cell().snapshot().has_what_a_stop_ends());
 }
 
-/// So no Unblock is offered over a state that may be one of a computer that works well.
+/// An Unblock is offered over a bridge that refuses this account only if it has told anything: that may be a computer that
+/// works well.
 #[skuld::test]
-async fn an_unblock_without_an_answer_tells_nothing_of_the_bridge() {
-    let link = test_link(test_socket_path("unblock-untold"), noop_hook());
-    let record = |kind, result| {
-        let start = link.begin_under(kind, CutoverDecision::PassThrough);
-        assert!(link.record(kind, start, &Err(result), None).is_none());
+async fn only_an_unblock_that_the_bridge_answered_tells_of_the_bridge() {
+    let failed = BridgeResponse::Error {
+        message: "could not unblock".to_owned(),
     };
-    record(ReqKind::Unblock, ClientError::Transport(a_broken_exchange().await));
+    for (unblocked, block) in [
+        (Err(ClientError::Transport(a_broken_exchange().await)), HostBlock::Open),
+        (Ok(failed), HostBlock::Untold),
+        (Err(ClientError::VersionMismatch { bridge: None }), HostBlock::Untold),
+    ] {
+        let link = test_link(test_socket_path("unblock-untold"), noop_hook());
+        let record = |kind, result: &_| {
+            let start = link.begin_under(kind, CutoverDecision::PassThrough);
+            assert!(link.record(kind, start, result, None).is_none());
+        };
+        record(ReqKind::Unblock, &unblocked);
 
-    record(ReqKind::Status, ClientError::PermissionDenied);
+        record(ReqKind::Status, &Err(ClientError::PermissionDenied));
 
-    assert_eq!(link.cell().snapshot().block(), HostBlock::Open);
+        assert_eq!(link.cell().snapshot().block(), block, "{unblocked:?}");
+    }
 }
 
 #[skuld::test]

@@ -1286,6 +1286,7 @@ impl Case<'_> {
         let is_told_nothing = self.told.is_none()
             && !ends.any(|(i, at, kind, end)| match end {
                 End::Told(_) | End::Runs | End::StoppedWithRest | End::Done => true,
+                End::Unclear => kind.touches() == Some(Touched::Lockdown),
                 // That a Connect which was taken back made nothing is no news.
                 End::Stopped => kind != ReqKind::Start || !self.is_taken_back(i, at),
                 _ => false,

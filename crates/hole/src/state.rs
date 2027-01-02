@@ -453,7 +453,8 @@ impl BridgeLink {
         let change_end = match observed {
             _ if is_refused || !may_be_carried_out => ChangeEnd::NotCarriedOut,
             Some(_) => ChangeEnd::CarriedOut,
-            None => ChangeEnd::Unclear,
+            None if reached => ChangeEnd::Unclear,
+            None => ChangeEnd::Unanswered,
         };
         // The bridge may have started again by the next answer.
         let has_broken = match failure {

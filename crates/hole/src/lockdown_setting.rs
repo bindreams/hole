@@ -25,8 +25,10 @@ pub enum ChangeEnd {
     CarriedOut,
     /// It never reached the bridge, or the bridge refused it.
     NotCarriedOut,
-    /// The bridge may have carried it out.
+    /// The bridge answered, and may have carried it out.
     Unclear,
+    /// No answer came, and the bridge may have carried it out.
+    Unanswered,
 }
 
 impl LockdownSetting {
@@ -92,7 +94,7 @@ impl LockdownSetting {
         }
     }
 
-    /// Once a Status has told what it was before something that may have changed it.
+    /// Once the bridge has told something that leaves open what it is now.
     pub fn once_told_before(self) -> Self {
         match self {
             Self::Told(_) => self,
@@ -111,6 +113,7 @@ impl LockdownSetting {
             ChangeEnd::CarriedOut => Self::of(after),
             ChangeEnd::NotCarriedOut => Self::of(before),
             ChangeEnd::Unclear => Self::Open,
+            ChangeEnd::Unanswered => Self::Open,
         }
     }
 
@@ -126,13 +129,20 @@ impl LockdownSetting {
                 Some(false) => Self::Told(false).once_asked(false),
                 Some(true) | None => Self::Told(false),
             },
-            (ChangeEnd::Unclear, Self::Told(_)) => Self::Open,
-            (ChangeEnd::Unclear, Self::Untold) => Self::Untold,
-            (ChangeEnd::Unclear, Self::Open) => Self::Open,
-            (ChangeEnd::Unclear, Self::Asked { after, .. }) => Self::Asked {
+            (ChangeEnd::Unclear, _) => self.once_maybe_unblocked().once_told_before(),
+            (ChangeEnd::Unanswered, _) => self.once_maybe_unblocked(),
+        }
+    }
+
+    fn once_maybe_unblocked(self) -> Self {
+        match self {
+            Self::Told(_) => Self::Open,
+            Self::Asked { after, .. } => Self::Asked {
                 before: None,
                 after: after.filter(|enabled| !enabled),
             },
+            Self::Untold => Self::Untold,
+            Self::Open => Self::Open,
         }
     }
 }
