@@ -285,7 +285,7 @@ fn filter_ids(keys: Vec<Key>) -> Vec<(Key, Option<u64>)> {
 /// Whether releases up to 0.7.2 do not have this key.
 #[cfg(target_os = "windows")]
 fn is_newer_permit(key: &Key) -> bool {
-    matches!(key.kind, KeyKind::LinkLoopback | KeyKind::Link(..))
+    matches!(key.kind, KeyKind::LoopbackGroup(_) | KeyKind::Link(..))
 }
 
 #[cfg(target_os = "windows")]
@@ -348,7 +348,7 @@ fn windows_lockdown_adopt_and_a_refresh_bring_an_older_cover_up_to_date() {
                 (true, true)
             }
             KeyKind::OlderProgram(slot) => (slot == 1, false),
-            KeyKind::MulticastBlock | KeyKind::LinkLoopback | KeyKind::Link(..) => (false, true),
+            KeyKind::MulticastBlock | KeyKind::LoopbackGroup(..) | KeyKind::Link(..) => (false, true),
             KeyKind::Transient(_) => panic!("{key:?} is of another cover"),
         };
         assert_eq!(

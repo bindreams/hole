@@ -33,9 +33,11 @@ const DELETED_BY_EVERY_RELEASE: [u128; 20] = [
     0xf611568d_6af6_4127_8600_2d3239500301,
 ];
 
-/// The keys that releases up to 0.7.2 do not have and so leave behind, all of them permits: loopback packets (IPv4, IPv6),
-/// then connects and packets of each of [`LINK_MESSAGES`]. A build finds its predecessor's filters by them.
-const LEFT_BY_OLDER_RELEASES: [u128; 14] = [
+/// The keys that releases up to 0.7.2 do not have and so leave behind, all of them permits: packets of
+/// multicast over loopback (IPv4, IPv6), connects and packets of each of [`LINK_MESSAGES`], connects of multicast over
+/// loopback. A build
+/// finds its predecessor's filters by them.
+const LEFT_BY_OLDER_RELEASES: [u128; 16] = [
     0x36df8ae8_47f6_4448_9a36_570a8a8fa736,
     0xf39c2d10_5e0b_442e_a349_3002265d14d7,
     0x3fe94af4_26e2_4581_8de6_6c3c242b300c,
@@ -50,6 +52,8 @@ const LEFT_BY_OLDER_RELEASES: [u128; 14] = [
     0x85502f56_a845_4c71_abab_240a9a3ce360,
     0xb847074d_6e3a_4a5f_a44f_4f73388f2603,
     0xed39c887_3512_479f_8402_ff9f9dc39d5f,
+    0x05384119_6e03_48ce_b14d_ec5c16ab7cf0,
+    0xe811a9de_a95e_4642_bf13_2566b070d773,
 ];
 
 fn guids(keys: &[Key]) -> Vec<GUID> {
@@ -484,7 +488,7 @@ fn lockdown_spec_permits_loopback_tun_appids_and_server_then_blocks() {
 }
 
 #[skuld::test]
-fn lockdown_spec_lets_the_messages_of_the_link_out_and_no_other_multicast() {
+fn lockdown_spec_lets_loopback_and_the_messages_of_the_link_out_and_no_other_multicast() {
     use Action::{Block, Permit};
     use Layer::{ConnectV4, ConnectV6, PacketV4, PacketV6};
     let messages: Vec<(u8, u16)> = LINK_MESSAGES.iter().map(|m| (m.protocol, m.from)).collect();
@@ -512,8 +516,8 @@ fn lockdown_spec_lets_the_messages_of_the_link_out_and_no_other_multicast() {
         assert_eq!(
             held,
             [
-                (PacketV4, Permit, Condition::Loopback),
-                (PacketV6, Permit, Condition::Loopback),
+                (PacketV4, Permit, Condition::LoopbackGroup),
+                (PacketV6, Permit, Condition::LoopbackGroup),
                 (ConnectV6, Permit, link(0)),
                 (PacketV6, Permit, link(0)),
                 (ConnectV6, Permit, link(1)),
@@ -526,6 +530,8 @@ fn lockdown_spec_lets_the_messages_of_the_link_out_and_no_other_multicast() {
                 (PacketV6, Permit, link(4)),
                 (ConnectV4, Permit, link(5)),
                 (PacketV4, Permit, link(5)),
+                (ConnectV4, Permit, Condition::LoopbackMulticast(Family::V4)),
+                (ConnectV6, Permit, Condition::LoopbackMulticast(Family::V6)),
                 (PacketV4, Block, Condition::Group),
                 (PacketV6, Block, Condition::Group),
             ]
@@ -1607,7 +1613,7 @@ fn a_start_removes_the_permits_of_a_lifted_cover_and_no_others() {
     let mut all = left.to_vec();
     all.sort_by_key(|guid| guid.to_u128());
 
-    assert_eq!(removal(&holding(&left)), (14, all.clone()), "permits alone");
+    assert_eq!(removal(&holding(&left)), (16, all.clone()), "permits alone");
     assert_eq!(removal(&holding(&left[..3])), (3, all.clone()), "some of them");
     assert_eq!(removal(&holding(&[])), (0, all), "a clean computer");
     // They belong to the cover that stands, be it a residue, or to one that could not be read.
@@ -1631,7 +1637,10 @@ fn a_refused_removal_of_a_leftover_permit_is_an_error_that_names_it() {
     let left = LEFT_BY_OLDER_RELEASES.map(GUID::from_u128);
     let refused = remove_leftover_permits(holding(&left), |_| ERROR_ACCESS_DENIED_DWORD);
     let error = refused.expect_err("the delete was refused").to_string();
-    assert!(error.contains("lockdown loopback permit (packets) V4"), "{error}");
+    assert!(
+        error.contains("lockdown loopback multicast permit (connect) V4"),
+        "{error}"
+    );
 }
 
 #[skuld::test]
@@ -1857,13 +1866,15 @@ fn no_spec_keeps_a_filter_whose_content_can_differ_from_what_is_stored() {
             let can_differ = match f.condition {
                 // The address selects the family only, and the key names the family too.
                 Condition::Loopback | Condition::LoopbackNet(_) | Condition::Any => {
-                    f.lifetime == FilterLifetime::BOOT_TIME || matches!(f.layer, Layer::PacketV4 | Layer::PacketV6)
+                    f.lifetime == FilterLifetime::BOOT_TIME
                 }
                 Condition::RemoteIp(_)
                 | Condition::RemoteIpPortTcp(..)
                 | Condition::LocalInterface(_)
                 | Condition::Programs(_)
                 | Condition::Link(_)
+                | Condition::LoopbackMulticast(_)
+                | Condition::LoopbackGroup
                 | Condition::Group => true,
             };
             let deleted_first = guids(&spec.pre_delete).contains(&f.guid);
@@ -1957,7 +1968,11 @@ fn every_key_has_a_label_of_its_own() {
         (appid_filter_guid(3, true), "lockdown multicast block V6"),
         (
             GUID::from_u128(LEFT_BY_OLDER_RELEASES[1]),
-            "lockdown loopback permit (packets) V6",
+            "lockdown loopback multicast permit (packets) V6",
+        ),
+        (
+            GUID::from_u128(LEFT_BY_OLDER_RELEASES[14]),
+            "lockdown loopback multicast permit (connect) V4",
         ),
         (
             GUID::from_u128(LEFT_BY_OLDER_RELEASES[4]),

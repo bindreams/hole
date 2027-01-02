@@ -55,6 +55,10 @@ pub enum Condition {
     LoopbackNet { addr: IpAddr, l4: L4, remote_port: u16 },
     /// Match the WFP loopback flag.
     LoopbackFlag,
+    /// Match multicast by the loopback interface.
+    LoopbackMulticast(Family),
+    /// Match multicast and broadcast by the loopback interface. At the PACKET layers only.
+    LoopbackGroup,
     /// Match one remote address, on ANY port. For the Shadowsocks server the
     /// missing port condition is deliberate: `server_port` has no validation
     /// forbidding 53 (a standard censorship-evasion configuration), and
@@ -75,7 +79,8 @@ pub enum Condition {
 impl From<link::Condition> for Condition {
     fn from(condition: link::Condition) -> Self {
         match condition {
-            link::Condition::Loopback => Condition::LoopbackFlag,
+            link::Condition::LoopbackMulticast(family) => Condition::LoopbackMulticast(family),
+            link::Condition::LoopbackGroup => Condition::LoopbackGroup,
             link::Condition::Group => Condition::Group,
             link::Condition::Message(message) => Condition::Link(message),
         }
@@ -175,8 +180,8 @@ pub fn dns(tun_luid: u64, server_ip: IpAddr) -> ConfineSpec {
     }
 }
 
-/// Build the IPv6 confinement: permit IPv6 on loopback, what keeps the
-/// computer on its link ([`link::entries`]), and an IPv6 Shadowsocks server on
+/// Build the IPv6 confinement: permit IPv6 on loopback and what keeps the
+/// computer on its link (both also by [`link::entries`]), and an IPv6 Shadowsocks server on
 /// any port, block every other IPv6 connect. IPv4 is untouched.
 pub fn ipv6(server_ip: IpAddr) -> ConfineSpec {
     let filter = |name, layer, action, condition| FilterSpec {
@@ -193,7 +198,8 @@ pub fn ipv6(server_ip: IpAddr) -> ConfineSpec {
     let mut filters = vec![
         permit("ipv6-confine-loopback-flag-permit", Condition::LoopbackFlag),
         // The flag is not reliably set at ALE_AUTH_CONNECT in every elevated
-        // environment, so the address is matched too.
+        // environment, so the address is matched too. Neither matches multicast
+        // over loopback, which `link::entries` permits.
         permit(
             "ipv6-confine-loopback-permit",
             Condition::RemoteIp(Ipv6Addr::LOCALHOST.into()),
@@ -202,7 +208,8 @@ pub fn ipv6(server_ip: IpAddr) -> ConfineSpec {
     ];
     for entry in link::entries(Family::V6) {
         let name = match entry.condition {
-            link::Condition::Loopback => "ipv6-confine-loopback-multicast-permit",
+            link::Condition::LoopbackMulticast(_) => "ipv6-confine-loopback-multicast-permit",
+            link::Condition::LoopbackGroup => "ipv6-confine-loopback-packet-permit",
             link::Condition::Group => "ipv6-confine-multicast-block",
             link::Condition::Message(_) => "ipv6-confine-link-permit",
         };

@@ -14,13 +14,14 @@ provider and a sublayer with fixed GUIDs:
 | ----------------------------- | -------------------------------- | ---------------------------------------------------------- | ---------- |
 | Loopback permit (flag)        | `ALE_AUTH_CONNECT_V4`, `_V6`     | `IS_LOOPBACK`                                              | persistent |
 | Loopback permit (range)       | `ALE_AUTH_CONNECT_V4`, `_V6`     | remote address in `127.0.0.0/8`, `::1/128`                 | persistent |
+| Loopback permit (multicast)   | `ALE_AUTH_CONNECT_V4`, `_V6`     | multicast, interface type is software loopback             | persistent |
 | Loopback permit (accept)      | `ALE_AUTH_RECV_ACCEPT_V4`, `_V6` | remote address in `127.0.0.0/8`, `::1/128`                 | persistent |
 | TUN permit                    | `ALE_AUTH_CONNECT_V4`, `_V6`     | local interface LUID                                       | persistent |
 | App-ID permit                 | `ALE_AUTH_CONNECT_V4`, `_V6`     | any of [Hole's programs](#programs-that-the-cover-permits) | persistent |
 | Server permit                 | the server address's own family  | remote address is the server                               | persistent |
 | Link permits, one per message | the message's own family         | [the message](#messages-of-the-local-network)              | persistent |
 | Block-all                     | `ALE_AUTH_CONNECT_V4`, `_V6`     | none                                                       | persistent |
-| Loopback permit (packets)     | `OUTBOUND_TRANSPORT_V4`, `_V6`   | `IS_LOOPBACK`                                              | persistent |
+| Loopback permit (packets)     | `OUTBOUND_TRANSPORT_V4`, `_V6`   | a group, interface type is software loopback               | persistent |
 | Link permits (packets)        | `OUTBOUND_TRANSPORT_V4`, `_V6`   | [the message](#messages-of-the-local-network)              | persistent |
 | Multicast and broadcast block | `OUTBOUND_TRANSPORT_V4`, `_V6`   | destination is a multicast or broadcast address            | persistent |
 | Block-all boot-time twins     | `ALE_AUTH_CONNECT_V4`, `_V6`     | none                                                       | boot-time  |
@@ -29,6 +30,12 @@ provider and a sublayer with fixed GUIDs:
 elevated token, so a permit that relied on the flag alone left a loopback connect blocked and its accept side dropped.
 The range matches deterministically. The flag permit is kept at CONNECT as a harmless second match, and loopback needs the
 accept side because a loopback connect is authorised in both directions.
+
+**Why multicast over loopback has permits of its own.** It carries no `IS_LOOPBACK` at either layer, and its remote address
+is the group's, so it matches neither the flag nor the range. These permits match the type of the interface, and
+hold for groups only: `224.0.0.0/4` and `ff00::/8` at the connect layer, multicast and broadcast for each packet. The copy
+that a computer hears of its own multicast on another adapter has that adapter's type, and stays blocked. Programs of the
+computer that talk by multicast over loopback therefore do so under the block too, which 0.7.2 stopped.
 
 **One sublayer, arbitrated by weight.** The permits sit at `PERMIT_WEIGHT` and the block-all at `BLOCK_WEIGHT`, so within
 the sublayer the higher-weight permit wins. No persistent filter sets `CLEAR_ACTION_RIGHT`, which makes every persistent
@@ -47,7 +54,7 @@ bridge left to release it. The two lifetimes are not to be unified. FWPM calls a
 {src}`clippy.toml` outside the two modules that are allowed to make them.
 
 **Every engage pre-deletes.** Inside the same transaction, `engage_lockdown` deletes every filter of the set but the
-persistent block-all and the loopback permits at the ALE layers, then adds the whole set, so what stands afterwards is
+persistent block-all and the loopback permits by flag and by address, then adds the whole set, so what stands afterwards is
 what the running build means. Without it, an add over a leftover would short-circuit on `FWP_E_ALREADY_EXISTS` and keep
 the previous filter: the program paths of another install, a twin spent by the boot it covered, or a link permit
 as another release had it. `add_filter` also refuses a duplicate on such a filter. The persistent block-all stays live
@@ -71,7 +78,7 @@ log.
 
 **A refresh between engages.** `failclosed::admit_own_traffic` updates a cover that stands, before a start's first lookup
 and after a restart of the bridge. In one transaction it deletes and adds the filters whose whole content it knows: the
-App-ID permit, the link permits, the loopback permit for packets, and the multicast and broadcast block. A cover of an
+App-ID permit, the link permits, the loopback permits for multicast, and the multicast and broadcast block. A cover of an
 older release gets the ones it lacks. The table of key kinds says which filters these are
 (`AtEngage::ReplaceAndRefresh`). The persistent block-all, the boot-time twins and the permits for the server and the TUN
 stay as they are. For an IP version whose block-all does not stand, nothing is loaded.
@@ -132,12 +139,12 @@ A release deletes the persistent filters whose keys it has in its own source, an
 for App-ID permits, an IPv4 and an IPv6 one each. It deletes all four slots when it lifts the cover, also those it never
 filled.
 
-| Filters                                                           | Keys                 | Deleted by 0.7.2 and older |
-| ----------------------------------------------------------------- | -------------------- | -------------------------- |
-| Multicast and broadcast block                                     | the last App-ID slot | yes                        |
-| Link permits, at both layers, and the loopback permit for packets | 14 of their own      | no                         |
+| Filters                                                         | Keys                 | Deleted by 0.7.2 and older |
+| --------------------------------------------------------------- | -------------------- | -------------------------- |
+| Multicast and broadcast block                                   | the last App-ID slot | yes                        |
+| Link permits and loopback permits for multicast, at both layers | 16 of their own      | no                         |
 
-So after a return to an older release, lifting the cover leaves nothing that blocks. The 14 permits stay
+So after a return to an older release, lifting the cover leaves nothing that blocks. The 16 permits stay
 ([the stated limit](../maintainers/ship-blockers.md#windows-permits-that-stay-after-going-back-to-an-older-release)).
 Alone they are no cover: the presence probe does not ask for them, and a start of the bridge that finds no cover deletes
 them (`failclosed::delete_leftover_permits`).

@@ -53,10 +53,12 @@ pub const LOCKDOWN_BOOTTIME_BLOCK_ALL_GUIDS: [GUID; 2] = [
     GUID::from_u128(0x227bca1d_5415_4421_a5da_bf5babe1c556), // block-all V6 (boot-time)
 ];
 
-/// The permits of loopback packets.
-const LINK_LOOPBACK_GUIDS: [GUID; 2] = [
-    GUID::from_u128(0x36df8ae8_47f6_4448_9a36_570a8a8fa736), // V4
-    GUID::from_u128(0xf39c2d10_5e0b_442e_a349_3002265d14d7), // V6
+/// The permits of multicast over loopback.
+const LOOPBACK_GROUP_GUIDS: [GUID; 4] = [
+    GUID::from_u128(0x05384119_6e03_48ce_b14d_ec5c16ab7cf0), // CONNECT V4
+    GUID::from_u128(0xe811a9de_a95e_4642_bf13_2566b070d773), // CONNECT V6
+    GUID::from_u128(0x36df8ae8_47f6_4448_9a36_570a8a8fa736), // packets V4
+    GUID::from_u128(0xf39c2d10_5e0b_442e_a349_3002265d14d7), // packets V6
 ];
 
 /// The two permits of each message of the link, at CONNECT and for its packets.
@@ -140,8 +142,8 @@ pub enum KeyKind {
     OlderProgram(usize),
     /// Blocks packets to multicast and broadcast addresses.
     MulticastBlock,
-    /// Permits loopback packets.
-    LinkLoopback,
+    /// Permits multicast over loopback, at one stage. No other loopback permit matches it.
+    LoopbackGroup(Stage),
     /// Permits one message of the link at one stage.
     Link(MessageKind, Stage),
     Transient(TransientKind),
@@ -257,8 +259,8 @@ impl KeyKind {
                 Plain,
             ),
             Self::MulticastBlock => rules("lockdown multicast block", PERSISTENT, ReplaceAndRefresh, Cover, Plain),
-            Self::LinkLoopback => rules(
-                "lockdown loopback permit (packets)",
+            Self::LoopbackGroup(stage) => rules(
+                format!("lockdown loopback multicast permit ({})", stage_name(stage)),
                 PERSISTENT,
                 ReplaceAndRefresh,
                 Nothing,
@@ -327,7 +329,8 @@ impl Key {
     pub(crate) fn of_entry(entry: &Entry) -> Self {
         use crate::link::Condition;
         let kind = match entry.condition {
-            Condition::Loopback => KeyKind::LinkLoopback,
+            Condition::LoopbackMulticast(_) => KeyKind::LoopbackGroup(Stage::Connect),
+            Condition::LoopbackGroup => KeyKind::LoopbackGroup(Stage::Packet),
             Condition::Group => KeyKind::MulticastBlock,
             Condition::Message(message) => KeyKind::Link(message.kind, entry.stage),
         };
@@ -351,7 +354,8 @@ impl Key {
             KeyKind::Programs => appid_filter_guid(PROGRAMS_SLOT, v6),
             KeyKind::OlderProgram(slot) => appid_filter_guid(slot, v6),
             KeyKind::MulticastBlock => appid_filter_guid(MULTICAST_BLOCK_SLOT, v6),
-            KeyKind::LinkLoopback => pair(&LINK_LOOPBACK_GUIDS, 0),
+            KeyKind::LoopbackGroup(Stage::Connect) => pair(&LOOPBACK_GROUP_GUIDS, 0),
+            KeyKind::LoopbackGroup(Stage::Packet) => pair(&LOOPBACK_GROUP_GUIDS, 2),
             KeyKind::Link(message, stage) => {
                 let [connect, packet] = link_guids(message);
                 match stage {
