@@ -53,6 +53,17 @@ impl CoverPresence {
         !matches!(self, CoverPresence::Absent)
     }
 
+    /// What holds of this reading once a block may have come since.
+    pub fn once_one_may_have_come(self) -> Self {
+        match self {
+            CoverPresence::Live => CoverPresence::Live,
+            CoverPresence::Recorded => CoverPresence::Recorded,
+            CoverPresence::Absent => CoverPresence::Indeterminate,
+            CoverPresence::Indeterminate => CoverPresence::Indeterminate,
+            CoverPresence::Unreachable => CoverPresence::Unreachable,
+        }
+    }
+
     /// What a confirmed Disconnect leaves of this reading, until the next Status. The success proves that every block
     /// the bridge could see is gone, not that it could see them all.
     pub fn after_disconnect(self) -> Self {
