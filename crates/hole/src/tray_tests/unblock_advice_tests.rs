@@ -100,7 +100,7 @@ async fn exit_at_wait(path: &Path, wait: usize) -> Option<(&'static str, Vec<Str
         return None;
     }
     click.await;
-    let ended = link.asks().exit_ended(|| "given up", || "goes").await.0;
+    let ended = link.asks().exit_ended(async || true, || "given up", || "goes").await.0;
     let told = told.lock().unwrap().clone();
     Some((ended, told))
 }

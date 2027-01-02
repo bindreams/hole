@@ -143,7 +143,7 @@ fn begin_exit(asks: &Asks) -> Vec<String> {
 /// How an Exit has ended, or `None` while it waits. An executor polls it again only when it is woken, so it is first
 /// polled here before `change` and then only if that woke it.
 fn exit_after(asks: &Asks, change: impl FnOnce()) -> (Option<&'static str>, Option<&'static str>) {
-    let mut exit = Task::spawn(async { asks.exit_ended(|| "given up", || "goes").await.0 });
+    let mut exit = Task::spawn(async { asks.exit_ended(async || true, || "given up", || "goes").await.0 });
     if let std::task::Poll::Ready(ended) = exit.poll() {
         return (Some(ended), None);
     }
@@ -483,7 +483,9 @@ fn an_exit_overtakes_a_relaunch() {
 /// What an Exit that is given up now leaves for the person to be told.
 fn told_after_giving_up(asks: &Asks) -> Option<String> {
     drop(asks.ask(Ask::LockdownOff).failed());
-    let std::task::Poll::Ready(((), untold)) = Task::spawn(asks.exit_ended(|| (), || panic!("it goes"))).poll() else {
+    let std::task::Poll::Ready(((), untold)) =
+        Task::spawn(asks.exit_ended(async || true, || (), || panic!("it goes"))).poll()
+    else {
         panic!("the exit waits");
     };
     untold.map(|untold| untold.into_message().0)
@@ -540,7 +542,7 @@ fn what_waits_behind_the_prompt_of_a_disconnect_is_taken_back_for_an_exit_and_to
         }
         begin_exit(&asks);
         let _clicked_later = asks.ask(Ask::LockdownOff);
-        let mut exit = Task::spawn(asks.exit_ended(|| "given up", || "goes"));
+        let mut exit = Task::spawn(asks.exit_ended(async || true, || "given up", || "goes"));
         assert_eq!(asks.registry().exit_waits(), !prompt_first);
 
         disconnect.waits_for_the_person(true);
@@ -712,7 +714,7 @@ fn a_relaunch_waits_for_the_message_about_a_given_up_exit() {
     begin_exit(&asks);
     drop(asks.ask(Ask::Connect));
     drop(asks.ask(Ask::LockdownOff).failed());
-    let std::task::Poll::Ready((_, untold)) = Task::spawn(asks.exit_ended(|| (), || ())).poll() else {
+    let std::task::Poll::Ready((_, untold)) = Task::spawn(asks.exit_ended(async || true, || (), || ())).poll() else {
         panic!("the exit waits");
     };
     let mut ended = Task::spawn(asks.ended());

@@ -580,7 +580,7 @@ async fn an_exit_takes_a_change_back_unless_the_helper_has_it() {
                 begin_exit();
             }
             assert_eq!(asked.is_withdrawn(), !helper_first);
-            let mut exit = Task::spawn(async { asks.exit_ended(|| "given up", || "goes").await.0 });
+            let mut exit = Task::spawn(async { asks.exit_ended(async || true, || "given up", || "goes").await.0 });
             assert_eq!(exit.poll().is_pending(), helper_first, "it waits only for the helper");
             std::future::ready(if helper_first {
                 with_reply(ChangeReply::Kept)

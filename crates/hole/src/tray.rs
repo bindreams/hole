@@ -2,7 +2,6 @@
 
 use crate::asked::{Ask, Asked, AskedDisconnect, AskedUnblock, AskedUpdate, Message, OpenDisconnect, SendEnd};
 use crate::bridge_client::ClientError;
-use crate::bridge_connection::Start;
 use crate::bridge_state::BridgeState;
 use crate::elevation::report::{StartReply, StopReply, UnblockReply};
 use crate::elevation::{prompt_elevation, ElevatedStart, ElevatedStop, ElevatedUnblock, ElevationResult};
@@ -1161,9 +1160,13 @@ async fn carry_out_disconnect(
     elevate: impl AsyncFnOnce(ElevatedStop<'_>) -> ElevationResult<StopReply>,
     recheck: &impl Fn(),
 ) -> ToggleResult {
-    let answer = link.stop(open.let_out(), Start::IfStopped).await;
+    let answer = link.stop(open.let_out()).await;
     if open.is_done_after(&answer) {
         info!("the disconnect has ended what it was for, without the bridge");
+        return Ok(ToggleOutcome::Cancelled);
+    }
+    if open.is_left_to_an_exit(&answer) {
+        info!("the disconnect is left to the exit");
         return Ok(ToggleOutcome::Cancelled);
     }
     match outcome_for_stop_response(&answer) {

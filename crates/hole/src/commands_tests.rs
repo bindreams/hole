@@ -985,7 +985,7 @@ fn a_change_that_cannot_be_read_is_refused_and_leaves_nothing_open() {
             .expect("the page goes before it has shown it");
         assert_eq!(untold.0, expected, "{sent}");
         asks.begin_exit(|| {}).unwrap();
-        let mut exit = crate::asked::asked_tests::Task::spawn(asks.exit_ended(|| "given up", || "goes"));
+        let mut exit = crate::asked::asked_tests::Task::spawn(asks.exit_ended(async || true, || "given up", || "goes"));
         assert!(
             matches!(exit.poll(), std::task::Poll::Ready(("goes", None))),
             "{sent}: the exit waits"

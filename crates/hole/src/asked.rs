@@ -12,7 +12,8 @@
 //! the end of every other one and of every Unblock. One that waits behind a Disconnect which an administrator has to
 //! allow is taken back too, since the person may never answer. The Exit ends in one step with the last of them, and
 //! nothing is taken after that. If one of them has failed, the Exit is given up instead, so that the person can be told.
-//! What it had taken back by then is told with that ([`Untold`]).
+//! What it had taken back by then is told with that ([`Untold`]). A Disconnect under way is [left to the
+//! Exit](OpenDisconnect::is_left_to_an_exit), whose Stop does the same.
 //!
 //! Whether this app connects or disconnects follows from the entries too ([`Registry::own_request`]), and so does that one
 //! of them has failed: it ended, and nobody had taken it back or [settled](Asked::settle) it. Each step of the registry
@@ -23,6 +24,7 @@
 use hole_common::attempt_id::AttemptId;
 use hole_common::protocol::{BridgeRequest, BridgeResponse, SessionSource};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::{watch, Notify};
 use tokio_util::sync::CancellationToken;
@@ -35,6 +37,7 @@ use crate::toggle::ToggleResult;
 mod starts;
 
 use starts::ClaimedStarts;
+pub(crate) use starts::StartClaim;
 pub use starts::Starts;
 
 /// Every request of the app that has not ended.
@@ -90,6 +93,11 @@ enum Phase {
     Exiting {
         /// Whether a request that the Exit waited for has failed.
         failed: bool,
+        /// Whether the Exit is to send its Stop: it has sent none, or a start was [claimed](Starts::claim) since it began
+        /// to send the last one.
+        stop_owed: bool,
+        /// Whether a Disconnect has ended as [left to the Exit](OpenDisconnect::is_left_to_an_exit).
+        has_a_disconnect: bool,
     },
     /// The app goes and a successor takes over. Nothing is taken, unless an Exit overtakes this.
     Relaunching,
@@ -124,8 +132,8 @@ struct Entry {
     page: Option<String>,
     /// Cancelled when the request is taken back.
     withdrawn: CancellationToken,
-    /// Cancelled when the request can have no more effect of its own: it has ended, or was taken back before it was let
-    /// out.
+    /// Cancelled when the request can have no more effect of its own: it has ended, or was taken back before its send
+    /// began.
     over: CancellationToken,
     /// Whether a Disconnect withdrew the request.
     disconnected: bool,
@@ -145,6 +153,8 @@ struct Disconnect {
     ended: watch::Receiver<Option<ToggleResult>>,
     /// Whether it goes on only once the person has answered. They may never do that.
     asks_the_person: bool,
+    /// See [`OpenDisconnect::is_left_to_an_exit`].
+    left_to_an_exit: bool,
     /// The requests that wait for it. The app has them until it is over.
     behind: Vec<AttemptId>,
 }
@@ -162,6 +172,8 @@ enum Request {
 enum Stage {
     /// The app has it. The bridge has nothing of it to read.
     Held,
+    /// As [`Held`](Self::Held), and its send is under way: it waits for a connection, and maybe for the service to start.
+    Sending,
     /// The elevated helper is to send it. It has not, unless [`Handover::take_back`] fails.
     WithHelper(Arc<Handover>),
     /// The bridge may still have to read it.
@@ -188,6 +200,8 @@ enum UpdateStage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Holder {
     App,
+    /// The app, in a send that will not let it out any more, and has yet to end.
+    Send,
     /// Or it is on its way there.
     Bridge,
     /// Nobody: the bridge has carried it out or refused it.
@@ -243,6 +257,7 @@ impl Stage {
     fn take_from_helper(&mut self) -> Holder {
         match self {
             Self::Held => Holder::App,
+            Self::Sending => Holder::Send,
             Self::WithHelper(handover) => {
                 if handover.take_back() {
                     *self = Self::Held;
@@ -260,6 +275,7 @@ impl Stage {
     fn is_held(&self) -> bool {
         match self {
             Self::Held => true,
+            Self::Sending => false,
             Self::WithHelper(_) => false,
             Self::LetOut => false,
             Self::Answered => false,
@@ -269,6 +285,7 @@ impl Stage {
     fn may_be_carried_out(&self) -> bool {
         match self {
             Self::Held => false,
+            Self::Sending => false,
             Self::WithHelper(_) => true,
             Self::LetOut => true,
             Self::Answered => false,
@@ -335,6 +352,7 @@ impl Request {
             Self::Change(_, ChangeStage::Asking) => AtExit::TakenBack,
             Self::Change(_, ChangeStage::Going(stage)) => match stage {
                 Stage::Held => AtExit::WaitedFor,
+                Stage::Sending => AtExit::WaitedFor,
                 Stage::WithHelper(_) => AtExit::TakenBack,
                 Stage::LetOut => AtExit::WaitedFor,
                 Stage::Answered => AtExit::WaitedFor,
@@ -766,6 +784,7 @@ impl Asks {
                 takes_back |= !entry.withdrawn.is_cancelled();
                 match entry.withdraw() {
                     Holder::App => {}
+                    Holder::Send => {}
                     Holder::Bridge => {
                         all_held = false;
                         let_out.push(id.clone());
@@ -789,6 +808,7 @@ impl Asks {
                 over: over.clone(),
                 ended,
                 asks_the_person: false,
+                left_to_an_exit: registry.phase.is_exiting(),
                 behind: Vec::new(),
             });
             AskedDisconnect::Sent(OpenDisconnect {
@@ -832,12 +852,20 @@ impl Asks {
                 Phase::Exiting { .. } => return None,
                 Phase::Gone => return None,
             }
-            registry.phase = Phase::Exiting { failed: false };
+            registry.phase = Phase::Exiting {
+                failed: false,
+                stop_owed: true,
+                has_a_disconnect: false,
+            };
             begun();
+            if let Some(disconnect) = &mut registry.disconnect {
+                disconnect.left_to_an_exit = true;
+            }
             let mut let_out = Vec::new();
             for (id, entry) in &mut registry.entries {
                 match entry.meet_exit(&mut registry.untold) {
                     ExitMeeting::TakenBack(Holder::App) => {}
+                    ExitMeeting::TakenBack(Holder::Send) => {}
                     ExitMeeting::TakenBack(Holder::Bridge) => let_out.push(id.clone()),
                     ExitMeeting::TakenBack(Holder::Nobody) => {}
                     ExitMeeting::WaitedFor => {}
@@ -847,32 +875,52 @@ impl Asks {
         })
     }
 
-    /// Returns once the Exit has ended. As soon as a request it waited for has failed it is given up: the app takes
-    /// requests as before, and `given_up` runs. Once nothing it waits for is open nothing more is taken, and `goes` runs.
+    /// Returns once the Exit has ended. `stop` sends its Stop, and answers whether the bridge has carried that out. It runs
+    /// at once, since a request that the Exit waits for may itself wait for what the Stop ends. It runs again after each
+    /// start that such a request [claims](Starts::claim): the bridge that comes up may connect by itself.
+    ///
+    /// As soon as a request it waited for has failed it is given up: the app takes requests as before, and `given_up` runs.
+    /// Once nothing it waits for is open nothing more is taken, and `goes` runs.
     ///
     /// Answers what they did, and what the person is to be told of an Exit that was given up.
-    pub async fn exit_ended<T>(&self, given_up: impl FnOnce() -> T, goes: impl FnOnce() -> T) -> (T, Option<Untold>) {
+    pub async fn exit_ended<T, S: Future<Output = bool>>(
+        &self,
+        mut stop: impl FnMut() -> S,
+        given_up: impl FnOnce() -> T,
+        goes: impl FnOnce() -> T,
+    ) -> (T, Option<Untold>) {
+        let mut is_stopped = false;
         loop {
             // Before the look, so that no change after it is missed.
             let changed = self.0.changed.notified();
-            {
+            let stops = {
                 let mut registry = self.registry();
-                match registry.phase {
-                    Phase::Exiting { failed: true } => {
-                        registry.phase = Phase::Taking;
-                        return (given_up(), self.untold(&mut registry));
+                let Phase::Exiting {
+                    failed,
+                    stop_owed,
+                    has_a_disconnect,
+                } = &mut registry.phase
+                else {
+                    unreachable!("an Exit ends once, and nothing overtakes it");
+                };
+                let (failed, stops, has_a_disconnect) = (*failed, std::mem::take(stop_owed), *has_a_disconnect);
+                if !stops && failed {
+                    registry.phase = Phase::Taking;
+                    if !is_stopped {
+                        registry.take_disconnect_back(has_a_disconnect);
                     }
-                    Phase::Exiting { failed: false } if registry.exit_waits() => {}
-                    Phase::Exiting { failed: false } => {
-                        registry.phase = Phase::Gone;
-                        return (goes(), None);
-                    }
-                    Phase::Taking => unreachable!("an Exit ends once"),
-                    Phase::Relaunching => unreachable!("no relaunch overtakes an Exit"),
-                    Phase::Gone => unreachable!("an Exit ends once"),
+                    return (given_up(), self.untold(&mut registry));
                 }
+                if !stops && !registry.exit_waits() {
+                    registry.phase = Phase::Gone;
+                    return (goes(), None);
+                }
+                stops
+            };
+            match stops {
+                true => is_stopped = stop().await,
+                false => changed.await,
             }
-            changed.await;
         }
     }
 
@@ -922,7 +970,7 @@ impl Asks {
     fn fail(&self) -> Message {
         let ends_exit = self.change(|registry| {
             registry.messages += 1;
-            let Phase::Exiting { failed } = &mut registry.phase else {
+            let Phase::Exiting { failed, .. } = &mut registry.phase else {
                 return false;
             };
             *failed = true;
@@ -1036,6 +1084,17 @@ impl Registry {
         }
     }
 
+    /// An Exit is given up, and its Stop was not carried out. So the Disconnect under way is not left to it any more. If
+    /// one `has_ended` that was, the person is to be told.
+    fn take_disconnect_back(&mut self, has_ended: bool) {
+        if let Some(disconnect) = &mut self.disconnect {
+            disconnect.left_to_an_exit = false;
+        }
+        if has_ended {
+            self.untold.push("The disconnect was not completed.".to_owned());
+        }
+    }
+
     /// What a request of this `kind` asked for now waits for: the open Unblocks that would have taken it back, the
     /// Disconnect under way, and the open requests that it [waits for](Kind::waits_for).
     fn earlier(&mut self, kind: Kind) -> Earlier {
@@ -1138,6 +1197,8 @@ impl Entry {
         self.withdrawn.cancel();
         match holder {
             Holder::App => self.over.cancel(),
+            // What comes after it is to find the end of the send recorded.
+            Holder::Send => {}
             // It takes effect until its send has ended.
             Holder::Bridge => {}
             Holder::Nobody => self.over.cancel(),
@@ -1278,6 +1339,11 @@ impl Asked {
         }
     }
 
+    /// Its send begins, unless it has been withdrawn. [`came_back`](Self::came_back) ends this.
+    pub fn sending(&mut self) -> Result<(), Withdrawn> {
+        self.ticket.hold.advance(self.ticket.what.at(Stage::Sending))
+    }
+
     /// The request is about to leave the app, unless it has been withdrawn. [`came_back`](Self::came_back) ends this.
     pub fn let_out(&mut self) -> Result<(), Withdrawn> {
         self.ticket.hold.advance(self.ticket.what.at(Stage::LetOut))
@@ -1337,6 +1403,30 @@ impl OpenDisconnect {
             DoneWithoutTheBridge::IfNoneRuns => answer.as_ref().is_err_and(ClientError::is_without_a_service),
             DoneWithoutTheBridge::IfNotReached => SendEnd::of(answer) == SendEnd::NotReached,
         }
+    }
+
+    /// Whether its own Stop, with this `answer`, did not get to a bridge, and the Stop of an Exit does what was asked: one
+    /// that began while this was open, or was under way when it was asked for.
+    pub fn is_left_to_an_exit(&self, answer: &Result<BridgeResponse, ClientError>) -> bool {
+        let is_settled = match answer {
+            Ok(_) => true,
+            // An administrator can still send it.
+            Err(ClientError::PermissionDenied) => true,
+            Err(e) => e.reached_bridge(),
+        };
+        if is_settled {
+            return false;
+        }
+        self.asks.change(|registry| {
+            let disconnect = registry.disconnect.as_ref();
+            if !disconnect.expect("it is under way until it is dropped").left_to_an_exit {
+                return false;
+            }
+            if let Phase::Exiting { has_a_disconnect, .. } = &mut registry.phase {
+                *has_a_disconnect = true;
+            }
+            true
+        })
     }
 
     /// Whether it `waits` for the person to let an administrator send it. An Exit does not wait for what waits behind it

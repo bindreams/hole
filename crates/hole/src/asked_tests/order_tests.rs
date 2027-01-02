@@ -129,6 +129,8 @@ fn a_disconnect_takes_back_the_connects_before_it() {
 
     let asks = Asks::default();
     let mut unsent = ask_as(&asks, Ask::Connect, "unsent");
+    let mut sending = ask_as(&asks, Ask::Connect, "sending");
+    sending.sending().unwrap();
     let waiting = ask_as(&asks, Ask::Connect, "waiting");
     let permission = with_helper(&waiting);
     let claimed = ask_as(&asks, Ask::Connect, "claimed");
@@ -143,13 +145,30 @@ fn a_disconnect_takes_back_the_connects_before_it() {
     let mut named: Vec<_> = disconnect.let_out().iter().map(AttemptId::as_str).collect();
     named.sort_unstable();
     assert_eq!(named, ["claimed", "let-out"]);
-    for connect in [&unsent, &waiting, &claimed, &let_out] {
+    for connect in [&unsent, &sending, &waiting, &claimed, &let_out] {
         assert!(connect.is_withdrawn() && connect.is_disconnected(), "{connect:?}");
     }
     assert_eq!(unsent.let_out(), Err(Withdrawn));
+    assert_eq!(sending.let_out(), Err(Withdrawn));
     let found = crate::handover::take(permission.path()).unwrap();
     assert!(matches!(found, TakeOutcome::NotThere), "{found:?}");
     assert_eq!(lockdown.let_out(), Ok(()), "it is no Connect");
+}
+
+/// The end of that send is recorded first. Recorded later, it would undo what the next one has shown.
+#[skuld::test]
+fn what_comes_after_a_request_taken_back_in_its_send_waits_for_the_end_of_the_send() {
+    let asks = Asks::default();
+    let mut on = asks.ask(Ask::LockdownOn);
+    on.sending().unwrap();
+    drop(asks.ask_unblock());
+    let off = asks.ask(Ask::LockdownOff);
+    assert!(on.is_withdrawn());
+    assert!(Task::spawn(off.earlier_over()).poll().is_pending());
+
+    drop(on);
+
+    assert!(Task::spawn(off.earlier_over()).poll().is_ready());
 }
 
 #[skuld::test]

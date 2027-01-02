@@ -1849,7 +1849,7 @@ fn send_bridge_request_inner_at(
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
         // No Exit begins in this process.
-        let starts = crate::asked::Asks::default().starts();
+        let starts = crate::asked::Asks::default().starts(&request);
         let mut client = match bridge.open(start, starts).await {
             Ok(client) => client,
             Err(e) => return (Err(e.into()), Vec::new()),

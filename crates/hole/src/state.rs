@@ -1,6 +1,6 @@
 // Application state management.
 
-use crate::asked::{Asked, AskedUnblock, Asks, SendEnd};
+use crate::asked::{Asked, AskedUnblock, Asks, SendEnd, Starts};
 use crate::bridge_client::{BridgeClient, ClientError, SendFailureKind};
 use crate::bridge_connection::{ask_off_thread, Endpoint, Obstacle, Opening, Start};
 use crate::bridge_state::{BridgeState, NoAnswer, ServiceState};
@@ -715,9 +715,11 @@ impl BridgeLink {
                 }
             }
         };
-        let status = PlainRequest::Status;
+        let connection = PlainRequest::Status.connection();
+        let status = BridgeRequest::from(PlainRequest::Status);
+        let starts = self.asks.starts(&status);
         let exchanged = self
-            .exchange_noticing(status.connection(), status.into(), Start::Never, None, notice_silence)
+            .exchange_noticing(connection, status, Start::Never, starts, None, notice_silence)
             .await;
         self.conclude(exchanged).await
     }
@@ -785,10 +787,10 @@ impl BridgeLink {
     /// Ask for the Status that the app needs for what comes next, like a question to the person. It starts a stopped service
     /// unless an Exit has begun, as the Status of the [poll](poll_status) never does.
     pub async fn status_for_a_question(&self) -> Result<BridgeResponse, ClientError> {
-        let status = PlainRequest::Status;
-        let exchanged = self
-            .exchange(status.connection(), status.into(), Start::IfStopped, None)
-            .await;
+        let connection = PlainRequest::Status.connection();
+        let status = BridgeRequest::from(PlainRequest::Status);
+        let starts = self.asks.starts(&status);
+        let exchanged = self.exchange(connection, status, Start::IfStopped, starts, None).await;
         self.conclude(exchanged).await
     }
 
@@ -815,7 +817,8 @@ impl BridgeLink {
         asked: Option<&mut Asked>,
     ) -> Exchanged {
         let service = Start::for_request(&req);
-        self.exchange(connection, req, service, asked).await
+        let starts = asked.as_deref().map_or_else(|| self.asks.starts(&req), Asked::starts);
+        self.exchange(connection, req, service, starts, asked).await
     }
 
     /// Exchange `req` over this `connection`, and commit what the bridge showed. [`conclude`](Self::conclude) has the rest.
@@ -824,9 +827,10 @@ impl BridgeLink {
         connection: ConnectionKind,
         req: BridgeRequest,
         service: Start,
+        starts: Starts,
         asked: Option<&mut Asked>,
     ) -> Exchanged {
-        self.exchange_noticing(connection, req, service, asked, std::future::pending)
+        self.exchange_noticing(connection, req, service, starts, asked, std::future::pending)
             .await
     }
 
@@ -838,21 +842,21 @@ impl BridgeLink {
         connection: ConnectionKind,
         req: BridgeRequest,
         service: Start,
+        starts: Starts,
         mut asked: Option<&mut Asked>,
         meanwhile: impl Fn() -> F,
     ) -> Exchanged {
         // What waits for `asked` begins only once it is over, so after this exchange has been recorded.
-        if let Some(Err(_withdrawn)) = asked.as_deref_mut().map(Asked::let_out) {
+        if let Some(Err(_withdrawn)) = asked.as_deref_mut().map(Asked::sending) {
             return Exchanged {
                 result: Err(ClientError::WithdrawnUnsent),
                 unreached: None,
             };
         }
         let kind = ReqKind::of(&req);
-        let starts = asked.as_deref().map_or_else(|| self.asks.starts(), Asked::starts);
         let mut opening = self.endpoint.opening(service, starts);
         let (start, result) = loop {
-            let attempt = self.attempt(connection, &req, &mut opening, asked.as_deref());
+            let attempt = self.attempt(connection, &req, &opening, asked.as_deref_mut());
             let (start, obstacle) = match tell_while_unanswered(attempt, meanwhile()).await {
                 (start, Ok(result)) => break (start, result),
                 (start, Err(obstacle)) => (start, obstacle),
@@ -898,8 +902,8 @@ impl BridgeLink {
         &self,
         connection: ConnectionKind,
         req: &BridgeRequest,
-        opening: &mut Opening,
-        asked: Option<&Asked>,
+        opening: &Opening,
+        asked: Option<&mut Asked>,
     ) -> (ExchangeStart, Result<Result<BridgeResponse, ClientError>, Obstacle>) {
         let (mut shared, mut own);
         let client = match connection {
@@ -926,18 +930,19 @@ impl BridgeLink {
     /// after that event. So a [`ClientError::Closed`] this returns is from a connection
     /// opened for this exchange.
     ///
-    /// The caller has [let `asked` out](Asked::let_out). Whether it has been withdrawn since is read again once a new
-    /// connection is open: the bridge behind it may have been started after the Unblock, and know nothing of it.
+    /// `asked`, which has a connection of its own, is [let out](Asked::let_out) once that is open, and not if it was withdrawn
+    /// by then: the bridge may have been started after the Unblock, and know nothing of it.
     async fn send_over(
         &self,
         guard: &mut Option<BridgeClient>,
         req: &BridgeRequest,
-        opening: &mut Opening,
-        asked: Option<&Asked>,
+        opening: &Opening,
+        asked: Option<&mut Asked>,
         start: &mut ExchangeStart,
     ) -> Result<Result<BridgeResponse, ClientError>, Obstacle> {
         let kind = ReqKind::of(req);
         if let Some(pooled) = guard.as_mut() {
+            debug_assert!(asked.is_none(), "it goes over a connection of its own");
             match pooled.send(req.clone()).await {
                 Err(ClientError::Closed(e)) => {
                     tracing::debug!(
@@ -957,13 +962,10 @@ impl BridgeLink {
             }
         }
         let client = guard.insert(opening.connect().await?);
-        if asked.is_some_and(Asked::is_withdrawn) {
+        if let Some(Err(_withdrawn)) = asked.map(Asked::let_out) {
             return Ok(Err(ClientError::WithdrawnUnsent));
         }
         let result = client.send(req.clone()).await;
-        if result.as_ref().map_or_else(ClientError::reached_bridge, |_| true) {
-            opening.answered();
-        }
         Ok(self.keep_or_drop(guard, result))
     }
 
@@ -1014,22 +1016,37 @@ impl BridgeLink {
         self.conclude(exchanged).await
     }
 
-    /// Send the Stop of a Disconnect, or of an Exit that has [begun](Asks::begin_exit). `let_out` are the Connects the
-    /// bridge may have. The Stop names them: the bridge ends at a Stop what it is connecting, and would still carry out a
+    /// Send the Stop of a Disconnect. `let_out` are the Connects the bridge may have. The Stop names them: the bridge ends at a Stop what it is connecting, and would still carry out a
     /// Start that it reads after that.
     ///
     /// Nothing here bounds the wait. A request to the bridge ends at the latest when the bridge does, since its
-    /// connection then breaks. `service`: whether it starts a stopped service, which may have a block to release.
+    /// connection then breaks. It starts a stopped service, which may have a block to release.
     ///
-    /// A request that was taken back may be starting the service. The Stop waits for that, and goes to the bridge that comes
-    /// up.
-    pub async fn stop(&self, let_out: &[AttemptId], service: Start) -> Result<BridgeResponse, ClientError> {
+    /// Another request may be starting the service, also one that was taken back. The Stop waits for that, and goes to the
+    /// bridge that comes up.
+    pub async fn stop(&self, let_out: &[AttemptId]) -> Result<BridgeResponse, ClientError> {
+        let stop = stop_request(let_out);
+        let starts = self.asks.starts(&stop);
+        self.send_stop(stop, starts).await
+    }
+
+    /// As [`stop`](Self::stop), for an Exit that has [begun](Asks::begin_exit).
+    pub async fn stop_for_exit(&self, let_out: &[AttemptId]) -> Result<BridgeResponse, ClientError> {
+        self.send_stop(stop_request(let_out), self.asks.starts_of_the_exit())
+            .await
+    }
+
+    async fn send_stop(&self, stop: BridgeRequest, starts: Starts) -> Result<BridgeResponse, ClientError> {
         self.asks.claimed_starts_over().await;
-        let supersedes = let_out.to_vec();
-        let exchanged = self
-            .exchange(ConnectionKind::Own, BridgeRequest::Stop { supersedes }, service, None)
-            .await;
+        let service = Start::for_request(&stop);
+        let exchanged = self.exchange(ConnectionKind::Own, stop, service, starts, None).await;
         self.conclude(exchanged).await
+    }
+}
+
+fn stop_request(let_out: &[AttemptId]) -> BridgeRequest {
+    BridgeRequest::Stop {
+        supersedes: let_out.to_vec(),
     }
 }
 

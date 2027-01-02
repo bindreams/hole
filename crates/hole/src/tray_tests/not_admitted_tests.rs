@@ -222,7 +222,7 @@ pub(super) fn click(app: &Rc<App>, click: Click) -> JoinHandle<String> {
                     crate::exit::stop_connection(&app.link, &let_out).await.is_err(),
                     "the bridge admits nobody"
                 );
-                let mut ended = Box::pin(asks.exit_ended(|| "given up", || "goes"));
+                let mut ended = Box::pin(asks.exit_ended(async || true, || "given up", || "goes"));
                 let at_once = poll_once(ended.as_mut());
                 app.exit_looked.notify_one();
                 match at_once {

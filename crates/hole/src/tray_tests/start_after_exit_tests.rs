@@ -1,19 +1,21 @@
-//! An Exit ends what the app starts: once its Stop is answered, or there is nothing for it to stop, nobody asks for a start
-//! of the service.
+//! An Exit ends what the app starts: once its last Stop is answered, or there is nothing for it to stop, nobody asks for a
+//! start of the service.
 
 use std::future::Future;
 use std::pin::Pin;
 use std::task::Poll;
 
-use axum::Router;
 use hole_bridge::service_scm::Observed;
+use hole_common::protocol::TestTarget;
 use hole_common::settings::SettingsChange;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
-use super::stopped_service_tests::{stoppable_bridge, STOPPED};
+use super::stopped_service_tests::{carried_out, stoppable_bridge, NOT_RUNNING, STOPPED};
 use super::*;
 use crate::asked::asked_tests::Task;
+use crate::asked::{Change, Untold};
 use crate::bridge_connection::bridge_connection_tests::{at, pending, seen, Table};
-use crate::bridge_connection::{Seen, Start, Starter};
+use crate::bridge_connection::{Seen, Starter};
 use crate::bridge_state::ServiceState;
 use crate::setup::BridgeInstallStatus;
 use crate::state::state_tests::{serve_router, test_link_to, test_socket_path};
@@ -26,25 +28,33 @@ type Sending<'a> = Pin<Box<dyn Future<Output = Answer> + 'a>>;
 struct Request {
     name: &'static str,
     send: fn(&BridgeLink) -> Sending<'_>,
-    /// By an Exit, which waits for the others or knows nothing of them.
-    is_taken_back: bool,
+    at_exit: AtExit,
 }
 
-const REQUESTS: [Request; 6] = [
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtExit {
+    TakenBack,
+    /// It runs to its end, and the Exit waits for it.
+    WaitedFor,
+    /// It goes on, and starts nothing.
+    LosesItsStart,
+}
+
+const REQUESTS: [Request; 9] = [
     Request {
         name: "Connect",
         send: |link| ask(link, Ask::Connect),
-        is_taken_back: true,
+        at_exit: AtExit::TakenBack,
     },
     Request {
         name: "Lockdown on",
         send: |link| ask(link, Ask::LockdownOn),
-        is_taken_back: false,
+        at_exit: AtExit::WaitedFor,
     },
     Request {
-        name: "Disconnect",
-        send: disconnect,
-        is_taken_back: false,
+        name: "Lockdown off",
+        send: |link| ask(link, Ask::LockdownOff),
+        at_exit: AtExit::WaitedFor,
     },
     Request {
         name: "Unblock",
@@ -52,20 +62,60 @@ const REQUESTS: [Request; 6] = [
             let asked = link.asks().ask_unblock();
             Box::pin(async move { link.unblock(&asked).await })
         },
-        is_taken_back: false,
+        at_exit: AtExit::WaitedFor,
     },
     Request {
         name: "a change of the settings",
         send: |link| {
+            let asked = link.asks().ask_change(Change::Settings, None);
             let change = SettingsChange::DeleteServer { id: "a".into() };
-            Box::pin(link.send(PlainRequest::ChangeSettings(change)))
+            Box::pin(async move {
+                let answer = link.send(PlainRequest::ChangeSettings(change)).await;
+                drop(asked);
+                answer
+            })
         },
-        is_taken_back: false,
+        at_exit: AtExit::WaitedFor,
+    },
+    Request {
+        name: "an update",
+        send: |link| {
+            let mut asked = link.asks().ask_update();
+            asked.let_out().unwrap();
+            let update = PlainRequest::ApplyUpdate {
+                payload_path: "/tmp/x.msi".into(),
+                target_version: "9.9.9".into(),
+                consent: true,
+                sha256sums: "sums".into(),
+                sha256sums_minisig: "sig".into(),
+                asset_name: "x.msi".into(),
+                app_dest: None,
+            };
+            Box::pin(async move {
+                let answer = link.send(update).await;
+                asked.came_back(None);
+                answer
+            })
+        },
+        at_exit: AtExit::WaitedFor,
+    },
+    Request {
+        name: "Disconnect",
+        send: disconnect,
+        at_exit: AtExit::LosesItsStart,
+    },
+    Request {
+        name: "a server test",
+        send: |link| {
+            let target = TestTarget::Stored { id: "a".into() };
+            Box::pin(link.send(PlainRequest::TestServer { target }))
+        },
+        at_exit: AtExit::LosesItsStart,
     },
     Request {
         name: "the Status of a question",
         send: |link| Box::pin(link.status_for_a_question()),
-        is_taken_back: false,
+        at_exit: AtExit::LosesItsStart,
     },
 ];
 
@@ -78,7 +128,28 @@ fn disconnect(link: &BridgeLink) -> Sending<'_> {
     let AskedDisconnect::Sent(open) = link.asks().ask_disconnect() else {
         panic!("none is under way");
     };
-    Box::pin(async move { link.stop(open.let_out(), Start::IfStopped).await })
+    Box::pin(async move { link.stop(open.let_out()).await })
+}
+
+/// An Exit chosen now, to its end, and the answer to each of its Stops as it comes.
+fn exit(
+    link: &BridgeLink,
+) -> (
+    impl Future<Output = (&'static str, Option<Untold>)> + '_,
+    UnboundedReceiver<Answer>,
+) {
+    let let_out = link.asks().begin_exit(|| {}).expect("no exit is under way");
+    let (answers, answered) = unbounded_channel();
+    let ended = async move {
+        let stop = async || {
+            let answer = crate::exit::stop_connection(link, &let_out).await;
+            let is_carried_out = matches!(answer, Ok(BridgeResponse::Ack));
+            answers.send(answer).unwrap();
+            is_carried_out
+        };
+        link.asks().exit_ended(stop, || "given up", || "goes").await
+    };
+    (ended, answered)
 }
 
 /// What a request does until the service runs.
@@ -101,22 +172,15 @@ fn ways_to_a_start() -> [Vec<Step>; 3] {
     ]
 }
 
-/// The answers to these `steps`, without the start.
+/// The answers to these `steps`. Each start fails, and the service is looked at again then.
 fn answering(table: Table, steps: &[Step]) -> Table {
     steps.iter().fold(table, |table, step| match step {
         Step::Look(seen) => table.look(*seen),
         Step::Wait => table.wait(|| Ok(())),
-        Step::Start => table,
+        Step::Start => table
+            .start(|| Err(std::io::Error::other("it stopped again")))
+            .look(seen(STOPPED)),
     })
-}
-
-/// The answers to the Exit's Stop, which finds the service like this. A start under way fails.
-fn answering_a_stop(table: Table, service: Seen) -> Table {
-    let table = table.look(service);
-    match service.observed {
-        Some(Observed::StartPending) => table.wait(|| Ok(())).look(seen(STOPPED)),
-        _ => table,
-    }
 }
 
 /// On a runtime where one thing may block beside the one that the test holds.
@@ -158,30 +222,25 @@ fn held() -> (
     (hold, begun, release)
 }
 
-/// The Exit is chosen before the request has done anything, and during each step that it takes before the start.
+/// The Exit is chosen before the request has done anything, and during each step that it takes before the start. The
+/// service does not come to run. A start that the test does not state, as one after the last Stop, fails it.
 #[skuld::test]
-fn after_an_exit_with_nothing_to_stop_nobody_asks_for_a_start() {
-    with_two_blocking_threads(async {
-        for request in REQUESTS {
-            for way in ways_to_a_start() {
-                for begun in 0..way.len() {
-                    exit_before_the_start(request, &way, begun).await;
-                }
+async fn after_the_last_stop_of_an_exit_nobody_asks_for_a_start() {
+    for request in REQUESTS {
+        for way in ways_to_a_start() {
+            for begun in 0..way.len() {
+                exit_before_the_start(request, &way, begun).await;
             }
         }
-    });
+    }
 }
 
 /// The Exit comes once so many steps have `begun`, during the last of them.
 async fn exit_before_the_start(request: Request, way: &[Step], steps_begun: usize) {
     let case = format!("{}, {way:?}, {steps_begun}", request.name);
     let (before, after) = way.split_at(steps_begun);
-    let mut looks = before.iter().rev().chain(way).filter_map(|step| match step {
-        Step::Look(seen) => Some(*seen),
-        Step::Wait => None,
-        Step::Start => None,
-    });
-    let service = looks.next().expect("each way begins with a look");
+    let from_the_last_look = before.iter().rposition(|step| matches!(step, Step::Look(_)));
+    let way_of_the_stop = &way[from_the_last_look.unwrap_or(0)..];
     let (hold, begun, release) = held();
     let table = Table::of(Starter::ServiceManager);
     let table = match before.split_last() {
@@ -193,10 +252,12 @@ async fn exit_before_the_start(request: Request, way: &[Step], steps_begun: usiz
         }),
         Some((Step::Start, _)) => unreachable!("the Exit comes before it"),
     };
-    let table = answering_a_stop(table, service);
-    let table = match request.is_taken_back {
-        true => table,
-        false => answering(table, after),
+    let table = answering(table, way_of_the_stop);
+    let table = match request.at_exit {
+        AtExit::TakenBack => table,
+        // The Stop comes again after the start.
+        AtExit::WaitedFor => answering(answering(table, after), &[Step::Look(seen(STOPPED)), Step::Start]),
+        AtExit::LosesItsStart => answering(table, &after[..after.len() - 1]),
     };
     let app = test_link_to(at(test_socket_path("exit-before-start"), table.source()));
     let mut sent = (request.send)(&app);
@@ -207,20 +268,78 @@ async fn exit_before_the_start(request: Request, way: &[Step], steps_begun: usiz
         }
     }
 
-    let let_out = app.asks().begin_exit(|| {}).unwrap();
-    let stopped = crate::exit::stop_connection(&app, &let_out).await;
-    assert!(
-        matches!(stopped, Err(ClientError::Unavailable(STOPPED))),
-        "{case}: {stopped:?}"
-    );
+    let (ended, mut stops) = exit(&app);
+    let mut ended = Box::pin(ended);
+    let ended_early = tokio::select! {
+        biased;
+        ended = &mut ended => Some(ended),
+        first = stops.recv() => {
+            stops_found_nothing(&case, first);
+            None
+        }
+    };
     drop(release);
+    let sent = sent.await;
+    let (ended, _untold) = match ended_early {
+        Some(ended) => ended,
+        None => ended.await,
+    };
 
-    match (sent.await, request.is_taken_back) {
-        (Err(ClientError::WithdrawnUnsent), true) => {}
-        (Err(ClientError::Unavailable(STOPPED)), false) => {}
-        (ended, _) => panic!("{case}: {ended:?}"),
+    match (sent, request.at_exit) {
+        (Err(ClientError::WithdrawnUnsent), AtExit::TakenBack) => {}
+        (Err(ClientError::Unavailable(STOPPED)), AtExit::WaitedFor) => {}
+        (Err(ClientError::Unavailable(STOPPED)), AtExit::LosesItsStart) => {}
+        (sent, _) => panic!("{case}: {sent:?}"),
     }
+    assert_eq!(
+        ended, "goes",
+        "{case}: the Exit is not kept by a service that does not start"
+    );
     table.assert_used();
+}
+
+fn stops_found_nothing(case: &str, answer: Option<Answer>) {
+    assert!(
+        matches!(answer, Some(Err(ClientError::Unavailable(STOPPED)))),
+        "{case}: {answer:?}"
+    );
+}
+
+/// The bridge that comes up may connect by itself. The account may not start it at the first Stop.
+#[skuld::test]
+async fn an_exit_stops_the_bridge_that_a_request_starts_meanwhile() {
+    for request in REQUESTS {
+        if request.at_exit != AtExit::WaitedFor {
+            continue;
+        }
+        let path = test_socket_path("exit-meanwhile");
+        let (router, stops) = stoppable_bridge();
+        let (runtime, socket) = (tokio::runtime::Handle::current(), path.clone());
+        let stopped = [Step::Look(seen(STOPPED)), Step::Start];
+        let table = answering(Table::of(Starter::ServiceManager), &stopped)
+            .look(seen(STOPPED))
+            .start(move || {
+                runtime.block_on(serve_router(&socket, router));
+                Ok(())
+            });
+        let app = test_link_to(at(path.clone(), table.source()));
+        let sent = (request.send)(&app);
+
+        let (ended, mut answers) = exit(&app);
+        let mut ended = Box::pin(ended);
+        tokio::select! {
+            biased;
+            (ended, _) = &mut ended => panic!("{}: {ended} before the request has ended", request.name),
+            first = answers.recv() => stops_found_nothing(request.name, first),
+        }
+        let (_sent, (ended, _untold)) = tokio::join!(sent, ended);
+
+        assert_eq!(ended, "goes", "{}", request.name);
+        assert_eq!(stops.lock().unwrap().len(), 1, "{}", request.name);
+        table.assert_used();
+        // The next case begins without a bridge.
+        std::fs::remove_file(&path).unwrap();
+    }
 }
 
 /// Between the last look and the call that starts the service.
@@ -282,40 +401,139 @@ async fn stop_before_the_service_is_asked(
     std::fs::remove_file(&path).unwrap();
 }
 
+/// An app that stays owes the person the Disconnect that it left to the Exit.
+#[skuld::test]
+async fn a_disconnect_left_to_an_exit_that_is_given_up_is_told_if_it_was_not_done() {
+    for the_service_starts in [true, false] {
+        for the_disconnect_ends_first in [true, false] {
+            let case = format!("starts: {the_service_starts}, ends first: {the_disconnect_ends_first}");
+            let path = test_socket_path("disconnect-untold");
+            let (router, stops) = stoppable_bridge();
+            let (runtime, socket) = (tokio::runtime::Handle::current(), path.clone());
+            let (hold, begun, release) = held();
+            let table = Table::of(Starter::ServiceManager).look_after(seen(STOPPED), hold);
+            let table = match the_service_starts {
+                true => table.look(seen(STOPPED)).start(move || {
+                    runtime.block_on(serve_router(&socket, router));
+                    Ok(())
+                }),
+                false => answering(table, &[Step::Look(seen(STOPPED)), Step::Start]),
+            };
+            // No Exit is under way any more, so the Disconnect asks for a start: it saw the service stopped.
+            let table = match (the_service_starts, the_disconnect_ends_first) {
+                (true, false) => table.start(|| Ok(())),
+                (false, false) => answering(table, &[Step::Start]),
+                _ => table,
+            };
+            let app = test_link_to(at(path.clone(), table.source()));
+            let AskedDisconnect::Sent(open) = app.asks().ask_disconnect() else {
+                panic!("none is under way");
+            };
+            let mut disconnect = Box::pin(carried_out(&app, Errand::Disconnect(open)));
+            tokio::select! {
+                ended = &mut disconnect => panic!("{case}: {ended:?}"),
+                begun = begun => begun.unwrap(),
+            }
+            let lockdown = app.asks().ask(Ask::LockdownOff);
+            let (ended, mut answers) = exit(&app);
+            let mut ended = Box::pin(ended);
+            tokio::select! {
+                biased;
+                _ = &mut ended => panic!("{case}: it waits for the change of Lockdown"),
+                _stopped = answers.recv() => {}
+            }
+
+            let (disconnected, (ended, untold)) = match the_disconnect_ends_first {
+                true => {
+                    drop(release);
+                    let disconnected = disconnect.await;
+                    let _told = lockdown.failed();
+                    (disconnected, ended.await)
+                }
+                false => {
+                    let _told = lockdown.failed();
+                    let ended = ended.await;
+                    drop(release);
+                    (disconnect.await, ended)
+                }
+            };
+
+            assert_eq!(ended, "given up", "{case}");
+            let told = untold.map(|untold| untold.into_message().0);
+            let is_told_later = told.is_some_and(|text| text.contains("The disconnect was not completed."));
+            let expected = match (the_service_starts, the_disconnect_ends_first) {
+                (true, true) => (Ok(ToggleOutcome::Cancelled), false),
+                // It goes to the bridge by itself, since the Exit is over.
+                (true, false) => (Ok(ToggleOutcome::Stopped), false),
+                (false, true) => (Ok(ToggleOutcome::Cancelled), true),
+                (false, false) => (Err(format!("Failed to connect to bridge: {NOT_RUNNING}")), false),
+            };
+            assert_eq!((disconnected, is_told_later), expected, "{case}");
+            assert_eq!(!stops.lock().unwrap().is_empty(), the_service_starts, "{case}");
+            table.assert_used();
+            if the_service_starts {
+                // The next case begins without a bridge.
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+    }
+}
+
 // Where a connect starts the service ==================================================================================
 
 fn by_connect() -> Table {
     Table::of(Starter::Connect)
 }
 
-/// Each request that comes to its connect after the Exit has begun. The service manager listens for a stopped service.
+/// Each request that comes to its connect after the Exit has begun. The service manager listens for a stopped service. Only
+/// a request that the Exit waits for connects without a look, and the Exit sends its Stop after it.
 #[skuld::test]
-async fn after_an_exit_nobody_makes_a_connect_that_starts_the_service() {
+async fn during_an_exit_only_what_it_waits_for_makes_a_connect_that_starts_the_service() {
     for request in REQUESTS {
         for state in [STOPPED, ServiceState::Unreadable] {
             let case = format!("{}, {state:?}", request.name);
             let path = test_socket_path("exit-by-connect");
-            let _service_manager = serve_router(&path, Router::new()).await;
-            let table = match request.is_taken_back {
-                true => by_connect(),
-                false => by_connect().look(seen(state)),
+            let (router, stops) = stoppable_bridge();
+            let _service_manager = serve_router(&path, router).await;
+            let table = match request.at_exit {
+                AtExit::TakenBack => by_connect(),
+                AtExit::WaitedFor => by_connect(),
+                AtExit::LosesItsStart => by_connect().look(seen(state)),
             };
             let app = test_link_to(at(path, table.source()));
             let sent = (request.send)(&app);
 
-            let _let_out = app.asks().begin_exit(|| {}).unwrap();
+            let (ended, mut answers) = exit(&app);
+            let mut ended = Box::pin(ended);
+            let ended_early = tokio::select! {
+                biased;
+                ended = &mut ended => Some(ended),
+                _stopped = answers.recv() => None,
+            };
+            assert_eq!(ended_early.is_none(), request.at_exit == AtExit::WaitedFor, "{case}");
+            let sent = sent.await;
+            let (ended, _untold) = match ended_early {
+                Some(ended) => ended,
+                None => ended.await,
+            };
 
-            match (sent.await, request.is_taken_back) {
-                (Err(ClientError::WithdrawnUnsent), true) => {}
-                (Err(ClientError::Unavailable(named)), false) => assert_eq!(named, state, "{case}"),
-                (ended, _) => panic!("{case}: {ended:?}"),
+            match (sent, request.at_exit) {
+                (Err(ClientError::WithdrawnUnsent), AtExit::TakenBack) => {}
+                (Err(ClientError::Unavailable(named)), AtExit::LosesItsStart) => assert_eq!(named, state, "{case}"),
+                // This bridge knows no such request.
+                (Err(e), AtExit::WaitedFor) if !matches!(e, ClientError::Unavailable(_)) => {}
+                (Ok(_), AtExit::WaitedFor) => {}
+                (sent, _) => panic!("{case}: {sent:?}"),
             }
+            assert_eq!(ended, "goes", "{case}");
+            let expected = if request.at_exit == AtExit::WaitedFor { 2 } else { 1 };
+            assert_eq!(stops.lock().unwrap().len(), expected, "{case}");
             table.assert_used();
         }
     }
 }
 
-/// An Exit waits for some requests, and a bridge that runs carries them out.
+/// A bridge that runs carries a request out that starts nothing.
 #[skuld::test]
 async fn a_request_during_an_exit_reaches_a_bridge_that_runs() {
     let path = test_socket_path("exit-by-connect-runs");
@@ -330,39 +548,5 @@ async fn a_request_during_an_exit_reaches_a_bridge_that_runs() {
 
     assert!(matches!(ended, Ok(BridgeResponse::Ack)), "{ended:?}");
     assert_eq!(stops.lock().unwrap().len(), 1);
-    table.assert_used();
-}
-
-/// A look may not find the bridge yet that a connect of this app starts. So the Exit's Stop goes there without one, until a
-/// bridge has answered.
-#[skuld::test]
-async fn an_exit_stops_the_bridge_that_a_connect_has_started() {
-    let path = test_socket_path("exit-after-connect");
-    let (router, stops) = stoppable_bridge();
-    let (arrives, mut arrived) = tokio::sync::mpsc::unbounded_channel();
-    let router = router.fallback(move || {
-        arrives.send(()).unwrap();
-        std::future::pending::<()>()
-    });
-    let _bridge = serve_router(&path, router).await;
-    let table = by_connect();
-    let app = test_link_to(at(path, table.source()));
-    let mut sent = ask(&app, Ask::Connect);
-    tokio::select! {
-        ended = &mut sent => panic!("{ended:?}"),
-        arrived = arrived.recv() => arrived.unwrap(),
-    }
-
-    let let_out = app.asks().begin_exit(|| {}).unwrap();
-    let stopped = crate::exit::stop_connection(&app, &let_out).await;
-    assert!(matches!(stopped, Ok(BridgeResponse::Ack)), "{stopped:?}");
-    assert_eq!(stops.lock().unwrap().len(), 1);
-
-    let table = table.look(seen(STOPPED));
-    let stopped = crate::exit::stop_connection(&app, &let_out).await;
-    assert!(
-        matches!(stopped, Err(ClientError::Unavailable(STOPPED))),
-        "that bridge has ended since: {stopped:?}"
-    );
     table.assert_used();
 }

@@ -68,14 +68,14 @@ service, and the file of a stopped bridge can refuse an account that a running o
 connects first, and asks the service manager what a failure means. Its caller says what to do about a service that does not
 run (`Start`):
 
-| The service, after a failed connect      | `Start::IfStopped`                                        | `Start::UnderWay`                                       | `Start::Never`                  |
-| ---------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------- | ------------------------------- |
-| stopped                                  | starts it, and connects again                             | fails: the service does not run                         | fails: the service does not run |
-| stopping                                 | waits until it has stopped, starts it, and connects again | fails: the service does not run                         | fails: the service does not run |
-| starting                                 | waits for that start, asks for none, and connects again   | waits for that start, asks for none, and connects again | fails: the service does not run |
-| running                                  | looks again (below)                                       | looks again (below)                                     | looks again (below)             |
-| disabled, being changed or not installed | fails: the service does not run                           | fails: the service does not run                         | fails: the service does not run |
-| cannot be read                           | fails: that is not known                                  | fails: that is not known                                | fails: that is not known        |
+| The service, after a failed connect      | `Start::IfStopped`                                        | `Start::Never`                  |
+| ---------------------------------------- | --------------------------------------------------------- | ------------------------------- |
+| stopped                                  | starts it, and connects again                             | fails: the service does not run |
+| stopping                                 | waits until it has stopped, starts it, and connects again | fails: the service does not run |
+| starting                                 | waits for that start, asks for none, and connects again   | fails: the service does not run |
+| running                                  | looks again (below)                                       | looks again (below)             |
+| disabled, being changed or not installed | fails: the service does not run                           | fails: the service does not run |
+| cannot be read                           | fails: that is not known                                  | fails: that is not known        |
 
 A bridge settles its socket's access list before its service is running. So a refusal counts as "this account is not
 admitted" once it fell between two looks that found the same process running. If the process changed in between, `open`
@@ -88,30 +88,35 @@ Lockdown that the person takes back meanwhile ends at once as taken back, howeve
 after that.
 
 Each start is claimed right before the service manager is asked for it (`Starts`, {src}`crates/hole/src/asked/starts.rs`),
-in one step with the record of the clicks. Once an Exit has begun, or the request was taken back, no start is granted any
-more, whoever asks: the request then fails as it does for a service that does not run. An Unblock or a change of Lockdown or
-of the settings that fails so gives the Exit up. A start that was claimed before goes on, and the Stop of an Exit or of a
-Disconnect waits until the service manager has answered it. So no bridge comes up after that Stop.
+in one step with the record of the clicks. A request that was taken back gets none. The Stop of a Disconnect or an Exit waits
+until every start claimed before it has ended, and so reaches the bridge that comes up.
+
+Once an Exit has begun, `DuringExit` in the same file says who still gets a start:
+
+- **The Exit's own Stop** does. It starts a stopped service as the Stop of a Disconnect does, since that may have a block to
+  release.
+- **What [the Exit waits for](#what-an-exit-waits-for)** does too: an Unblock, a change of Lockdown or of the settings, and an
+  update that was let out.
+- **Every other request** gets none, and fails as for a service that does not run.
+
+The Exit sends its Stop at once, because a change of Lockdown may be waiting in the bridge for a Connect that only the Stop
+ends. It sends another after each start that a request it waits for has claimed meanwhile, because that bridge may connect by
+itself. So the last Stop follows the last start.
 
 Members of the `hole` group [may start the service](overview.md). For an account that may not, `open` fails with an error of its
 own (`OpenError::StartRefused`).
 
-- **`IfStopped`** goes with what a person waits for: a Connect, a Disconnect, an Unblock, a change of Lockdown or of the
-  settings, a server test, an update, the Status that the question about an update depends on, and each `hole` command that
+- **`IfStopped`** goes with what a person waits for: a Connect, a Disconnect, an Exit, an Unblock, a change of Lockdown or of
+  the settings, a server test, an update, the Status that the question about an update depends on, and each `hole` command that
   sends a request.
-- **`UnderWay`** goes with the Stop of an Exit. An Exit starts nothing, but a bridge that is starting may be about to make the
-  connection of the system startup.
 - **`Never`** goes with what the app sends by itself: the Status of its poll, the metrics, the diagnostics and the settings it
   reads, and with what the elevated helper sends. `hole bridge grant-access` starts no service either.
 
 On macOS launchd holds the socket, and a connect to it starts the service. `IfStopped` only connects, and a refusal is the
-bridge's. `UnderWay` and `Never` look at the service first and do not connect if it is stopped. If its state cannot be read,
-`Never` does not connect either, since that could bring back a bridge that somebody has ended, and the app shows **Bridge not
-responding**. `UnderWay` does connect: an Exit leaves no tunnel up because of a failed look.
-
-There the claim is for the connect. During an Exit an `IfStopped` request without a claim looks first too, and connects only
-to a bridge that runs. A bridge that a connect of this app has started may not be seen to run yet. So until a bridge has
-answered on a connection opened since, the Stop of the Exit connects without a look.
+bridge's. `Never` looks at the service first and does not connect if it is stopped. If the service's state cannot be read it
+does not connect either, since that could bring back a bridge that somebody has ended, and the app shows **Bridge not
+responding**. There the claim is for the connect: an `IfStopped` request that gets none looks first too, and connects only to a
+bridge that runs.
 
 A service whose state cannot be read is never taken for one that does not run: a Disconnect then does not end as done without
 the bridge, and `grant-access` reports that the bridge did not read the group again.
@@ -306,6 +311,9 @@ A request is over when it has ended, or when it was taken back while the app sti
 settings changes because the bridge connects to what its settings say. Its entry is made before that wait, so a
 Disconnect or an Unblock during it takes the Connect back.
 
+A Connect counts as sent once its connection is open. Until then, also while the service starts, the bridge has nothing of it,
+and a Disconnect that takes it back is done even if its own Stop finds no bridge.
+
 The Stop of a Disconnect or an Exit carries the ids of the Connects it took back that the bridge may have. The bridge
 ends at a Stop what it is connecting, but would still carry out a Start that it reads after that, so it refuses each
 Start that the Stop named. A Disconnect clicked while another is under way joins it, and ends as that one does.
@@ -440,7 +448,9 @@ An Exit ({src}`crates/hole/src/exit.rs`) tells the bridge to stop, and ends the 
 is open. It goes by the same record of the clicks (`Asks`), which also holds the updates and the changes of the settings:
 
 - **A Connect** is taken back, one under way and one clicked while the Exit runs. The Exit does not wait for it.
-- **A Disconnect** is not waited for: the Exit sends a Stop of its own.
+- **A Disconnect** is not waited for: the Exit sends a Stop of its own. If the Disconnect finds no bridge, it ends without an
+  error and is left to the Exit. Should the Exit be given up and its Stop have failed, the person is told that the disconnect
+  was not completed.
 - **A change of Lockdown and an Unblock** are waited for, also when they were clicked while the Exit runs. So is an Unblock
   whose administrator prompt is open; if the person declines it, the Exit is given up as after any Unblock that failed. A change of
   Lockdown that waits for a Disconnect is taken back while that one waits for the person to let an administrator send it.

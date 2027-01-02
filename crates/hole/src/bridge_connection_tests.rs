@@ -212,7 +212,7 @@ fn comes_up(
     (come_up, place)
 }
 
-const EVERY_START: [Start; 3] = [Start::IfStopped, Start::UnderWay, Start::Never];
+const EVERY_START: [Start; 2] = [Start::IfStopped, Start::Never];
 
 /// How [`open`] ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -227,7 +227,7 @@ enum End {
 /// Opens with every answer of `table`.
 async fn opened(socket: &Path, start: Start, table: Table) -> End {
     let end = match at(socket.to_path_buf(), table.source())
-        .open(start, Asks::default().starts())
+        .open(start, Asks::default().starts(&BridgeRequest::LockdownOff))
         .await
     {
         Ok(_) => End::Open,
@@ -527,10 +527,11 @@ enum Comes {
 
 /// No service manager is asked: what it `says` is handed over.
 fn comes(starter: Starter, start: Start, says: Says, connect: Connect) -> Comes {
-    let mut opening = at(PathBuf::new(), Table::of(starter).source()).opening(start, Asks::default().starts());
+    let mut opening = at(PathBuf::new(), Table::of(starter).source())
+        .opening(start, Asks::default().starts(&BridgeRequest::LockdownOff));
     loop {
         let obstacle = match connect {
-            _ if !opening.claims_connect() => Obstacle::NotAsked,
+            _ if opening.claim_connect().is_err() => Obstacle::NotAsked,
             Connect::Opens => return Comes::Open,
             Connect::Refuses => Obstacle::Failed(ClientError::PermissionDenied),
             Connect::Fails => Obstacle::Failed(crate::state::state_tests::transport_err()),
@@ -560,28 +561,28 @@ fn what_opening_comes_to_by_the_start_the_service_and_the_connect() {
     use Comes::{Asks, Io, NotAdmitted, Open, Unavailable as Un, Waits};
     use Says::*;
     use Starter::{Connect as MacOs, ServiceManager as Windows};
-    // Per row: for IfStopped, UnderWay and Never each, what comes of a connect that opens, is refused, and fails.
+    // Per row: for IfStopped and Never each, what comes of a connect that opens, is refused, and fails.
     #[rustfmt::skip]
     let table = [
-        (Windows, NotInstalled,     [[Open, Un, Un],             [Open, Un, Un],             [Open, Un, Un]]),
-        (Windows, Stopped,          [[Open, Asks, Asks],         [Open, Un, Un],             [Open, Un, Un]]),
-        (Windows, Starting,         [[Open, Waits, Waits],       [Open, Waits, Waits],       [Open, Un, Un]]),
+        (Windows, NotInstalled,     [[Open, Un, Un],            [Open, Un, Un]]),
+        (Windows, Stopped,          [[Open, Asks, Asks],        [Open, Un, Un]]),
+        (Windows, Starting,         [[Open, Waits, Waits],      [Open, Un, Un]]),
         // The start is asked for once it has stopped.
-        (Windows, Stopping,         [[Open, Waits, Waits],       [Open, Un, Un],             [Open, Un, Un]]),
-        (Windows, Running,          [[Open, NotAdmitted, Io],    [Open, NotAdmitted, Io],    [Open, NotAdmitted, Io]]),
-        (Windows, NeedsRepair,      [[Open, Un, Un],             [Open, Un, Un],             [Open, Un, Un]]),
-        (Windows, Disabled,         [[Open, Un, Un],             [Open, Un, Un],             [Open, Un, Un]]),
-        (Windows, DisabledStopping, [[Open, Un, Un],             [Open, Un, Un],             [Open, Un, Un]]),
-        (Windows, BeingChanged,     [[Open, Un, Un],             [Open, Un, Un],             [Open, Un, Un]]),
-        (Windows, Unreadable,       [[Open, Un, Un],             [Open, Un, Un],             [Open, Un, Un]]),
+        (Windows, Stopping,         [[Open, Waits, Waits],      [Open, Un, Un]]),
+        (Windows, Running,          [[Open, NotAdmitted, Io],   [Open, NotAdmitted, Io]]),
+        (Windows, NeedsRepair,      [[Open, Un, Un],            [Open, Un, Un]]),
+        (Windows, Disabled,         [[Open, Un, Un],            [Open, Un, Un]]),
+        (Windows, DisabledStopping, [[Open, Un, Un],            [Open, Un, Un]]),
+        (Windows, BeingChanged,     [[Open, Un, Un],            [Open, Un, Un]]),
+        (Windows, Unreadable,       [[Open, Un, Un],            [Open, Un, Un]]),
         // launchd tells of no start and no stop under way.
-        (MacOs,   NotInstalled,     [[Open, NotAdmitted, Un],    [Open, NotAdmitted, Un],    [Open, NotAdmitted, Un]]),
-        (MacOs,   Stopped,          [[Open, NotAdmitted, Un],    [Un, Un, Un],               [Un, Un, Un]]),
-        (MacOs,   Running,          [[Open, NotAdmitted, Io],    [Open, NotAdmitted, Io],    [Open, NotAdmitted, Io]]),
-        (MacOs,   NeedsRepair,      [[Open, NotAdmitted, Un],    [Open, NotAdmitted, Un],    [Open, NotAdmitted, Un]]),
-        (MacOs,   Disabled,         [[Open, NotAdmitted, Un],    [Open, NotAdmitted, Un],    [Open, NotAdmitted, Un]]),
-        (MacOs,   BeingChanged,     [[Open, NotAdmitted, Un],    [Open, NotAdmitted, Un],    [Open, NotAdmitted, Un]]),
-        (MacOs,   Unreadable,       [[Open, NotAdmitted, Un],    [Open, NotAdmitted, Un],    [Un, Un, Un]]),
+        (MacOs,   NotInstalled,     [[Open, NotAdmitted, Un],   [Open, NotAdmitted, Un]]),
+        (MacOs,   Stopped,          [[Open, NotAdmitted, Un],   [Un, Un, Un]]),
+        (MacOs,   Running,          [[Open, NotAdmitted, Io],   [Open, NotAdmitted, Io]]),
+        (MacOs,   NeedsRepair,      [[Open, NotAdmitted, Un],   [Open, NotAdmitted, Un]]),
+        (MacOs,   Disabled,         [[Open, NotAdmitted, Un],   [Open, NotAdmitted, Un]]),
+        (MacOs,   BeingChanged,     [[Open, NotAdmitted, Un],   [Open, NotAdmitted, Un]]),
+        (MacOs,   Unreadable,       [[Open, NotAdmitted, Un],   [Un, Un, Un]]),
     ];
     let mut wrong = Vec::new();
     for (starter, says, by_start) in table {

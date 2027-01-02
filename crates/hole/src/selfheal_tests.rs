@@ -206,7 +206,10 @@ impl SelfHealOs for GivenUpExit<'_> {
         self.asks.begin_exit(|| self.spy.intake.begin_exit()).unwrap();
         drop(self.asks.ask(Ask::LockdownOff).failed());
         let given_up = || assert_eq!(self.spy.intake.abort_exit(), None);
-        tauri::async_runtime::block_on(self.asks.exit_ended(given_up, || panic!("it is given up")));
+        tauri::async_runtime::block_on(
+            self.asks
+                .exit_ended(async || true, given_up, || panic!("it is given up")),
+        );
         Ok(())
     }
     fn show_reinstall_dialog(&mut self) {

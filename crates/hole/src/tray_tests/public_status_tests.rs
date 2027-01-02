@@ -370,7 +370,7 @@ async fn an_answer_to_the_account_itself_is_not_covered_by_what_came_before_it()
                 asked.settle();
                 answer
             }
-            Own::Disconnect => link.stop(&[], Start::IfStopped).await,
+            Own::Disconnect => link.stop(&[]).await,
             Own::Unblock => link.unblock(&link.asks().ask_unblock()).await,
             Own::LockdownOff => link.send_asked(&mut link.asks().ask(Ask::LockdownOff)).await,
         };

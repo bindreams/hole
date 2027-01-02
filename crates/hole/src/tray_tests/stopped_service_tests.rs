@@ -20,7 +20,7 @@ use crate::state::state_tests::{admit, serve_router, test_link_to, test_socket_p
 use crate::state::SettingsCell;
 
 pub(super) const STOPPED: ServiceState = ServiceState::Managed(BridgeInstallStatus::Installed);
-const NOT_RUNNING: &str = "Hole's service is not running";
+pub(super) const NOT_RUNNING: &str = "Hole's service is not running";
 const MAY_NOT_START: &str = "Hole's service is not running, and your account may not start it";
 
 /// What the stopped service answers to a request for its start.
@@ -70,7 +70,7 @@ impl StartEnd {
 }
 
 /// Carries out a Connect or a Disconnect for an account that no administrator helps.
-async fn carried_out(link: &BridgeLink, errand: Errand) -> ToggleResult {
+pub(super) async fn carried_out(link: &BridgeLink, errand: Errand) -> ToggleResult {
     carry_out(
         link,
         errand,
@@ -246,15 +246,32 @@ async fn a_disconnect_before_the_first_status_is_done_if_no_service_runs() {
     service.assert_used();
 }
 
-/// Nothing is left to end in a service that does not run.
+/// As a Connect does. What an earlier run has left is released then.
 #[skuld::test]
-async fn an_exit_starts_no_service() {
-    let service = Table::of(Starter::ServiceManager).look(seen(STOPPED));
-    let app = test_link_to(at(test_socket_path("exit-stopped"), service.source()));
-    let let_out = app.asks().begin_exit(|| {}).unwrap();
-    let stopped = crate::exit::stop_connection(&app, &let_out).await;
-    assert!(matches!(stopped, Err(ClientError::Unavailable(STOPPED))), "{stopped:?}");
-    service.assert_used();
+async fn an_exit_starts_a_stopped_service_and_sends_it_the_stop() {
+    let stopped = || Table::of(Starter::ServiceManager).look(seen(STOPPED));
+    let after = |state| {
+        let table = Table::of(Starter::ServiceManager).look(pending(state));
+        table.wait(|| Ok(())).look(seen(STOPPED))
+    };
+    let ways = [stopped(), after(Observed::StopPending), after(Observed::StartPending)];
+    for (way, service) in ways.into_iter().enumerate() {
+        let path = test_socket_path(&format!("exit-stopped-{way}"));
+        let (router, stops) = stoppable_bridge();
+        let (runtime, socket) = (tokio::runtime::Handle::current(), path.clone());
+        let service = service.start(move || {
+            runtime.block_on(serve_router(&socket, router));
+            Ok(())
+        });
+        let app = test_link_to(at(path, service.source()));
+        let let_out = app.asks().begin_exit(|| {}).unwrap();
+
+        let stopped = crate::exit::stop_connection(&app, &let_out).await;
+
+        assert!(matches!(stopped, Ok(BridgeResponse::Ack)), "{way}: {stopped:?}");
+        assert_eq!(stops.lock().unwrap().len(), 1, "{way}");
+        service.assert_used();
+    }
 }
 
 /// The bridge may be about to make the connection of the system startup.
@@ -279,27 +296,14 @@ async fn an_exit_during_a_start_stops_the_bridge_that_comes_up() {
     service.assert_used();
 }
 
-#[skuld::test]
-async fn an_exit_during_a_start_that_fails_asks_for_no_other() {
-    let service = Table::of(Starter::ServiceManager)
-        .look(pending(Observed::StartPending))
-        .wait(|| Ok(()))
-        .look(seen(STOPPED));
-    let app = test_link_to(at(test_socket_path("exit-start-fails"), service.source()));
-    let let_out = app.asks().begin_exit(|| {}).unwrap();
-    let stopped = crate::exit::stop_connection(&app, &let_out).await;
-    assert!(matches!(stopped, Err(ClientError::Unavailable(STOPPED))), "{stopped:?}");
-    service.assert_used();
-}
-
-/// Where a connect starts the bridge, and nobody can say whether it runs: an Exit leaves no tunnel up for that, and the
-/// poll brings back no bridge that somebody has ended.
+/// Where a connect starts the bridge, and nobody can say whether it runs: the poll brings back no bridge that somebody has
+/// ended, and the Stop of an Exit asks nobody.
 #[skuld::test]
 async fn a_service_that_cannot_be_read_is_sent_the_stop_of_an_exit_and_no_status() {
     let path = test_socket_path("unread");
     let (router, stops) = stoppable_bridge();
     let _bridge = serve_router(&path, router).await;
-    let service = Table::of(Starter::Connect).unreadable().unreadable();
+    let service = Table::of(Starter::Connect).unreadable();
     let app = test_link_to(at(path, service.source()));
 
     let status = app.send(PlainRequest::Status).await;
@@ -309,12 +313,42 @@ async fn a_service_that_cannot_be_read_is_sent_the_stop_of_an_exit_and_no_status
         "{status:?}"
     );
     assert_eq!(app.cell().snapshot().bridge.status_text(), "Bridge not responding");
+    service.assert_used();
 
     let let_out = app.asks().begin_exit(|| {}).unwrap();
     let stopped = crate::exit::stop_connection(&app, &let_out).await;
     assert!(matches!(stopped, Ok(BridgeResponse::Ack)), "{stopped:?}");
     assert_eq!(stops.lock().unwrap().len(), 1);
-    service.assert_used();
+}
+
+/// Clicked before the Exit, or during it. The service is not asked to start for it.
+#[skuld::test]
+async fn a_disconnect_that_finds_no_bridge_during_an_exit_is_left_to_the_exit() {
+    let after = |state| vec![pending(state), seen(STOPPED)];
+    let ways = [
+        vec![seen(STOPPED)],
+        after(Observed::StopPending),
+        after(Observed::StartPending),
+    ];
+    for looks in ways {
+        for is_clicked_first in [true, false] {
+            let case = format!("{looks:?}, clicked first: {is_clicked_first}");
+            let (last, before) = looks.split_last().unwrap();
+            let service = before
+                .iter()
+                .fold(Table::of(Starter::ServiceManager), |table, seen| {
+                    table.look(*seen).wait(|| Ok(()))
+                })
+                .look(*last);
+            let app = test_link_to(at(test_socket_path("disconnect-exit"), service.source()));
+            let clicked = is_clicked_first.then(|| disconnect(&app));
+            let _let_out = app.asks().begin_exit(|| {}).unwrap();
+            let clicked = clicked.unwrap_or_else(|| disconnect(&app));
+
+            assert_eq!(carried_out(&app, clicked).await, Ok(ToggleOutcome::Cancelled), "{case}");
+            service.assert_used();
+        }
+    }
 }
 
 /// What the start does that a request waits for when the person takes the request back.
@@ -325,6 +359,52 @@ enum Fate {
     Fails,
     IsRefused,
     TakesLong,
+}
+
+/// The bridge has nothing of a Connect that is still waiting for the service, so the Disconnect is done if nothing runs.
+#[skuld::test]
+async fn a_disconnect_during_a_start_that_fails_ends_without_an_error() {
+    for found in [
+        seen(STOPPED),
+        pending(Observed::StartPending),
+        pending(Observed::StopPending),
+    ] {
+        for end in [StartEnd::Fails, StartEnd::IsRefused] {
+            let case = format!("{:?}, {end:?}", found.observed);
+            let (begins, begun) = tokio::sync::oneshot::channel();
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let start = move || {
+                begins.send(()).unwrap();
+                // Over when the test lets go of `release`.
+                let _ = held.recv();
+                end.result()
+            };
+            let service = Table::of(Starter::ServiceManager).look(found);
+            let service = match found.observed {
+                Some(Observed::Stopped) => service.start(start),
+                _ => service.wait(start),
+            };
+            // The Stop's own.
+            let service = service
+                .look(seen(STOPPED))
+                .start(move || end.result())
+                .look(seen(STOPPED));
+            let app = test_link_to(at(test_socket_path("start-disconnected"), service.source()));
+            let mut connect = Box::pin(carried_out(&app, Errand::Connect(app.asks().ask(Ask::Connect))));
+            tokio::select! {
+                ended = &mut connect => panic!("{case}: {ended:?}"),
+                begun = begun => begun.unwrap(),
+            }
+
+            let disconnect = disconnect(&app);
+            assert_eq!(connect.await, Ok(ToggleOutcome::Cancelled), "{case}");
+            drop(release);
+
+            let ended = carried_out(&app, disconnect).await;
+            assert_eq!(ended, Ok(ToggleOutcome::Cancelled), "{case}");
+            service.assert_used();
+        }
+    }
 }
 
 /// Every request that can be taken back while the service starts, with every click that does it.

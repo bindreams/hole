@@ -481,7 +481,7 @@ async fn an_elevated_connect_that_a_disconnect_overtook_is_not_shown_as_connecte
     let asked = link.asks().ask(crate::asked::Ask::Connect);
     let began = link.begin_elevated_run();
     let _disconnect = link.asks().ask_disconnect();
-    let stopped = link.stop(&[], Start::IfStopped).await;
+    let stopped = link.stop(&[]).await;
     assert!(matches!(stopped, Ok(BridgeResponse::Ack)), "{stopped:?}");
 
     let _ = settle_elevated_start(&link, began, &asked, StartReply::Started, &|| {});
@@ -538,7 +538,7 @@ async fn a_disconnect_withdraws_the_ways_out_only_from_a_block_the_bridge_could_
             let case = format!("{presence:?}, step {step} ({request:?})");
             let answer = match request {
                 Status => link.send(PlainRequest::Status).await,
-                Stop => link.stop(&[], Start::IfStopped).await,
+                Stop => link.stop(&[]).await,
             };
             answer.expect(&case);
             let snap = link.cell().snapshot();
@@ -1107,7 +1107,7 @@ async fn exit_during(request: &str, reply: fn() -> axum::response::Response) -> 
         let let_out = link.asks().begin_exit(|| {}).unwrap();
         crate::exit::stop_connection(&link, &let_out).await.unwrap();
         answer.notify_one();
-        link.asks().exit_ended(|| "given up", || "goes").await.0
+        link.asks().exit_ended(async || true, || "given up", || "goes").await.0
     };
     let ((), ended) = tokio::join!(click, exit);
     let told = told.into_inner().unwrap().into_iter().map(|(text, _message)| text);
@@ -1237,7 +1237,7 @@ async fn an_exit_cancels_an_update_the_bridge_was_not_asked_to_install() {
     assert!(matches!(before.await, Err(UpdateStop::Declined)));
     assert!(matches!(during.await, Err(UpdateStop::Declined)));
     assert!(bridge.asked.try_recv().is_err(), "the bridge was asked to install it");
-    assert_eq!(asks.exit_ended(|| "given up", || "goes").await.0, "goes");
+    assert_eq!(asks.exit_ended(async || true, || "given up", || "goes").await.0, "goes");
 }
 
 /// The bridge has the update. Its answer is waited for, and nobody is told of it: the message would end with the app.
@@ -1258,7 +1258,7 @@ async fn an_exit_waits_for_the_bridges_answer_to_an_update() {
         asks.begin_exit(|| {}).unwrap().is_empty(),
         "an update is not cancelled as a Connect is"
     );
-    let mut exit = Box::pin(asks.exit_ended(|| "given up", || "goes"));
+    let mut exit = Box::pin(asks.exit_ended(async || true, || "given up", || "goes"));
     assert!(poll_once(exit.as_mut()).is_pending());
     bridge.answer.notify_one();
 
@@ -1283,7 +1283,7 @@ async fn an_update_that_failed_during_an_exit_is_told_once_that_is_given_up() {
     assert!(matches!(update.await, Err(UpdateStop::Declined)));
     drop(asks.ask(Ask::LockdownOff).failed());
 
-    let ((), untold) = asks.exit_ended(|| (), || panic!("it goes")).await;
+    let ((), untold) = asks.exit_ended(async || true, || (), || panic!("it goes")).await;
 
     let (text, _told) = untold.expect("nobody is told").into_message();
     assert!(text.ends_with("\n\u{2022} Update failed: no room"), "{text}");

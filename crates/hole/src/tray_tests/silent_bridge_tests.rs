@@ -496,7 +496,7 @@ impl Act {
     async fn carry_out(self, link: &BridgeLink) {
         let answer = match self {
             Self::Connect => link.send_asked(&mut link.asks().ask(Ask::Connect)).await,
-            Self::Disconnect => link.stop(&[], Start::IfStopped).await,
+            Self::Disconnect => link.stop(&[]).await,
             Self::Unblock => link.unblock(&link.asks().ask_unblock()).await,
         };
         assert!(matches!(answer, Ok(BridgeResponse::Ack)), "{self:?}: {answer:?}");
@@ -560,7 +560,7 @@ async fn a_late_answer_does_not_take_back_a_newer_one() {
     Told::ConnectedUnderLockdown.commit(link);
     let mut poll = Box::pin(poll_on(link, &bridge.settings, bridge.bound.handle()));
     bridge.bound.begin(poll.as_mut());
-    link.stop(&[], Start::IfStopped).await.unwrap();
+    link.stop(&[]).await.unwrap();
     let disconnected = shown(link);
     assert_eq!(disconnected.status, "Disconnected");
 

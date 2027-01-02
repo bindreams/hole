@@ -496,9 +496,14 @@ fn unblock(link: &BridgeLink) -> impl std::future::Future<Output = Result<Bridge
 fn exit(link: &BridgeLink) -> impl std::future::Future<Output = Result<BridgeResponse, ClientError>> + '_ {
     let let_out = link.asks().begin_exit(|| {}).expect("no exit is under way");
     async move {
-        let answer = link.stop(&let_out, Start::UnderWay).await;
-        let _ = link.asks().exit_ended(|| panic!("given up"), || ()).await;
-        answer
+        let answer = std::cell::RefCell::new(None);
+        let stop = async || {
+            let stopped = link.stop_for_exit(&let_out).await;
+            answer.replace(Some(stopped));
+            true
+        };
+        let _ = link.asks().exit_ended(stop, || panic!("given up"), || ()).await;
+        answer.into_inner().expect("an Exit sends its Stop")
     }
 }
 
@@ -1576,7 +1581,7 @@ async fn a_request_that_waits_for_a_start_keeps_no_stop_and_no_status_waiting() 
             "{case}: {status:?}"
         );
         assert!(!waits.is_finished(), "{case}: setup");
-        let stop = link.stop(&[], Start::IfStopped).await;
+        let stop = link.stop(&[]).await;
         assert!(matches!(stop, Ok(BridgeResponse::Ack)), "{case}: {stop:?}");
         let _ = waits.await.unwrap();
     }
@@ -2098,18 +2103,13 @@ async fn a_connect_that_waits_ends_at_once_when_it_is_taken_back_and_the_bridge_
 async fn a_connect_taken_back_while_a_connection_opens_is_not_sent_on_it() {
     let HeldUnblock { link, log, .. } = link_with_a_held_unblock("take-back-dial").await;
     let mut asked = ask_as(link.asks(), Ask::Connect, "x");
-    asked.let_out().unwrap();
+    asked.sending().unwrap();
     let _unblock = link.asks().ask_unblock();
+    let opening = link.endpoint.opening(Start::IfStopped, asked.starts());
 
     let mut start = link.begin(ReqKind::Start);
     let sent = link
-        .send_over(
-            &mut None,
-            &test_start(),
-            &mut link.endpoint.opening(Start::IfStopped, asked.starts()),
-            Some(&asked),
-            &mut start,
-        )
+        .send_over(&mut None, &test_start(), &opening, Some(&mut asked), &mut start)
         .await
         .expect("the bridge listens");
 
@@ -2639,7 +2639,7 @@ async fn a_connect_that_a_stop_overtook_is_not_shown_as_connected() {
     until_arrived(start.as_mut(), &mut bridge.arrived).await;
 
     let disconnect = bridge.link.asks().ask_disconnect();
-    let stop = bridge.link.stop(&[], Start::IfStopped).await;
+    let stop = bridge.link.stop(&[]).await;
     assert!(matches!(stop, Ok(BridgeResponse::Ack)), "{stop:?}");
     drop(disconnect);
     bridge.start.notify_one();
@@ -3404,7 +3404,7 @@ async fn a_server_test_holds_up_no_other_request() {
     });
     entered.notified().await;
     assert!(link.client.try_lock().is_ok(), "the test holds the shared client");
-    let stopped = link.stop(&[], Start::IfStopped).await;
+    let stopped = link.stop(&[]).await;
     release.notify_one();
 
     assert!(matches!(stopped, Ok(BridgeResponse::Ack)), "{stopped:?}");
@@ -4312,7 +4312,7 @@ async fn a_reply_the_app_cannot_read_says_nothing_of_the_host() {
                     bridge: BridgeState::Unanswered(NoAnswer::NotYet(ConnectionState::Connected)),
                     ..before
                 };
-                (link.stop(&[], Start::IfStopped).await, unclear)
+                (link.stop(&[]).await, unclear)
             }
         };
         assert!(

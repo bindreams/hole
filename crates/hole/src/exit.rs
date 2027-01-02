@@ -11,7 +11,6 @@ use tracing::{error, info};
 
 use crate::asked::{Asks, Untold};
 use crate::bridge_client::ClientError;
-use crate::bridge_connection::Start;
 use crate::state::{AppState, BridgeLink};
 
 /// How an Exit ended. Each holds what launches and reopens asked for during it.
@@ -36,23 +35,28 @@ pub(crate) fn begin(app: &AppHandle) {
         info!("an exit is under way already");
         return;
     };
-    let sender = app.clone();
-    let stop = async move {
-        // A task of its own: a panic in it must not keep the app from exiting.
-        let stop = tauri::async_runtime::spawn(async move {
-            let state = sender.state::<AppState>();
-            stop_connection(&state.link, &let_out).await
-        });
-        match stop.await {
-            Ok(answer) => log_stop(&answer),
-            Err(e) => error!(
-                error = &e as &dyn std::error::Error,
-                "the Stop before the exit did not finish"
-            ),
-        }
-    };
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        let stop = || {
+            let (sender, let_out) = (app.clone(), let_out.clone());
+            // A task of its own: a panic in it must not keep the app from exiting.
+            let stop = tauri::async_runtime::spawn(async move {
+                let state = sender.state::<AppState>();
+                stop_connection(&state.link, &let_out).await
+            });
+            async {
+                match stop.await {
+                    Ok(answer) => is_carried_out(&answer),
+                    Err(e) => {
+                        error!(
+                            error = &e as &dyn std::error::Error,
+                            "the Stop before the exit did not finish"
+                        );
+                        false
+                    }
+                }
+            }
+        };
         let (outcome, untold) = run(&asks, &app.state::<LaunchIntake>(), stop).await;
         info!(?outcome, ?untold, "the exit has ended");
         if let Some((text, told)) = untold.map(Untold::into_message) {
@@ -70,28 +74,33 @@ pub(crate) fn begin(app: &AppHandle) {
     });
 }
 
-/// The Stop of an Exit. It asks for no start of the service, and waits for one that is under way: the bridge may be about to
-/// make the connection of the system startup.
+/// The Stop of an Exit. It starts a stopped service, as that of a Disconnect does.
 pub(crate) async fn stop_connection(link: &BridgeLink, let_out: &[AttemptId]) -> Result<BridgeResponse, ClientError> {
-    link.stop(let_out, Start::UnderWay).await
+    link.stop_for_exit(let_out).await
 }
 
-/// The rest of an Exit that has begun: `stop`, and the end of everything it waits for.
-async fn run(asks: &Asks, intake: &LaunchIntake, stop: impl Future<Output = ()>) -> (ExitOutcome, Option<Untold>) {
-    stop.await;
+/// The rest of an Exit that has begun: see [`Asks::exit_ended`].
+async fn run<S: Future<Output = bool>>(
+    asks: &Asks,
+    intake: &LaunchIntake,
+    stop: impl FnMut() -> S,
+) -> (ExitOutcome, Option<Untold>) {
     asks.exit_ended(
+        stop,
         || ExitOutcome::GivenUp(intake.abort_exit()),
         || ExitOutcome::Goes(intake.finish_exit()),
     )
     .await
 }
 
-fn log_stop(answer: &Result<BridgeResponse, ClientError>) {
+/// Whether the bridge has carried out the Stop that it answered so. If not all of it, that is logged.
+fn is_carried_out(answer: &Result<BridgeResponse, ClientError>) -> bool {
     match answer {
-        Ok(BridgeResponse::Ack) => {}
+        Ok(BridgeResponse::Ack) => return true,
         Ok(other) => error!(answer = ?other, "the Stop before the exit did not undo everything"),
         Err(e) => error!(error = e as &dyn std::error::Error, "the Stop before the exit failed"),
     }
+    false
 }
 
 /// What launches and reopens asked for during an Exit, by an app that stays.

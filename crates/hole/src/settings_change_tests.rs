@@ -451,7 +451,7 @@ async fn an_exit_ends_the_question_and_lets_the_next_change_go() {
 
         assert_eq!(next, Ok(Some(view)), "{in_install}");
         drop((first, second));
-        let mut exit = Task::spawn(async { asks.exit_ended(|| "given up", || "goes").await.0 });
+        let mut exit = Task::spawn(async { asks.exit_ended(async || true, || "given up", || "goes").await.0 });
         assert_eq!(exit.poll(), Poll::Ready("goes"), "{in_install}");
     }
 }
@@ -576,7 +576,7 @@ async fn a_helper_that_runs_at_once_has_a_change_that_an_exit_can_take_back() {
 async fn a_change_after_the_exit_is_not_sent() {
     let asks = Asks::default();
     asks.begin_exit(|| {}).unwrap();
-    let _ = asks.exit_ended(|| (), || ()).await;
+    let _ = asks.exit_ended(async || true, || (), || ()).await;
     let late = Arc::new(a_change_of(&asks));
     let link = test_link(test_socket_path("change-late"), noop_hook());
     let gate = || panic!("nothing is looked at");
@@ -654,7 +654,7 @@ async fn a_question_that_outlives_its_change_keeps_the_next_one_from_opening() {
         drop(first);
         let second = Arc::new(a_change_of(&asks));
         drop(asks.ask(Ask::LockdownOff).failed());
-        let _ = asks.exit_ended(|| (), || panic!("it goes")).await;
+        let _ = asks.exit_ended(async || true, || (), || panic!("it goes")).await;
 
         let opened = Arc::new(Mutex::new(0));
         let open = || {

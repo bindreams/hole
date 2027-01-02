@@ -203,7 +203,7 @@ fn an_exit_waits_for_every_file_and_for_no_dialog() {
     let asks = Asks::default();
     let files = ask_imports(&asks, two_files());
     asks.begin_exit(|| {}).unwrap();
-    let mut exit = Task::spawn(async { asks.exit_ended(|| "given up", || "goes").await.0 });
+    let mut exit = Task::spawn(async { asks.exit_ended(async || true, || "given up", || "goes").await.0 });
     let exit = std::cell::RefCell::new(&mut exit);
 
     let results = import_all(files, |path, asked| {
@@ -232,7 +232,7 @@ fn a_file_that_fails_ends_an_exit() {
 
         let told = results.iter().filter_map(|result| Some(&result.as_ref().err()?.told));
         assert_eq!(told.filter(|told| told.ends_exit()).count(), 2, "{failure:?}");
-        let mut exit = Task::spawn(async { asks.exit_ended(|| "given up", || "goes").await.0 });
+        let mut exit = Task::spawn(async { asks.exit_ended(async || true, || "given up", || "goes").await.0 });
         assert_eq!(
             exit.poll(),
             Poll::Ready("given up"),
