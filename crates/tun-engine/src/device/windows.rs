@@ -3,6 +3,7 @@
 
 mod interface;
 mod ipv6_binding;
+mod netbios;
 mod network;
 mod packet_io;
 
@@ -66,6 +67,7 @@ async fn open_adapter(config: &DeviceConfig, cancel: &CancellationToken) -> Resu
         // Only now: right after the creation Windows may not know the adapter's GUID yet.
         judge_new(judge_incumbent(luid, HOLE_ADAPTER_GUID), luid, name)?;
     }
+    netbios::turn_off(adapter.io.luid());
     if let Some(cidr) = config.ipv4 {
         adapter.give_ipv4(cidr).await?;
     }

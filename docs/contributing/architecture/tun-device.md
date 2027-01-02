@@ -214,8 +214,9 @@ questions for the address. Dropping the future closes what it had opened. `Devic
 `DeviceError::Cancelled`.
 
 A system call cannot be interrupted, so the token is looked at between two of them. This is what a Disconnect can still
-wait for, without a bound: the call that is running, and then the close of the adapter. `WintunCreateAdapter` has taken up
-to 3 seconds in a virtual machine. On macOS the open has no other waits.
+wait for, without a bound: the call that is running, and then the close of the adapter. `WintunCreateAdapter` takes as long
+as Windows needs to remove the previous adapter ([NetBIOS is off](#netbios-is-off-for-the-adapter-windows)). On macOS the
+open has no other waits.
 
 The dispatcher runs `Device::build` on `spawn_blocking` through `open_or_cancel`
 ({src}`crates/bridge/src/dispatcher.rs`), which awaits that thread also after a cancel. A cancel or a failure while the
@@ -298,6 +299,28 @@ it. Dropping the `PacketIo` closes everything in this order:
 The drop blocks until all of it is done, and the device's `TunIdentity` goes after it. When the event cannot be signalled,
 the drop logs an error and does not join. The thread then keeps the session, the adapter and the network profile for as
 long as it waits.
+
+## NetBIOS is off for the adapter (Windows)
+
+Windows removes a closed adapter after the close has returned, and `WintunCreateAdapter` waits until the previous one is
+gone. When an adapter gets an IPv4 address, Windows registers the computer's NetBIOS names on it, and cannot remove the
+adapter for the next 3 seconds. A Connect right after a short connection would wait for the rest of that time.
+
+`netbios::turn_off` ({src}`crates/tun-engine/src/device/windows/netbios.rs`) therefore sets `NetbiosOptions` to 2 under
+`HKLM\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces\Tcpip_{GUID}`, for Hole's adapter alone. Windows
+makes this key with the adapter and deletes it with the adapter. It reads the value when the IPv4 address comes, so the
+open sets it before it gives the address. If the value cannot be set, the log has a warning and the open goes on.
+
+Measured in a Windows 11 virtual machine, the median of ten opens that each follow a close at once:
+
+| The adapter was open for | NetBIOS on | Off before the address | Off after the address |
+| ------------------------ | ---------- | ---------------------- | --------------------- |
+| 0.2 s                    | 3.0 s      | 0.3 s                  | 3.0 s                 |
+| 1 s                      | 2.1 s      | 0.2 s                  | Not measured          |
+| 4 s                      | 0.3 s      | 0.4 s                  | Not measured          |
+
+Giving the address before the session starts only moves the 3 seconds: they then begin about 3.4 seconds after the open,
+when Windows has checked the address for a conflict.
 
 ## The interface metric (Windows)
 

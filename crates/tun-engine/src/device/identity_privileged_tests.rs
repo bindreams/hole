@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use hole_test_observability::panic_dump::{self, PanicDumpSource};
+use smoltcp::wire::{IpProtocol, Ipv4Packet, UdpPacket};
 use tokio_util::sync::CancellationToken;
 use windows::Win32::Foundation::NO_ERROR;
 use windows::Win32::NetworkManagement::IpHelper::{GetIfEntry2, MIB_IF_ROW2};
@@ -19,7 +20,7 @@ use windows::Win32::NetworkManagement::Ndis::{MediaConnectStateConnected, NET_LU
 use wintun_bindings::Adapter;
 
 use super::windows::{hold_own_adapter, OpenAdapter, OwnAdapter};
-use super::{wintun, Assigned, Device, MutDeviceConfig, TunIdentity};
+use super::{wintun, Assigned, Device, MutDeviceConfig, PacketIo, TunIdentity};
 use crate::device::identity::{alias_luid, luid_alias};
 use crate::error::{AddressConflict, DeviceError};
 use crate::net::metric::{interface_row, Family};
@@ -563,11 +564,8 @@ fn panics_of_a_close(name: &str, before: impl FnOnce(&OpenAdapter)) -> usize {
 fn tun_identity_global_net_state_a_close_while_the_reader_waits_leaves_no_panic() {
     let panics = panics_of_a_close("tun-id-close-read", |adapter| {
         let mut buf = [0; 1500];
-        let mut cx = Context::from_waker(Waker::noop());
         // Windows sends packets of its own into a new adapter.
-        while let Poll::Ready(read) = std::pin::pin!(adapter.io.recv(&mut buf)).poll(&mut cx) {
-            read.expect("HARNESS: read the adapter");
-        }
+        while packet_there(&adapter.io, &mut buf).is_some() {}
     });
     assert_eq!(panics, 0);
 }
@@ -575,4 +573,48 @@ fn tun_identity_global_net_state_a_close_while_the_reader_waits_leaves_no_panic(
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn tun_identity_global_net_state_a_close_right_after_the_open_leaves_no_panic() {
     assert_eq!(panics_of_a_close("tun-id-close-open", |_| {}), 0);
+}
+
+/// The size of the packet that `adapter` has for the reader now, read into `buf`.
+fn packet_there(adapter: &PacketIo, buf: &mut [u8]) -> Option<usize> {
+    let mut cx = Context::from_waker(Waker::noop());
+    match std::pin::pin!(adapter.recv(buf)).poll(&mut cx) {
+        Poll::Ready(read) => Some(read.expect("HARNESS: read the adapter")),
+        Poll::Pending => None,
+    }
+}
+
+fn is_netbios(packet: &[u8]) -> bool {
+    const NAME_SERVICE: u16 = 137;
+    let Ok(ip) = Ipv4Packet::new_checked(packet) else {
+        return false;
+    };
+    ip.next_header() == IpProtocol::Udp
+        && UdpPacket::new_checked(ip.payload()).is_ok_and(|udp| udp.dst_port() == NAME_SERVICE)
+}
+
+/// Windows cannot remove an adapter on which it registers the computer's NetBIOS names, and the next Connect waits for
+/// the removal. Another adapter, opened later, shows that Windows has registered them by then.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn tun_identity_global_net_state_windows_registers_no_netbios_names_on_holes_adapter() {
+    for time in ["first", "second"] {
+        let device = build("tun-id-netbios", "10.255.216.1/24").expect("HARNESS: open Hole's adapter");
+        let other = open_adapter("tun-id-netbios-other", "10.255.215.1", "255.255.255.0");
+        let mut packet = [0; 1500];
+        loop {
+            let size = runtime()
+                .block_on(other.recv(&mut packet))
+                .expect("HARNESS: read the other adapter");
+            if is_netbios(&packet[..size]) {
+                break;
+            }
+        }
+
+        let mut registrations = 0;
+        while let Some(size) = packet_there(&device.tun, &mut packet) {
+            registrations += usize::from(is_netbios(&packet[..size]));
+        }
+
+        assert_eq!(registrations, 0, "the {time} time");
+    }
 }
