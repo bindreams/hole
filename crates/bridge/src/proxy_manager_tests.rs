@@ -84,7 +84,7 @@ pub(crate) struct MockProxyState {
     pub(crate) stop_calls: AtomicU32,
     /// `RunningProxy::stop` counts the call and then reports an error.
     pub(crate) fail_stop: AtomicBool,
-    fail_start: AtomicBool,
+    pub(crate) fail_start: AtomicBool,
     /// If true, `MockRunning::ended` has ended: simulates a crashed ss task for `check_health_detects_crashed_task`.
     pub(crate) crashed: AtomicBool,
     /// Last shadowsocks Config passed to `start` — lets tests assert
@@ -354,6 +354,13 @@ pub(crate) struct MockRoutingState {
     /// What `lockdown_cover_presence` reports — a test's stand-in for the OS
     /// probe, settable independently of whether any session is running.
     pub(crate) cover_presence: std::sync::Mutex<tun_engine::routing::CoverPresence>,
+    /// What `upstream` answers; `None`: the read fails.
+    pub(crate) upstream: std::sync::Mutex<Option<tun_engine::gateway::Upstream>>,
+    /// How often it was read.
+    pub(crate) upstream_reads: tokio::sync::watch::Sender<u32>,
+    /// Runs in the next read, once that has its answer.
+    pub(crate) on_upstream_read: std::sync::Mutex<Option<InstallHook>>,
+    pub(crate) net_changes: crate::test_support::net_changes::Announcer,
 }
 
 impl Default for MockRoutingState {
@@ -396,6 +403,10 @@ impl Default for MockRoutingState {
             fail_routes_for: std::sync::Mutex::new(std::collections::HashSet::new()),
             last_teardown_installed: std::sync::Mutex::new(None),
             cover_presence: std::sync::Mutex::new(tun_engine::routing::CoverPresence::Absent),
+            upstream: std::sync::Mutex::new(Some(crate::test_support::upstream::over_ipv4(7))),
+            upstream_reads: tokio::sync::watch::Sender::new(0),
+            on_upstream_read: std::sync::Mutex::default(),
+            net_changes: Default::default(),
         }
     }
 }
@@ -727,8 +738,21 @@ impl Routing for MockRouting {
     }
 
     fn upstream(&self) -> Result<tun_engine::gateway::Upstream, RoutingError> {
-        unreachable!("the product does not read it yet")
+        let hook = self.state.on_upstream_read.lock().unwrap().take();
+        let stated = self.state.upstream.lock().unwrap().clone();
+        self.state.upstream_reads.send_modify(|reads| *reads += 1);
+        if let Some(hook) = hook {
+            hook();
+        }
+        stated.ok_or_else(crate::test_support::mock_gateway_failure)
     }
+
+    type NetChanges = crate::test_support::net_changes::StatedNetChanges;
+
+    fn net_changes(&self) -> std::io::Result<Self::NetChanges> {
+        Ok(self.state.net_changes.subscribe())
+    }
+
     fn has_default_route(&self) -> Result<bool, RoutingError> {
         unreachable!("only the diagnostics poll reads it")
     }
@@ -1109,7 +1133,7 @@ pub(crate) fn covered_now<P: Proxy, R: Routing, D: Dns>(pm: &ProxyManager<P, R, 
 /// multi-thread runtime. For tests that drive the DNS self-test gate against
 /// a closed/black-holed real socket, where the gate's own bound is seconds,
 /// not milliseconds, and this box's `rt()` tests must not grow by it.
-fn current_thread_rt() -> tokio::runtime::Runtime {
+pub(super) fn current_thread_rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1446,16 +1470,16 @@ struct Acquired {
 }
 
 /// The mock handles a failed-start row watches.
-struct Watched {
-    proxy: Arc<MockProxyState>,
-    routing: Arc<MockRoutingState>,
+pub(super) struct Watched {
+    pub(super) proxy: Arc<MockProxyState>,
+    pub(super) routing: Arc<MockRoutingState>,
     dns: Arc<crate::test_support::mock_dns::MockDnsState>,
 }
 
-type DnsManager = ProxyManager<MockProxy, MockRouting, crate::test_support::mock_dns::MockDns>;
+pub(super) type DnsManager = ProxyManager<MockProxy, MockRouting, crate::test_support::mock_dns::MockDns>;
 
 /// A manager over fresh mocks. `lockdown` seeds the kill-switch intent, so the start installs the standing cover.
-fn watched_manager(
+pub(super) fn watched_manager(
     proxy: MockProxy,
     routing: MockRouting,
     dns: crate::test_support::mock_dns::MockDns,
@@ -1513,7 +1537,7 @@ async fn assert_failed_start_released(label: &str, pm: &mut DnsManager, watched:
 }
 
 /// `test_config` with the DNS forwarder on, pointed at `local_port`'s SOCKS5 listener.
-fn forwarder_config(local_port: u16) -> ProxyConfig {
+pub(super) fn forwarder_config(local_port: u16) -> ProxyConfig {
     let mut config = test_config();
     config.local_port = local_port;
     config.dns.enabled = true;
@@ -1853,6 +1877,7 @@ fn a_start_cancelled_at_its_pre_flight_check_reaps_recorded_plugins() {
             false,
             Intent::Unset,
             plugin.as_ref(),
+            &mut NetworkBefore::Known(None),
             &cancel,
         )
         .await

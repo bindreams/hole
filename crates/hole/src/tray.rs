@@ -49,6 +49,7 @@ fn outcome_for_start_error(e: &StartError) -> ToggleResult {
     match e {
         StartError::Cancelled => Ok(ToggleOutcome::Cancelled),
         StartError::AlreadyRunning => Ok(ToggleOutcome::Running),
+        StartError::Reconnecting => Err(hole_common::protocol::RECONNECTING_MESSAGE.to_string()),
         StartError::TargetNotRecorded => Ok(ToggleOutcome::Unrecorded(
             hole_common::protocol::TARGET_NOT_RECORDED_MESSAGE.to_string(),
         )),
@@ -149,7 +150,7 @@ pub(crate) fn outcome_for_start_response(
     match result {
         Ok(BridgeResponse::Ack) => StartDecision::Outcome(ToggleOutcome::Running),
         Ok(BridgeResponse::StartFailed(e)) => {
-            outcome_for_start_error(e).map_or_else(StartDecision::Fail, StartDecision::Outcome)
+            outcome_for_start_error(&e.error).map_or_else(StartDecision::Fail, StartDecision::Outcome)
         }
         // An unexpected variant on the Start path is a same-build contract breach —
         // warn and fail gracefully (no panic), never silently treat it as success.
@@ -468,6 +469,7 @@ fn tray_actions(bridge: BridgeState, own: Option<OwnChange>, block: HostBlock, m
         ConnectionState::Stopped => (ID_CONNECT, "Connect"),
         // A Disconnect ends a connect that is under way.
         ConnectionState::Connecting => (ID_DISCONNECT, "Disconnect"),
+        ConnectionState::Reconnecting => (ID_DISCONNECT, "Disconnect"),
         ConnectionState::Connected => (ID_DISCONNECT, "Disconnect"),
         // A Connect waits for the disconnect that is under way.
         ConnectionState::Disconnecting => (ID_CONNECT, "Connect"),
@@ -849,7 +851,7 @@ fn settle_elevated_start(
 ) -> ToggleResult {
     let outcome = match &reply {
         StartReply::Started => Ok(ToggleOutcome::Running),
-        StartReply::Error(error) => outcome_for_start_error(error),
+        StartReply::Error(failed) => outcome_for_start_error(&failed.error),
         StartReply::Concurrent => Err(CONCURRENT_START_MESSAGE.into()),
     };
     link.start_answered_to_elevated_run(began, asked, &reply.into_answer());

@@ -20,7 +20,7 @@ pub(super) struct Starting {
     socket: TestSocketPath,
     manager: Manager,
     proxy: Arc<MockProxyState>,
-    routing: Arc<MockRoutingState>,
+    pub(super) routing: Arc<MockRoutingState>,
     shutdown: CancellationToken,
 }
 
@@ -62,8 +62,25 @@ impl Starting {
     }
 
     /// Runs the boot sequence as an entry point does, until the shutdown.
-    fn boot(self) -> Booted {
+    pub(super) fn boot(self) -> Booted {
         self.boot_in(EveryStart::default())
+    }
+
+    /// [`Self::boot`] under a clock that is paused from here on, and that moves only once the bridge has nothing else to do.
+    pub(super) fn boot_on_a_paused_clock(self) -> Booted {
+        self.boot_in_on_a_paused_clock(EveryStart::default())
+    }
+
+    /// [`Self::boot_in`] under a clock as in [`Self::boot_on_a_paused_clock`].
+    pub(super) fn boot_in_on_a_paused_clock(self, boot: impl BootSession + 'static) -> Booted {
+        tokio::time::pause();
+        let network = self
+            .manager
+            .try_lock()
+            .expect("nothing runs yet")
+            .network_reader_handle();
+        tokio::spawn(async move { network.keep_a_paused_clock().await });
+        self.boot_in(boot)
     }
 
     pub(super) fn boot_in(self, boot: impl BootSession + 'static) -> Booted {
@@ -84,6 +101,8 @@ impl Bound {
         let dir = starting.dir.path().to_owned();
         let (manager, shutdown) = (starting.manager.clone(), starting.shutdown.clone());
         let lifecycle = server.lifecycle.clone();
+        let connection = manager.try_lock().expect("nothing runs yet").connection_handle();
+        let router = server.router.clone();
         let task = tokio::spawn(async move {
             let left_plugins = crate::boot::end_left_plugins(&dir).await;
             let lifecycle = server.lifecycle.clone();
@@ -102,6 +121,8 @@ impl Bound {
             proxy: starting.proxy,
             routing: starting.routing,
             lifecycle,
+            router,
+            connection,
             shutdown: starting.shutdown,
             serving,
             task,
@@ -116,6 +137,8 @@ pub(super) struct Booted {
     pub(super) proxy: Arc<MockProxyState>,
     pub(super) routing: Arc<MockRoutingState>,
     pub(super) lifecycle: Lifecycle,
+    pub(super) router: axum::Router,
+    pub(super) connection: Connection,
     shutdown: CancellationToken,
     /// Fires as serving begins, and says whether the proxy is taken by then.
     pub(super) serving: oneshot::Receiver<bool>,
@@ -157,16 +180,24 @@ pub(super) fn held_proxy() -> (ManagerProxy, Arc<tokio::sync::Notify>, oneshot::
 
 /// `proxy`, whose first start panics.
 pub(super) fn panics_once(proxy: ManagerProxy) -> ManagerProxy {
-    let first = AtomicBool::new(true);
-    proxy.with_start_hook(move || assert!(!first.swap(false, Ordering::SeqCst), "a mock panic"))
+    panics_at(1, proxy)
 }
 
-/// A connect of the bridge's own has panicked, and a client hears of it.
+/// `proxy`, whose start numbered `start` panics.
+pub(super) fn panics_at(start: u32, proxy: ManagerProxy) -> ManagerProxy {
+    let begun = AtomicU32::new(0);
+    proxy.with_start_hook(move || assert_ne!(begun.fetch_add(1, Ordering::SeqCst) + 1, start, "a mock panic"))
+}
+
+/// A connect of the bridge's own has panicked, and a client hears of it. It has failed, and is tried again.
 pub(super) async fn assert_told_of_a_panic(client: &mut TestClient) {
     let status = get_status(client).await;
     assert_eq!(
         (status.state, status.error.as_deref()),
-        (ConnectionState::Stopped, Some(crate::boot::STARTUP_CONNECT_PANICKED))
+        (
+            ConnectionState::Reconnecting,
+            Some(crate::boot::STARTUP_CONNECT_PANICKED)
+        )
     );
     assert_eq!(get_diagnostics(client).await.bridge, "error");
 }
@@ -396,6 +427,7 @@ fn a_boot_connect_that_panics_is_told_and_the_bridge_serves_on() {
         assert!(logged.contains(crate::boot::STARTUP_CONNECT_PANICKED), "{logged}");
 
         assert_eq!(consume(post_unblock(&mut client).await).await, 200);
+        assert_eq!(consume(post_stop(&mut client).await).await, 200);
         gate.notify_one();
         assert_eq!(consume(post_start(&mut client, &test_config(), "A").await).await, 200);
         let status = get_status(&mut client).await;
@@ -438,6 +470,7 @@ fn a_shutdown_ends_the_boot_connect_and_the_serving() {
         // As in `a_disconnect_ends_the_boot_connect`.
         gate.notify_one();
         booted.task.await.unwrap();
+        drop(booted.router);
 
         assert_eq!(
             booted.proxy.stop_calls.load(Ordering::SeqCst),

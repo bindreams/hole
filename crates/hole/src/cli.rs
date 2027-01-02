@@ -1566,6 +1566,7 @@ pub(crate) fn start_error_cli(e: &hole_common::protocol::StartError) -> (i32, Op
     use hole_common::protocol::StartError;
     match e {
         StartError::Cancelled | StartError::AlreadyRunning => (0, None),
+        StartError::Reconnecting => (1, Some(hole_common::protocol::RECONNECTING_MESSAGE.to_string())),
         StartError::NetworkBlocked => (1, Some(hole_common::protocol::NETWORK_BLOCKED_MESSAGE.to_string())),
         StartError::Exiting => (1, Some(hole_common::protocol::EXITING_MESSAGE.to_string())),
         StartError::NoServerSelected => (1, Some("no server is selected in Hole's settings".to_string())),
@@ -1741,7 +1742,7 @@ fn exit_code_of(answer: crate::elevation::report::Answer) -> i32 {
             1
         }
         Ok(BridgeResponse::StartFailed(e)) => {
-            let (code, log) = start_error_cli(&e);
+            let (code, log) = start_error_cli(&e.error);
             if let Some(line) = log {
                 cli_log!(error, "{line}");
             }
@@ -1853,7 +1854,7 @@ fn read_server_entry_file(path: &std::path::Path) -> Result<hole_common::config:
 }
 
 fn handle_proxy(action: ProxyAction) -> i32 {
-    use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, SessionSource};
+    use hole_common::protocol::{BridgeRequest, BridgeResponse, FailedStart, ProxyConfig, SessionSource};
 
     match action {
         ProxyAction::Start {
@@ -1891,7 +1892,7 @@ fn handle_proxy(action: ProxyAction) -> i32 {
                     println!("proxy started on local_port {local_port}");
                     0
                 }
-                Ok(BridgeResponse::StartFailed(e)) => {
+                Ok(BridgeResponse::StartFailed(FailedStart { error: e, .. })) => {
                     use hole_common::protocol::StartError;
                     match &e {
                         StartError::AlreadyRunning => println!("proxy already running on local_port {local_port}"),

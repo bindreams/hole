@@ -1,5 +1,6 @@
 //! Word that the machine's routes or interfaces changed.
 
+use std::future::Future;
 use std::io;
 
 #[cfg(target_os = "macos")]
@@ -36,6 +37,18 @@ impl NetChanges {
     /// Cancel-safe: a dropped wait loses no change. After an error a change may have been missed.
     pub async fn next(&mut self) -> io::Result<()> {
         self.0.changed().await
+    }
+}
+
+/// What [`Routing::net_changes`](crate::routing::Routing::net_changes) gives: [`NetChanges`], or what a test states.
+pub trait NetWatch: Send {
+    /// [`NetChanges::next`], with its contract.
+    fn next(&mut self) -> impl Future<Output = io::Result<()>> + Send;
+}
+
+impl NetWatch for NetChanges {
+    async fn next(&mut self) -> io::Result<()> {
+        NetChanges::next(self).await
     }
 }
 

@@ -24,6 +24,7 @@ use util::versioned_file::StoreError;
 use crate::device::TunIdentity;
 use crate::error::{CheckpointFailure, CommandFailure, LeftoverRoutes, RouteCommandError, RoutingError, SetupFailure};
 use crate::gateway::{self, DefaultInterfaces, GatewayError, ServerRoute, Upstream};
+use crate::net_change::{NetChanges, NetWatch};
 use platform::{
     exec_setup, exec_teardown, platform_bypass_setup_command, platform_bypass_teardown_command, route_luids,
     split_setup_command, split_teardown_command,
@@ -1299,6 +1300,12 @@ pub trait Routing: Send + Sync + 'static {
     /// [`upstream`](Self::upstream). One family's failed read is an error only when the other has no route.
     fn has_default_route(&self) -> Result<bool, RoutingError>;
 
+    type NetChanges: NetWatch;
+
+    /// Subscribes to the changes after which [`upstream`](Self::upstream) can answer otherwise
+    /// ([`NetChanges::subscribe`](crate::net_change::NetChanges::subscribe)).
+    fn net_changes(&self) -> std::io::Result<Self::NetChanges>;
+
     /// Whether a new connection to `dest` would enter the TUN given to [`install`](Self::install) now. `false` before
     /// any install, and once that device is closed.
     fn enters_tun(&self, dest: IpAddr) -> Result<bool, RoutingError>;
@@ -1560,6 +1567,12 @@ impl Routing for SystemRouting {
 
     fn has_default_route(&self) -> Result<bool, RoutingError> {
         routing_gateway(self.read_beside_the_tun(gateway::has_default_route))
+    }
+
+    type NetChanges = NetChanges;
+
+    fn net_changes(&self) -> std::io::Result<NetChanges> {
+        NetChanges::subscribe()
     }
 
     fn enters_tun(&self, dest: IpAddr) -> Result<bool, RoutingError> {

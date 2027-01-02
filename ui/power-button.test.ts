@@ -77,6 +77,7 @@ describe("what is shown", () => {
   it.each([
     ["stopped", "Disconnected", "off", "power-btn off", true],
     ["connecting", "Connecting...", "transitioning", "power-btn transitioning", false],
+    ["reconnecting", "Reconnecting...", "transitioning", "power-btn transitioning", false],
     ["connected", "Connected", "on", "power-btn on", false],
     ["disconnecting", "Disconnecting...", "transitioning", "power-btn transitioning", false],
     ["connect_failed", "Connection failed", "off", "power-btn off failed-off", true],
@@ -139,6 +140,7 @@ describe("a click on the power button", () => {
     ["connect_failed", "start_proxy", []],
     ["checking", "start_proxy", []],
     ["connecting", "stop_proxy", []],
+    ["reconnecting", "stop_proxy", []],
     ["connected", "stop_proxy", []],
     ["disconnect_failed", "stop_proxy", []],
     ["silent", "stop_proxy", []],

@@ -85,6 +85,8 @@ resource it does not release: it hands the cover back for the caller to settle.
 - **The reap** runs whenever a plugin is configured, by the identities recorded in the {term}`state directory` ([crash recovery](crash-recovery.md)), so a chain that
   spawned and then failed to become ready is reaped too. It runs on a blocking thread, inline if the runtime cancelled
   that task before it ran.
+- **A cancelled start is not tried again by itself.** A Disconnect cancels the try that is under way and then ends the
+  [tries](crash-recovery.md#trying-a-failed-connection-again), so one that had already connected is stopped too.
 - **No phase of the teardown observes a cancel token.** A cancel that arrives during a teardown cannot cut it short.
 
 `Drop` is only the net for a panic or a dropped future, and it is not the teardown run implicitly. `Session` declares its

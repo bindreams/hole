@@ -373,7 +373,13 @@ impl Routing for MockRouting {
     /// through the server-scoped mock instead,
     /// `the_diagnostics_probe_does_not_take_a_server` would catch it.
     fn upstream(&self) -> Result<Upstream, RoutingError> {
-        unreachable!("the product does not read it yet")
+        Ok(crate::test_support::upstream::over_ipv4(1))
+    }
+
+    type NetChanges = crate::test_support::net_changes::StatedNetChanges;
+
+    fn net_changes(&self) -> std::io::Result<Self::NetChanges> {
+        Ok(crate::test_support::net_changes::StatedNetChanges::none())
     }
 
     fn has_default_route(&self) -> Result<bool, RoutingError> {
@@ -669,9 +675,18 @@ struct TestClient {
 impl TestClient {
     /// Connect to a test IPC server and perform HTTP/1.1 handshake.
     async fn connect(path: &Path) -> Self {
-        let stream = LocalStream::connect(path).await.unwrap();
-        let io = TokioIo::new(stream);
-        let (sender, conn) = http1::handshake(io).await.unwrap();
+        Self::over(LocalStream::connect(path).await.unwrap()).await
+    }
+
+    /// For a clock that stands still, in which the socket accepts nobody on Windows.
+    async fn without_socket(router: axum::Router) -> Self {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(serve_connection(TokioIo::new(server), router));
+        Self::over(client).await
+    }
+
+    async fn over(stream: impl AsyncRead + AsyncWrite + Send + Unpin + 'static) -> Self {
+        let (sender, conn) = http1::handshake(TokioIo::new(stream)).await.unwrap();
         let _conn = tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -713,7 +728,15 @@ async fn post_start(
     config: &ProxyConfig,
     attempt_id: &str,
 ) -> http::Response<hyper::body::Incoming> {
-    let body_bytes = serde_json::to_vec(&explicit(config)).unwrap();
+    post_start_from(client, &explicit(config), attempt_id).await
+}
+
+async fn post_start_from(
+    client: &mut TestClient,
+    source: &SessionSource,
+    attempt_id: &str,
+) -> http::Response<hyper::body::Incoming> {
+    let body_bytes = serde_json::to_vec(source).unwrap();
     let req = http::Request::builder()
         .method("POST")
         .uri(ROUTE_START)
@@ -3030,7 +3053,11 @@ async fn a_failed_start_logs_the_cause_the_toast_points_at() {
         .await
     };
 
-    let Err(super::StartHandlerError::Failed(StartError::Failed { message })) = result else {
+    let Err(super::StartHandlerError::Failed(FailedStart {
+        error: StartError::Failed { message },
+        ..
+    })) = result
+    else {
         panic!("expected a generic start failure");
     };
     assert_eq!(
@@ -3128,7 +3155,8 @@ async fn a_failed_start_logs_the_cause() {
         StartError::Failed {
             message: "gateway detection failed: Could not read the system routing table. See bridge.log for details."
                 .to_owned()
-        },
+        }
+        .not_tried_again(),
         "the toast text must stay the fixed sentence"
     );
     let log = writer.snapshot();
@@ -3198,7 +3226,7 @@ async fn a_cancelled_start_is_not_logged_as_a_failure() {
     let Err(StartHandlerError::Failed(error)) = result else {
         panic!("the start was not cancelled");
     };
-    assert_eq!(error, StartError::Cancelled);
+    assert_eq!(error, StartError::Cancelled.not_tried_again());
     let log = writer.snapshot();
     assert!(!log.contains("ERROR"), "{log}");
 }
@@ -3333,8 +3361,13 @@ async fn a_failed_unblock_release_logs_the_cause() {
 
 // Concurrent starts ===================================================================================================
 
-/// Parse the typed `StartError` from a Start-route 500 body.
+/// The error in a Start-route 500 body.
 async fn start_error_body(resp: http::Response<hyper::body::Incoming>) -> StartError {
+    failed_start_body(resp).await.error
+}
+
+/// Parse the typed [`FailedStart`] from a Start-route 500 body.
+async fn failed_start_body(resp: http::Response<hyper::body::Incoming>) -> FailedStart {
     assert_eq!(resp.status(), 500, "expected 500 for a failed start");
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     serde_json::from_slice(&body).unwrap()
@@ -4128,7 +4161,7 @@ async fn an_unblock_whose_target_save_fails_leaves_the_generation_alone() {
 
 #[skuld::test]
 fn the_unblock_and_the_start_persist_run_under_the_cover_lock() {
-    let src = include_str!("ipc.rs");
+    let src = concat!(include_str!("ipc.rs"), include_str!("proxy_manager/persist.rs"));
     assert!(
         !src.contains("intent_persist"),
         "the cover lock is the one ordering of these writers: no second mutex beside it"
@@ -4333,7 +4366,7 @@ async fn a_start_that_waits_for_the_proxy_is_cancelled_by_an_exit() {
     let Err(super::StartHandlerError::Failed(error)) = start.await else {
         panic!("the start outlived the Exit");
     };
-    assert_eq!(error, StartError::Cancelled);
+    assert_eq!(error, StartError::Cancelled.not_tried_again());
     assert_eq!(proxy.lock().await.state(), ProxyState::Stopped);
 }
 
@@ -4377,7 +4410,7 @@ async fn a_disconnect_ends_a_running_start_in_order() {
     let Err(super::StartHandlerError::Failed(error)) = start.await.unwrap() else {
         panic!("the start outlived the Disconnect");
     };
-    assert_eq!(error, StartError::Cancelled);
+    assert_eq!(error, StartError::Cancelled.not_tried_again());
     let state_dir = state.routing.state_dir().to_path_buf();
     assert_eq!(target::load(&state_dir), Target::Off);
     assert_eq!(proxy.lock().await.state(), ProxyState::Stopped);
@@ -5051,6 +5084,8 @@ mod boot_connect_tests;
 mod busy_proxy_tests;
 #[path = "ipc_tests/disconnect_tests.rs"]
 mod disconnect_tests;
+#[path = "ipc_tests/hung_look_tests.rs"]
+mod hung_look_tests;
 #[path = "ipc_tests/late_request_tests.rs"]
 mod late_request_tests;
 #[path = "ipc_tests/one_measurement_tests.rs"]
@@ -5059,6 +5094,10 @@ mod one_measurement_tests;
 mod ownership_tests;
 #[path = "ipc_tests/public_status_tests.rs"]
 mod public_status_tests;
+#[path = "ipc_tests/reconnect_tests.rs"]
+mod reconnect_tests;
+#[path = "ipc_tests/retried_target_tests.rs"]
+mod retried_target_tests;
 
 #[path = "ipc_tests/settings_tests.rs"]
 mod settings_tests;
@@ -5073,6 +5112,8 @@ mod blocked_ipv6_test_tests;
 mod overlapped_test_tests;
 #[path = "ipc_tests/system_startup_tests.rs"]
 mod system_startup_tests;
+#[path = "ipc_tests/unanswered_boot_tests.rs"]
+mod unanswered_boot_tests;
 
 #[path = "ipc_tests/update_log_tests.rs"]
 mod update_log_tests;

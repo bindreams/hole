@@ -146,3 +146,23 @@ fn session_config_table() {
         );
     }
 }
+
+/// A later try reads the routes by [`tunnel_mode`], without a config.
+#[skuld::test]
+fn the_mode_of_a_source_is_that_of_its_config() {
+    let explicit = |tunnel_mode| {
+        let config = ProxyConfig {
+            tunnel_mode,
+            ..explicit()
+        };
+        SessionSource::Explicit(Box::new(config))
+    };
+    for source in [
+        SessionSource::Settings,
+        explicit(TunnelMode::Full),
+        explicit(TunnelMode::SocksOnly),
+    ] {
+        let config = session_config(&source, &read(settings())).unwrap();
+        assert_eq!(tunnel_mode(&source), config.tunnel_mode, "{source:?}");
+    }
+}

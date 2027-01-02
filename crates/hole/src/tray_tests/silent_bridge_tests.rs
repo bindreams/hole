@@ -201,6 +201,8 @@ enum Told {
     ConnectedUnderLockdown,
     /// Its own connect at the start of the computer, with Lockdown on and no block yet.
     ConnectingUnderLockdown,
+    /// It holds the block of a try that failed.
+    ReconnectingUnderLockdown,
     Disconnecting,
     DisconnectingUnderLockdown,
     /// It holds the block of a connect that failed.
@@ -209,7 +211,7 @@ enum Told {
 
 impl Told {
     fn commit(self, link: &BridgeLink) {
-        use ConnectionState::{Connected, Connecting, Disconnecting, Stopped};
+        use ConnectionState::{Connected, Connecting, Disconnecting, Reconnecting, Stopped};
         let (none, live) = (CoverReport::NONE, standing(CoverPresence::Live));
         let (connection, lockdown, cover, connect_failed) = match self {
             Self::Nothing => return,
@@ -218,6 +220,7 @@ impl Told {
             Self::Connected => (Connected, false, none, false),
             Self::ConnectedUnderLockdown => (Connected, true, live, false),
             Self::ConnectingUnderLockdown => (Connecting, true, none, false),
+            Self::ReconnectingUnderLockdown => (Reconnecting, true, live, false),
             Self::Disconnecting => (Disconnecting, false, none, false),
             Self::DisconnectingUnderLockdown => (Disconnecting, true, live, false),
             Self::ConnectFailed => (Stopped, false, none, true),
@@ -291,7 +294,7 @@ async fn what_is_shown_of_a_bridge_that_does_not_answer_follows_from_what_it_tol
     // (told last, then, the status line, the items, the Lockdown item, the dashboard's state and whether its Disconnect
     // lifts a block, whether the reason of the end is told)
     #[rustfmt::skip]
-    let table: [Row; 32] = [
+    let table: [Row; 36] = [
         (Nothing, Silent,       SILENT,    &[CONNECT, UNBLOCK], UNKNOWN, ("stopped", false), false),
         (Nothing, Unreachable,  STOPPED,   &[CONNECT, UNBLOCK], UNKNOWN, ("stopped", false), false),
         (Nothing, Refused,      NO_ACCESS, &[CONNECT],          UNKNOWN, ("stopped", false), false),
@@ -316,6 +319,11 @@ async fn what_is_shown_of_a_bridge_that_does_not_answer_follows_from_what_it_tol
         (ConnectingUnderLockdown, Unreachable,  STOPPED,   &[CONNECT, UNBLOCK],    ON,  ("stopped", false), false),
         (ConnectingUnderLockdown, Refused,      NO_ACCESS, &[CONNECT, UNBLOCK],    ON,  ("stopped", false), false),
         (ConnectingUnderLockdown, AnsweredLate, GONE,      &[CONNECT],             OFF, ("stopped", false), true),
+
+        (ReconnectingUnderLockdown, Silent,       SILENT,    &[DISCONNECT, UNBLOCK],          ON,  ("silent", true),   false),
+        (ReconnectingUnderLockdown, Unreachable,  STOPPED,   &[CONNECT, DISCONNECT, UNBLOCK], ON,  ("stopped", true),  false),
+        (ReconnectingUnderLockdown, Refused,      NO_ACCESS, &[CONNECT, DISCONNECT, UNBLOCK], ON,  ("stopped", true),  false),
+        (ReconnectingUnderLockdown, AnsweredLate, GONE,      &[CONNECT],                      OFF, ("stopped", false), true),
 
         (Disconnecting, Silent,       SILENT,    &[CONNECT, DISCONNECT], OFF, ("silent", false),  false),
         (Disconnecting, Unreachable,  STOPPED,   &[CONNECT],             OFF, ("stopped", false), false),
@@ -813,7 +821,7 @@ impl Event {
             Self::NoStatus => (ReqKind::Status, Outcome::BridgeError.make().await),
             Self::Connected => (ReqKind::Start, Ok(BridgeResponse::Ack)),
             Self::ConnectFailed => {
-                let failed = BridgeResponse::StartFailed(StartError::NoServerSelected);
+                let failed = BridgeResponse::StartFailed(StartError::NoServerSelected.not_tried_again());
                 (ReqKind::Start, Ok(failed))
             }
             Self::ConnectNotTaken => (ReqKind::Start, Err(ClientError::ConcurrentStart)),

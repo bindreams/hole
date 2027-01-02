@@ -35,12 +35,14 @@
 // state through `Arc` clones captured before the mock is handed to `new`.
 
 use std::net::{IpAddr, Ipv4Addr};
+use std::panic::{resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Weak};
 use std::time::Instant;
 use util::port_alloc;
 
 use crate::proxy::plugin::{admit_plugin, AdmittedPlugin};
 use dump::{dump, DeriveDump};
+use futures_util::FutureExt;
 use hole_common::config::{FilterRule, ServerEntry};
 use hole_common::logging::redact_arm::{arm_server, ip_family, ip_scope, server_kind, token_for};
 use hole_common::protocol::{Leftover, ProxyConfig, SessionSource, TunnelMode};
@@ -59,8 +61,11 @@ use crate::coverage::{CoverPlan, Coverage};
 use crate::dispatcher::{Dispatcher, Tun, TunSpec};
 use crate::filter::rules::{LiveRules, RuleSet};
 use crate::known_lockdown::{intent_at_install, KnownLockdown, KnownLockdownCell};
+use crate::network_reader::{NetworkBefore, NetworkReader};
 use crate::own_group::OwnGroup;
-use crate::reconciler::{teardown_cover_disposition, transient_cover_disposition, CoverDisposition};
+use crate::reconciler::{
+    failed_start_cover_disposition, teardown_cover_disposition, transient_cover_disposition, CoverDisposition,
+};
 use crate::service_stop::StopPhase;
 use crate::session::{Session, Teardown};
 use crate::session_config::session_config;
@@ -75,9 +80,14 @@ use crate::dns::self_test::{
     SelfTestOutcome,
 };
 use crate::dns::system::{Dns, DnsError, SystemDns};
-use crate::proxy::{build_ss_config, Proxy, ProxyError, RunningProxy, ShadowsocksProxy};
+use crate::proxy::{build_ss_config, Proxy, ProxyError, RunningProxy, ShadowsocksProxy, StartFailure};
 use crate::traffic::TrafficMeter;
 use util::versioned_file::StoreError;
+
+mod persist;
+mod retry;
+
+pub(crate) use persist::TargetNotRecorded;
 
 /// Why [`ProxyManager::turn_lockdown_off`] did not complete, in the order its steps run. Both are for the log: the
 /// sentence the user sees is written by the IPC layer.
@@ -344,6 +354,10 @@ pub struct ProxyManager<P: Proxy = ShadowsocksProxy, R: Routing = SystemRouting,
     /// identity it permits so a same-server retry reuses the resolved IP
     /// instead of re-resolving under the cover (which it would block).
     posture: Posture<P, R, D>,
+    /// The connection that should exist and is tried again, for as long as no session of it runs.
+    retry: Option<retry::Retry>,
+    pace: retry::Pace,
+    network: NetworkReader<R>,
     /// What a client may ask while this manager is locked.
     connection: Connection,
     /// The system-wide settings, read by each start from [`SessionSource::Settings`].
@@ -498,13 +512,17 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// without touching the OS resolver. Production code uses
     /// [`Self::new`].
     pub fn new_with_dns(proxy: P, routing: R, dns: D, tun: impl Tun + 'static, own_group: OwnGroup) -> Self {
+        let routing = Arc::new(routing);
         Self {
             settings: Arc::new(SettingsStore::new(routing.state_dir(), routing.owner())),
             proxy,
             tun: Box::new(tun),
-            routing: Arc::new(routing),
+            network: NetworkReader::new(Arc::clone(&routing)),
+            routing,
             dns,
             posture: Posture::Idle,
+            retry: None,
+            pace: retry::Pace::default(),
             connection: Connection::default(),
             known_lockdown: KnownLockdownCell::default(),
             unreleased_covers: UnreleasedCovers::default(),
@@ -568,6 +586,11 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// state directory (`Routing::state_dir`): the manager holds no copy.
     pub fn routing_handle(&self) -> Arc<R> {
         Arc::clone(&self.routing)
+    }
+
+    /// The shared [`NetworkReader`]: the driver reads without the proxy lock.
+    pub(crate) fn network_reader_handle(&self) -> NetworkReader<R> {
+        self.network.clone()
     }
 
     /// Clone of the Unblock counter. `IpcState::new` derives `IpcState::unblock_generation` from this, so the
@@ -777,6 +800,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         if self.posture.session().is_some() {
             return Err(ProxyError::AlreadyRunning);
         }
+        if self.retry.is_some() {
+            return Err(ProxyError::Reconnecting);
+        }
         let connecting = self.begin_connecting();
         self.start_begun(connecting, source, coverage, StartedBy::Person, cancel)
             .await
@@ -789,14 +815,64 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         self.connection.begin(Change::Connecting)
     }
 
-    /// [`Self::start_cancellable`] once no session runs, for the connect that `_connecting` tells of. It is under way
+    /// [`Self::start_cancellable`] once no session runs, for the connect that `connecting` tells of. It is under way
     /// also while it stores that it reached the server.
     pub(crate) async fn start_begun(
         &mut self,
-        _connecting: ChangeUnderWay,
+        connecting: ChangeUnderWay,
         source: &SessionSource,
         coverage: Coverage,
         started_by: StartedBy,
+        cancel: CancellationToken,
+    ) -> Result<(), ProxyError> {
+        let network = retry::network_before_a_try(&self.network, source);
+        self.start_over(connecting, source, coverage, started_by, network, cancel)
+            .await
+    }
+
+    /// [`Self::start_begun`] over `network`, as it was before.
+    ///
+    /// If it fails, and the connection should exist ([`StartedBy::is_tried_again`]), the next try is due after the pace.
+    /// A start that panics has failed too. A cancelled one leaves the tries as they were.
+    async fn start_over(
+        &mut self,
+        connecting: ChangeUnderWay,
+        source: &SessionSource,
+        coverage: Coverage,
+        started_by: StartedBy,
+        mut network: NetworkBefore,
+        cancel: CancellationToken,
+    ) -> Result<(), ProxyError> {
+        let start = self.start_once(source, coverage, started_by, &mut network, cancel);
+        let outcome = AssertUnwindSafe(start).catch_unwind().await;
+        // Before `connecting` ends: the state goes from a try to the wait for the next one.
+        if self.posture.session().is_some() {
+            // Also after a panic, which can come once the session is made.
+            self.retry = None;
+        } else {
+            let failure = match &outcome {
+                Ok(Ok(())) => unreachable!("a start that succeeds has made a session"),
+                Ok(Err(error)) => error.start_failure(),
+                Err(_panic) => StartFailure::Failed,
+            };
+            // Before the target: an Unblock that this does not count has left `Off` in it.
+            let unblocks = self.unblock_generation.load(std::sync::atomic::Ordering::SeqCst);
+            if started_by.is_tried_again(&target::load(self.routing.state_dir()), failure) {
+                let unsaved = started_by.unsaved(unblocks, self.unsaved());
+                self.await_next_try(source, coverage, unsaved, network.found());
+            }
+        }
+        drop(connecting);
+        outcome.unwrap_or_else(|panic| resume_unwind(panic))
+    }
+
+    /// One start, which a lost device can make run several times.
+    async fn start_once(
+        &mut self,
+        source: &SessionSource,
+        coverage: Coverage,
+        started_by: StartedBy,
+        network: &mut NetworkBefore,
         cancel: CancellationToken,
     ) -> Result<(), ProxyError> {
         // `handle_unblock` takes no `state.proxy` lock, so it may have released every OS-level cover while this
@@ -1047,6 +1123,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 transient_pending,
                 lockdown,
                 plugin.as_ref(),
+                network,
                 &cancel,
             )
             .await;
@@ -1297,8 +1374,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     ///
     /// Every resource a phase acquires goes into one [`Session`] the moment it exists, so the `?` exits of
     /// [`Self::acquire`] need no unwinding of their own: on any `Err` this runs `Session::teardown`, the same
-    /// release `stop` runs, and then releases the standing cover, before returning the error. So the kill switch's block
-    /// is down until the next run installs its own, also when the caller starts again after a lost device.
+    /// release `stop` runs, and then settles the standing cover, before returning the error. For a connection that is not
+    /// on record the kill switch's block is then down until the next run installs its own, also when the caller starts
+    /// again after a lost device.
     /// The teardown observes no cancel token, so a cancel that arrives during it cannot cut it short.
     ///
     /// Once the packet engine has ended there is no tunnel, so every outcome but a cancel is then a failure:
@@ -1331,6 +1409,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // The plugin the caller admitted before any start work, if the config
         // names one.
         plugin: Option<&AdmittedPlugin<'_>>,
+        // Settled before the first route is changed.
+        network: &mut NetworkBefore,
         cancel: &CancellationToken,
     ) -> Result<(Session<R, D, P::Running>, RunMeta), ProxyError> {
         debug!("start_inner entered");
@@ -1349,6 +1429,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             transient_pending,
             lockdown,
             plugin,
+            network,
             cancel,
         )
         .await;
@@ -1367,18 +1448,24 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                         "proxy did not stop cleanly while releasing a failed start"
                     );
                 }
-                Self::release_failed_start_cover(routing, torn.standing_cover);
+                Self::settle_failed_start_cover(routing, known_lockdown, torn.standing_cover);
                 Err(error)
             }
         }
     }
 
-    /// A failed start's standing cover is released, never kept: one section under the cover lock, like every other
-    /// release of it. Never `.await`s.
-    fn release_failed_start_cover(routing: &R, cover: Option<R::Cover>) {
+    /// What becomes of a failed start's standing cover ([`failed_start_cover_disposition`]): one section under the cover
+    /// lock, as in [`Self::settle_standing_cover`]. Never `.await`s.
+    fn settle_failed_start_cover(routing: &R, known_lockdown: &KnownLockdownCell, cover: Option<R::Cover>) {
         let Some(cover) = cover else { return };
         let lock = routing.lock_covers();
-        cover.release(&lock);
+        let intent = effective_intent(known_lockdown, routing.state_dir());
+        let presence = routing.lockdown_cover_presence();
+        let target = target::load(routing.state_dir());
+        match failed_start_cover_disposition(intent, presence, &target) {
+            CoverDisposition::ReleaseNow => cover.release(&lock),
+            CoverDisposition::KeepEngaged => cover.disarm(),
+        }
     }
 
     /// The phases of a start, each acquisition recorded in `session` the moment it exists, the proxy included. A
@@ -1411,6 +1498,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         transient_pending: bool,
         lockdown: Intent,
         plugin: Option<&AdmittedPlugin<'_>>,
+        network: &mut NetworkBefore,
         cancel: &CancellationToken,
     ) -> Result<RunMeta, ProxyError> {
         // Before any exit: a start that fails anywhere, even cancelled before its first phase, reaps what a
@@ -1546,6 +1634,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         #[cfg(target_os = "windows")]
         tun_engine::device::wintun::ensure_loaded()?;
 
+        // From here on a read of the routes can find what this start did to them.
+        network.settle();
         routing.delete_leftover_routes()?;
 
         // The route to the server feeds the server bypass; each family's default interface feeds Bypass flows.
@@ -1951,6 +2041,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// logs its own failure; `Err` names what is left.
     pub async fn disconnect_and_open(&mut self, mut on_phase: impl FnMut(StopPhase)) -> Result<(), Vec<Leftover>> {
         let _disconnecting = self.connection.begin(Change::Disconnecting);
+        self.end_retries();
         let mut left = Vec::new();
 
         on_phase(StopPhase::PersistTarget);
@@ -2125,16 +2216,19 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// instead. Not made async because every caller would then have to
     /// be made async too.
     pub fn check_health(&mut self) -> Option<SessionEvent> {
-        let state = self.posture.session()?;
-        if state.session.proxy.ended().has_ended() {
-            error!("proxy task exited unexpectedly");
-        } else if state.session.plugin_chain().is_some_and(|c| c.ended().has_ended()) {
-            error!("plugin chain exited unexpectedly");
-        } else {
-            return None;
-        }
+        error!("{} exited unexpectedly", self.ended_part()?);
         self.connection.record_death(DEATH_REASON);
         Some(SessionEvent::GaveUp)
+    }
+
+    /// The part of the running session that has ended by itself, if any.
+    fn ended_part(&self) -> Option<&'static str> {
+        let session = &self.posture.session()?.session;
+        if session.proxy.ended().has_ended() {
+            return Some("proxy task");
+        }
+        let chain = session.plugin_chain()?;
+        chain.ended().has_ended().then_some("plugin chain")
     }
 }
 

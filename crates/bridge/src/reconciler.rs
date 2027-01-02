@@ -4,6 +4,9 @@
 //! not re-derived by imitation. Nothing here performs I/O: every function is a table lookup
 //! from measured/decided inputs to a step.
 
+pub(crate) mod driver;
+pub(crate) mod net_step;
+
 use hole_common::config::StartupBehavior;
 use hole_common::protocol::SessionSource;
 use tokio_util::sync::CancellationToken;
@@ -276,6 +279,19 @@ pub fn teardown_cover_disposition(intent: Intent, presence: CoverPresence, targe
     }
 }
 
+/// Decide the fate of the standing cover that a start put up before it failed.
+///
+/// A start for a connection on record keeps it, so that the computer is not open until the next try. Any other lifts what
+/// it put up, whatever the probe says: no connection is on record before one is made, and a record that cannot be read
+/// gives no leave to block.
+pub fn failed_start_cover_disposition(intent: Intent, presence: CoverPresence, target: &Target) -> CoverDisposition {
+    match target {
+        Target::Connected { .. } => teardown_cover_disposition(intent, presence, target),
+        Target::Off => CoverDisposition::ReleaseNow,
+        Target::Unreadable => CoverDisposition::ReleaseNow,
+    }
+}
+
 /// Decide the TRANSIENT block-until-connected cover's fate from the cause of
 /// the teardown.
 ///
@@ -455,6 +471,7 @@ where
     let hold = || PlannedTunnel::Hold {
         kept: pm.session_source().cloned(),
     };
+    let applies = follows.is_some();
     let tunnel = match follows {
         None => hold(),
         Some(cancel) => match tunnel_step(session_live, &target) {
@@ -468,6 +485,10 @@ where
             TunnelStep::Hold => hold(),
         },
     };
+    if applies {
+        // After the connect has begun: its first try is one of a new connection, and no moment reads as stopped.
+        pm.end_retries();
+    }
     Some(Plan { target, tunnel })
 }
 
@@ -573,9 +594,8 @@ where
                 // network and no visible cause — a worse failure than the leak
                 // it prevents. Users who want the strict trade turn the kill
                 // switch on, which engages the STANDING cover instead: a start
-                // that fails before that install leaves a cover already in
-                // force, and one that fails after it releases what it
-                // installed (`release_failed_start_cover`).
+                // that fails leaves a cover already in force, and keeps the
+                // one it installed (`failed_start_cover_disposition`).
                 let started = pm
                     .start_begun(connecting, &source, Coverage::Uncovered, StartedBy::Boot, cancel)
                     .await;

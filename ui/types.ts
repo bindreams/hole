@@ -153,6 +153,7 @@ export interface InvalidFilter {
 export type ConnectionState =
   | "stopped"
   | "connecting"
+  | "reconnecting"
   | "connected"
   | "disconnecting"
   | "connect_failed"

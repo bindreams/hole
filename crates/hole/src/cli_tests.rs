@@ -350,6 +350,10 @@ fn start_error_cli_disposition() {
     use hole_common::protocol::StartError;
     assert_eq!(start_error_cli(&StartError::Cancelled), (0, None));
     assert_eq!(start_error_cli(&StartError::AlreadyRunning), (0, None));
+    assert_eq!(
+        start_error_cli(&StartError::Reconnecting),
+        (1, Some("Hole is reconnecting. Disconnect first.".to_string()))
+    );
     let (code, log) = start_error_cli(&StartError::NetworkBlocked);
     assert_eq!(
         (code, log.as_deref()),

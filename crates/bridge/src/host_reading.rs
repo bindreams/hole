@@ -6,17 +6,14 @@ use std::time::Duration;
 use hole_common::protocol::ConnectionState;
 use tokio::sync::watch;
 use tun_engine::routing::failclosed::CoverLock;
-use tun_engine::routing::Routing;
+use tun_engine::routing::{CoverPresence, Routing};
 
 use crate::connection::{Connection, Facts, Report};
 use crate::known_lockdown::KnownLockdownCell;
+use crate::measurements::{Answer, Finding, Measurement, Measurements};
 use crate::proxy_manager::effective_intent;
 use crate::public_status::{PublicBlock, PublicConnection, PublicStatus};
 use crate::unreleased_covers::UnreleasedCovers;
-
-pub(crate) mod measurements;
-
-use measurements::{Answer, Beginning, Measured, Measurement, Measurements};
 
 /// What a reading is taken from: handles of the proxy manager's that need no proxy lock.
 pub(crate) struct Host<R> {
@@ -24,7 +21,40 @@ pub(crate) struct Host<R> {
     pub(crate) routing: Arc<R>,
     pub(crate) known_lockdown: KnownLockdownCell,
     pub(crate) unreleased_covers: UnreleasedCovers,
-    pub(crate) measurements: Measurements,
+    pub(crate) measurements: BlockMeasurements,
+}
+
+/// Measurements of the block. One can hang for ever: it forks `pfctl` on macOS and opens the WFP engine on Windows.
+pub(crate) type BlockMeasurements = Measurements<Beginning, Measured>;
+
+/// What one finds of the block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Measured {
+    pub(crate) lockdown_enabled: bool,
+    pub(crate) standing_cover_expected: bool,
+    pub(crate) presence: CoverPresence,
+}
+
+impl Finding for Measured {
+    const SUBJECT: &'static str = "the block";
+    const THREAD: &'static str = "host-reading";
+
+    /// The lean every escape-offering site treats like `live`, never like `absent`: a measurement that did not complete
+    /// knows nothing. No cover is vouched for, so a client asks for consent to an update.
+    fn nothing() -> Self {
+        Self {
+            lockdown_enabled: true,
+            standing_cover_expected: false,
+            presence: CoverPresence::Unreachable,
+        }
+    }
+}
+
+/// What is taken as a measurement begins, before it reads the covers.
+#[derive(Clone)]
+pub(crate) struct Beginning {
+    changes: Changes,
+    connection: ConnectionSample,
 }
 
 /// The connection at one moment.
@@ -52,7 +82,7 @@ impl Changes {
 pub(crate) struct HostReading {
     pub(crate) report: Report,
     pub(crate) blocked_until_connected: bool,
-    pub(crate) answer: Answer,
+    pub(crate) answer: Answer<Measured>,
     /// What `answer` says.
     pub(crate) measured: Measured,
     pub(crate) release_unconfirmed: bool,
@@ -78,7 +108,8 @@ impl<R: Routing + 'static> Host<R> {
     /// that begins after this call: after a change there is one more, whatever changes during that one. Once one has been
     /// out for `limit`, what is known at this moment without it.
     pub(crate) async fn read_latest(&self, used: u64, limit: Duration) -> HostReading {
-        let good = |latest: &Measurement| latest.number > used && latest.beginning.changes.none_yet();
+        let good =
+            |latest: &Measurement<Beginning, Measured>| latest.number > used && latest.beginning.changes.none_yet();
         tokio::select! {
             biased;
             answer = self.measurements.overdue(limit) => self.reading(self.connection_now(), answer),
@@ -86,7 +117,7 @@ impl<R: Routing + 'static> Host<R> {
         }
     }
 
-    async fn read_by(&self, good: impl Fn(&Measurement) -> bool) -> HostReading {
+    async fn read_by(&self, good: impl Fn(&Measurement<Beginning, Measured>) -> bool) -> HostReading {
         // The connection is read before the block is measured: read after it, a stop that ends in between would be told as
         // stopped beside the block it has lifted.
         let begin = || Beginning {
@@ -122,7 +153,7 @@ impl<R: Routing + 'static> Host<R> {
         }
     }
 
-    fn reading(&self, connection: ConnectionSample, answer: Answer) -> HostReading {
+    fn reading(&self, connection: ConnectionSample, answer: Answer<Measured>) -> HostReading {
         let ConnectionSample {
             report,
             blocked_until_connected,
@@ -179,6 +210,7 @@ fn public_connection(state: ConnectionState) -> PublicConnection {
     match state {
         ConnectionState::Connected => PublicConnection::Connected,
         ConnectionState::Connecting => PublicConnection::Connecting,
+        ConnectionState::Reconnecting => PublicConnection::Connecting,
         ConnectionState::Disconnecting => PublicConnection::Disconnecting,
         ConnectionState::Stopped => PublicConnection::Disconnected,
     }
