@@ -150,7 +150,7 @@ so a dashboard shows it once, and one opened later does not.
 
 A dashboard keeps no state of its own ({src}`ui/snapshot.ts`). It gets numbered snapshots of the cell as events, with
 each poll and as the answers to its clicks, and draws the one with the highest number. All of them go through one
-function (`applySnapshot`). While the bridge does not answer this account (`ProxySnapshot::bridge_answers`), the traffic
+function (`applySnapshot`). While the bridge does not answer this account (`BridgeState::answers_this_account`), the traffic
 figures and the dots show as unknown, and an answer to an earlier poll does not bring them back
 ({src}`ui/sidebar.ts`). That includes an account that the bridge refuses while the
 [published connection](#what-an-account-that-the-bridge-refuses-is-shown) is shown. So every dashboard shows the same, also one
@@ -323,6 +323,10 @@ has to allow, that time starts when the helper runs, however long the prompt was
 answer still updates the menu. The message stays until the person closes it: the dialog plugin gives no handle to close it
 by.
 
+An elevated Unblock that brings no answer shows a message too: what became of it, in the words that a Connect and a
+Disconnect use, and the same steps. That includes a prompt that the person declined. If the first message has been shown,
+another one comes only if it says more than that there is no answer.
+
 The message gives the same steps whatever state the bridge service is in, which can change while it is read. A change of
 the service comes first, because a restart during it can leave the service disabled.
 
@@ -354,7 +358,12 @@ from just before it lost its access. The bridge names, on the answer, the editio
 before it (`SUPERSEDED_HEADER`, {src}`crates/common/src/protocol.rs`). The helper puts them in its report. The app
 remembers them before it shows the answer, and keeps the answer for as long as it reads one of them. A reading that was
 under way when the answer came is dropped. Any other line is newer than the answer and replaces it, and the app forgets
-the editions. No current line replaces the answer too, but the app still remembers them: the service may be making one.
+the editions. The absence of a current line replaces the answer too, but the app keeps the editions, because the service
+may still be making one of them.
+
+An answer names every edition that may still be read, so the app forgets those that it noted before it sent the request.
+If the bridge is gone or silent after the answer, the next refusal ends that, and there is no answer left to keep: until
+another line is read, the app shows **No access to the bridge**.
 
 ### One question at a time
 

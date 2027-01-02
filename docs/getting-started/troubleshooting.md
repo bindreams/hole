@@ -299,7 +299,8 @@ without internet. Work down this list and stop when the internet is back. The fi
    the block, and the message stays open until you close it. If the network is still blocked, go on to the next step.
 
    If your account is [not allowed to use the bridge](connect.md#an-account-without-access-to-the-bridge), both items ask for
-   an administrator. When the bridge hangs, **Disconnect** then stays at **Disconnecting...** without a message, and
+   an administrator. If nobody confirms the prompt, **Unblock Network** says so and names the next steps. When the bridge
+   hangs, **Disconnect** then stays at **Disconnecting...** without a message, and
    **Unblock Network** shows one 10 seconds after the prompt is confirmed: go on to the next step. If something other than
    Hole has removed the block, **Unblock Network** stays in the menu until Hole next connects, disconnects or unblocks.
 
