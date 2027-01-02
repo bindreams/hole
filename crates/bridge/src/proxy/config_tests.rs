@@ -357,11 +357,35 @@ fn a_start_over_a_leftover_route_tells_the_person_what_to_do() {
     use hole_common::protocol::StartError;
     let err = ProxyError::from(tun_engine::RoutingError::from(tun_engine::LeftoverRoutes {
         routes: vec![tun_engine::routing::RouteId::ServerBypass],
+        unreadable_record: None,
     }));
     match StartError::from(&err) {
         StartError::Failed { message } => assert_eq!(
             message,
             "Hole could not remove a route that an earlier connection left behind. Try again, or restart the computer."
+        ),
+        other => panic!("expected Failed, got {other:?}"),
+    }
+}
+
+/// Told of the route only, they would restart, and the file would have another name by the time they were told of it.
+#[skuld::test]
+fn a_start_over_a_leftover_route_and_an_unreadable_record_tells_of_the_file_first() {
+    use hole_common::protocol::StartError;
+    let err = ProxyError::from(tun_engine::RoutingError::from(tun_engine::LeftoverRoutes {
+        routes: vec![tun_engine::routing::RouteId::ServerBypass],
+        unreadable_record: Some(
+            std::path::Path::new("somebody-private")
+                .join("bridge-routes.json")
+                .into(),
+        ),
+    }));
+    match StartError::from(&err) {
+        StartError::Failed { message } => assert_eq!(
+            message,
+            "route setup failed: the route record bridge-routes.json cannot be read, so no route is added over it. \
+             Delete that file in Hole's state folder, restart the computer, then connect again. Hole could not remove a \
+             route that an earlier connection left behind. Try again, or restart the computer."
         ),
         other => panic!("expected Failed, got {other:?}"),
     }
@@ -491,15 +515,15 @@ fn io_dispatcher_start_error_converts_to_runtime() {
 /// the log.
 #[skuld::test]
 fn an_unreadable_route_record_reaches_the_toast_as_its_file_name_only() {
-    let path = std::path::PathBuf::from("somebody-private").join("bridge-routes.json");
+    let path = std::path::PathBuf::from("somebody-private").join("bridge-routes.1.json");
     let err = ProxyError::from(tun_engine::RoutingError::StateUnreadable { path });
 
     assert!(matches!(err, ProxyError::RouteSetup(_)), "{err:?}");
     match hole_common::protocol::StartError::from(&err) {
         hole_common::protocol::StartError::Failed { message } => assert_eq!(
             message,
-            "route setup failed: the route record bridge-routes.json cannot be read; \
-             it is left as it is, and no route is installed over it"
+            "route setup failed: the route record bridge-routes.1.json cannot be read, \
+             so no route is added over it. Restart the computer, then connect again"
         ),
         other => panic!("expected StartError::Failed, got {other:?}"),
     }

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::oneshot;
+use tun_engine::routing::state::BootId;
 use util::versioned_file::{Change, Loaded, Obsolete, Role, Schema, StoreError, VersionedFile, VersionedState};
 
 use super::{log_unrecorded, BootSession, StartupChoice, StartupDecision, SystemStartup};
@@ -16,16 +17,6 @@ use crate::state_placement::SecretStatePlacement;
 
 /// Filename under the bridge's state directory.
 pub(crate) const STATE_FILE_NAME: &str = "bridge-boot.json";
-
-/// What the kernel calls one boot. Compared, and never read for what it says.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct BootId(String);
-
-impl BootId {
-    fn as_str(&self) -> &str {
-        &self.0
-    }
-}
 
 /// The boot whose startup choice was handled last.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,7 +163,7 @@ pub(crate) fn current_boot() -> io::Result<BootId> {
         return Err(io::Error::last_os_error());
     }
     let id = CStr::from_bytes_until_nul(&id).map_err(io::Error::other)?;
-    Ok(BootId(id.to_str().map_err(io::Error::other)?.to_owned()))
+    super::boot_id(id.to_str().map_err(io::Error::other)?)
 }
 
 #[cfg(test)]

@@ -598,7 +598,7 @@ fn a_session_runs_no_route_program() {
         for gateway in [ipv4_gw(), on_link_gw(), ServerRoute::Stands(on_link())] {
             let tmp = tempfile::tempdir().unwrap();
             let ops: RefCell<Vec<RouteOp>> = RefCell::new(Vec::new());
-            let result = SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
+            let result = SystemRouting::new(tmp.path().to_path_buf(), None, None).install_with(
                 &Arc::downgrade(&tun("hole-tun")),
                 server,
                 &gateway,
@@ -643,7 +643,7 @@ fn a_server_that_needs_no_bypass_gets_none() {
 fn an_ipv4_mapped_server_is_installed_as_the_ipv4_one() {
     let installs = |server: &str| {
         let dir = tempfile::tempdir().unwrap();
-        let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+        let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
         let seen: RefCell<Vec<RouteOp>> = RefCell::new(Vec::new());
         #[allow(clippy::disallowed_methods)] // the runners issue nothing
         let routes = routing
@@ -670,7 +670,7 @@ fn an_ipv4_mapped_server_is_installed_as_the_ipv4_one() {
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
 fn gateway_global_net_state_an_ipv4_mapped_server_is_looked_up_as_the_ipv4_one() {
     let dir = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
     let route = |dest: &str| {
         routing
             .default_gateway(dest.parse().unwrap())
@@ -1157,7 +1157,7 @@ fn a_refused_route_is_not_recorded_as_installed() {
 #[skuld::test]
 fn a_bypass_that_fails_to_go_in_hands_back_nothing() {
     let tmp = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+    let routing = SystemRouting::new(tmp.path().to_path_buf(), None, None);
 
     // Disarmed: the guards' drops would issue real route commands.
     let result = ManuallyDrop::new(routing.install_with(
@@ -1225,7 +1225,7 @@ fn install_failing_with(
 /// The error of an install in which the add of `lost` finds no interface, and what the record then names.
 fn install_without_an_interface_for(tun: &Arc<TunIdentity>, lost: RouteId) -> (RoutingError, Vec<RouteId>) {
     let tmp = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+    let routing = SystemRouting::new(tmp.path().to_path_buf(), None, None);
     install_failing_with(&routing, tmp.path(), tun, lost, || CommandFailure::NoInterface)
 }
 
@@ -1242,7 +1242,7 @@ fn a_bypass_that_is_there_already_is_not_recorded_though_the_write_after_it_fail
     for failure in there_already {
         let tmp = tempfile::tempdir().unwrap();
         let fs = Arc::new(FailsNextPublish::default());
-        let routing = SystemRouting::new(tmp.path().to_path_buf(), None).with_record_fs(fs.clone());
+        let routing = SystemRouting::new(tmp.path().to_path_buf(), None, None).with_record_fs(fs.clone());
 
         let (_, recorded) = install_failing_with(&routing, tmp.path(), &tun("hole-tun"), RouteId::ServerBypass, || {
             fs.0.store(true, Ordering::SeqCst);
@@ -1273,7 +1273,7 @@ fn only_a_route_whose_command_gave_no_answer_stays_recorded() {
     ];
     for (id, failure, expected) in cases {
         let tmp = tempfile::tempdir().unwrap();
-        let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+        let routing = SystemRouting::new(tmp.path().to_path_buf(), None, None);
         let (_, recorded) = install_failing_with(&routing, tmp.path(), &tun("hole-tun"), id, failure);
         assert_eq!(recorded, expected, "{id:?} {:?}", failure());
     }
@@ -1284,7 +1284,7 @@ fn only_a_route_whose_command_gave_no_answer_stays_recorded() {
 fn an_install_whose_first_write_fails_leaves_no_record() {
     let tmp = tempfile::tempdir().unwrap();
     let fs = Arc::new(FailsNextPublish(AtomicBool::new(true)));
-    let routing = SystemRouting::new(tmp.path().to_path_buf(), None).with_record_fs(fs);
+    let routing = SystemRouting::new(tmp.path().to_path_buf(), None, None).with_record_fs(fs);
 
     let result = ManuallyDrop::new(routing.install_with(
         &Arc::downgrade(&tun("hole-tun")),
@@ -1325,7 +1325,7 @@ fn a_split_that_finds_no_interface_is_told_from_a_route_the_system_refused() {
 #[skuld::test]
 fn install_rolls_back_and_clears_state_when_a_setup_command_fails() {
     let tmp = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+    let routing = SystemRouting::new(tmp.path().to_path_buf(), None, None);
     let torn_down: RefCell<Vec<Vec<String>>> = RefCell::new(Vec::new());
 
     // A loopback server has no bypass, so nothing outlives the rollback. The
@@ -1369,7 +1369,7 @@ fn install_persists_state_before_the_setup_phase_runs() {
     // A SIGKILL between the two would otherwise leak routes with no on-disk
     // record, defeating crash recovery.
     let tmp = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+    let routing = SystemRouting::new(tmp.path().to_path_buf(), None, None);
     let state_seen = std::cell::Cell::new(false);
 
     // Disarmed: the guards' drops issue REAL route operations.
@@ -1394,7 +1394,7 @@ fn install_persists_state_before_the_setup_phase_runs() {
 #[skuld::test]
 fn install_returns_a_guard_when_every_setup_command_succeeds() {
     let tmp = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+    let routing = SystemRouting::new(tmp.path().to_path_buf(), None, None);
 
     // Disarmed: the guards' drops issue REAL route operations, which the
     // `Routing` test-isolation contract forbids from a unit test.
@@ -1417,7 +1417,7 @@ fn install_returns_a_guard_when_every_setup_command_succeeds() {
 fn a_loopback_install_hands_back_no_bypass_guard() {
     for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
         let tmp = tempfile::tempdir().unwrap();
-        let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+        let routing = SystemRouting::new(tmp.path().to_path_buf(), None, None);
         // Disarmed: the guards' drops issue REAL route operations.
         let result = ManuallyDrop::new(routing.install_with(
             &Arc::downgrade(&tun("hole-tun")),
@@ -1488,7 +1488,7 @@ fn install_over_ipv6(
     refused: &[RouteId],
     steps: &Steps,
 ) -> ManuallyDrop<InstallResult<SystemSplitRoutes, SystemServerBypass>> {
-    ManuallyDrop::new(SystemRouting::new(dir.to_path_buf(), None).install_with(
+    ManuallyDrop::new(SystemRouting::new(dir.to_path_buf(), None, None).install_with(
         &Arc::downgrade(tun),
         server,
         &ipv4_gw(),
@@ -1600,7 +1600,7 @@ impl TunIpv6 for NoFirewall {
 #[skuld::test]
 fn an_install_that_cannot_keep_ipv6_in_adds_no_route() {
     let dir = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None).with_tun_ipv6(NoFirewall);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None).with_tun_ipv6(NoFirewall);
     let tun = tun_without_ipv6();
     #[allow(clippy::disallowed_methods)] // it ends before the first route call
     let result = routing.install(&Arc::downgrade(&tun), ipv4_server(), &ipv4_gw());
@@ -1711,6 +1711,7 @@ fn recover_without_state_file_is_a_noop() {
     recover_routes_with(
         tmp.path(),
         None,
+        None,
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
@@ -1740,6 +1741,7 @@ fn recover_with_state_file_runs_split_then_bypass_then_clears() {
     let log: RefCell<Captured> = RefCell::new(Vec::new());
     recover_routes_with(
         tmp.path(),
+        None,
         None,
         capturing_runner(&log),
         |_, _| {},
@@ -1797,6 +1799,7 @@ fn recover_with_loopback_server_skips_bypass() {
     recover_routes_with(
         tmp.path(),
         None,
+        None,
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
@@ -1839,6 +1842,7 @@ fn recover_keeps_state_file_when_every_command_fails_to_spawn() {
     recover_routes_with(
         tmp.path(),
         None,
+        None,
         failing,
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
@@ -1879,6 +1883,7 @@ fn recover_narrows_the_state_file_to_the_command_that_failed_to_spawn() {
     };
     recover_routes_with(
         tmp.path(),
+        None,
         None,
         failing_one,
         |_, _| {},
@@ -1932,6 +1937,7 @@ fn recover_invokes_cover_sweep_even_without_route_state() {
     recover_routes_with(
         tmp.path(),
         None,
+        None,
         capturing_runner(&log),
         |_, _| swept.set(true),
         || failclosed::lockdown_state::Intent::Off,
@@ -1955,6 +1961,7 @@ fn recover_sweeps_lockdown_when_intent_off_and_present() {
     recover_routes_with(
         tmp.path(),
         None,
+        None,
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
@@ -1971,6 +1978,7 @@ fn recover_adopts_lockdown_when_intent_on_and_present() {
     let decided: std::cell::Cell<Option<CoverRecovery>> = std::cell::Cell::new(None);
     recover_routes_with(
         tmp.path(),
+        None,
         None,
         capturing_runner(&log),
         |_, _| {},
@@ -1989,6 +1997,7 @@ fn recover_lockdown_noop_when_cover_absent() {
     // Probe says no cover present => Noop regardless of intent.
     recover_routes_with(
         tmp.path(),
+        None,
         None,
         capturing_runner(&log),
         |_, _| {},
@@ -2018,6 +2027,7 @@ fn recover_orders_lockdown_before_transient_sweep_and_passes_adopting() {
 
     recover_routes_with(
         dir.path(),
+        None,
         None,
         |_, _| Ok(()),
         |_lock, adopting| {
@@ -2264,6 +2274,7 @@ fn recover_passes_adopting_only_on_adopt() {
         recover_routes_with(
             dir.path(),
             None,
+            None,
             |_, _| Ok(()),
             |_d, adopting| *adopting_seen.borrow_mut() = Some(adopting),
             || intent,
@@ -2337,6 +2348,7 @@ fn recover_over(dir: &Path, presence: CoverPresence) -> (Recovery, Option<CoverR
     let decision = recover_routes_with(
         dir,
         None,
+        None,
         |_, _| Ok(()),
         |_d, _a| {},
         || failclosed::lockdown_state::load_intent(dir),
@@ -2377,6 +2389,7 @@ fn recover_records_the_intent_before_acting_on_it() {
     recover_routes_with(
         dir.path(),
         None,
+        None,
         |_, _| Ok(()),
         |_d, _a| {},
         || failclosed::lockdown_state::load_intent(dir.path()),
@@ -2413,6 +2426,7 @@ fn recovery_does_not_adopt_over_an_off_that_lands_during_route_recovery() {
     let landed = std::cell::Cell::new(false);
     let decision = recover_routes_with(
         dir.path(),
+        None,
         None,
         |_, _| {
             if !landed.replace(true) {
@@ -2467,6 +2481,7 @@ fn a_promotion_the_file_declines_is_warned_and_skipped() {
         recover_routes_with(
             dir.path(),
             None,
+            None,
             |_, _| Ok(()),
             |_lock, adopting| steps.borrow_mut().push(Step::Sweep { adopting }),
             || Intent::Unset,
@@ -2506,6 +2521,7 @@ fn recovery_does_not_sweep_a_cover_armed_during_route_recovery() {
     let landed = std::cell::Cell::new(false);
     let decision = recover_routes_with(
         dir.path(),
+        None,
         None,
         |_, _| {
             if !landed.replace(true) {
@@ -2600,6 +2616,7 @@ fn recover_returns_its_decision() {
         let dir = tempfile::tempdir().unwrap();
         let returned = recover_routes_with(
             dir.path(),
+            None,
             None,
             |_, _| Ok(()),
             |_d, _a| {},
@@ -2788,6 +2805,7 @@ fn recovery_deletes_only_the_recorded_routes() {
     recover_routes_with(
         tmp.path(),
         None,
+        None,
         capturing_runner(&log),
         |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
@@ -2810,6 +2828,7 @@ fn recover_capturing(dir: &Path) -> Captured {
     let log: RefCell<Captured> = RefCell::new(Vec::new());
     recover_routes_with(
         dir,
+        None,
         None,
         capturing_runner(&log),
         |_, _| {},
@@ -2898,7 +2917,7 @@ fn a_record_without_luids_is_discarded_and_the_next_install_works() {
     assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "the record is still there");
 
     // Disarmed: the guards' drops issue REAL route calls.
-    let result = ManuallyDrop::new(SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
+    let result = ManuallyDrop::new(SystemRouting::new(tmp.path().to_path_buf(), None, None).install_with(
         &Arc::downgrade(&tun("hole-tun")),
         "203.0.113.1".parse().unwrap(),
         &ipv4_gw(),
@@ -2951,6 +2970,7 @@ fn recovery_bypass_phase_does_not_repeat_the_split_deletes() {
     let log: RefCell<Captured> = RefCell::new(Vec::new());
     recover_routes_with(
         tmp.path(),
+        None,
         None,
         capturing_runner(&log),
         |_, _| {},
@@ -3182,7 +3202,7 @@ fn names_the_server(argv: &[String]) -> bool {
 #[skuld::test]
 fn install_adds_the_server_bypass_before_any_split() {
     let tmp = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+    let routing = SystemRouting::new(tmp.path().to_path_buf(), None, None);
     let issued: RefCell<Vec<Vec<String>>> = RefCell::new(Vec::new());
 
     // Disarmed: the guards' drops issue REAL route operations.
@@ -3219,7 +3239,7 @@ fn install_adds_the_server_bypass_before_any_split() {
 #[skuld::test]
 fn a_bypass_that_fails_to_go_in_fails_the_install_before_any_split() {
     let tmp = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+    let routing = SystemRouting::new(tmp.path().to_path_buf(), None, None);
     let issued: RefCell<Vec<Vec<String>>> = RefCell::new(Vec::new());
 
     // Disarmed: the guards' drops issue REAL route operations.
@@ -3253,7 +3273,9 @@ const SERVER_GETS_A_BYPASS: &str = "a non-loopback server's install hands back a
 
 /// Installs through `install_with` with every command confirmed. The guards come back disarmed: their drops issue
 /// REAL route operations.
-fn installed_guards(routing: &SystemRouting) -> ManuallyDrop<InstalledRoutes<SystemSplitRoutes, SystemServerBypass>> {
+pub(crate) fn installed_guards(
+    routing: &SystemRouting,
+) -> ManuallyDrop<InstalledRoutes<SystemSplitRoutes, SystemServerBypass>> {
     let result = routing.install_with(
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
@@ -3277,7 +3299,7 @@ fn installed_guards(routing: &SystemRouting) -> ManuallyDrop<InstalledRoutes<Sys
 #[skuld::test]
 fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
     let dir = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
     let device_tun = tun("hole-tun");
     let known = || routing.installed_tun().upgrade() == Some(tun("hole-tun"));
     let commands: RefCell<Vec<(&str, bool)>> = RefCell::new(Vec::new());
@@ -3306,8 +3328,8 @@ fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
     );
     assert!(failed.is_err_and(|failure| failure.bypass.is_none()));
 
-    sweep_record(
-        &state::file(dir.path()),
+    sweep(
+        &[state::file(dir.path())],
         None,
         &|_: &RouteCommand, _: BestEffortPhase| Ok(()),
     )
@@ -3364,7 +3386,7 @@ fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
 #[skuld::test]
 fn an_install_into_a_closed_device_runs_no_command_and_says_so() {
     let dir = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
     let closed = Arc::downgrade(&tun("hole-tun"));
     let commands = Cell::new(0);
     let count = || {
@@ -3392,7 +3414,7 @@ fn an_install_into_a_closed_device_runs_no_command_and_says_so() {
 #[skuld::test]
 fn a_read_that_an_install_overtakes_is_made_again_with_the_new_tun() {
     let dir = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None, None);
     let device_tun = tun("hole-tun");
     let given: RefCell<Vec<Option<String>>> = RefCell::new(Vec::new());
 
@@ -3447,7 +3469,7 @@ fn destination(argv: &[String]) -> String {
 fn assert_the_stop_deletes_what_the_install_added(server: IpAddr, gateway: &ServerRoute) {
     let tmp = tempfile::tempdir().unwrap();
     let adds = RefCell::new(Vec::new());
-    let result = SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
+    let result = SystemRouting::new(tmp.path().to_path_buf(), None, None).install_with(
         &Arc::downgrade(&tun("hole-tun")),
         server,
         gateway,
@@ -3502,7 +3524,7 @@ fn recovery_deletes_the_bypass_only_if_one_was_added() {
     for (gateway, bypasses) in [(on_link_gw(), 1), (ServerRoute::Stands(on_link()), 0)] {
         let tmp = tempfile::tempdir().unwrap();
         // Disarmed: the guards are never dropped, as in a crash.
-        let result = ManuallyDrop::new(SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
+        let result = ManuallyDrop::new(SystemRouting::new(tmp.path().to_path_buf(), None, None).install_with(
             &Arc::downgrade(&tun("hole-tun")),
             ipv4_server(),
             &gateway,
@@ -3542,7 +3564,7 @@ fn recovery_deletes_the_ipv6_bypass_an_older_release_added_by_interface() {
 fn a_stop_whose_split_deletes_all_fail_still_deletes_the_bypass() {
     // An adapter gone before the stop: every Windows split delete exits 1.
     let tmp = tempfile::tempdir().unwrap();
-    let mut routes = installed_guards(&SystemRouting::new(tmp.path().to_path_buf(), None));
+    let mut routes = installed_guards(&SystemRouting::new(tmp.path().to_path_buf(), None, None));
     let bypass_deletes = Cell::new(0);
 
     routes.splits.teardown_with(|cmd, _| {
@@ -3580,7 +3602,7 @@ fn a_stop_whose_split_deletes_all_fail_still_deletes_the_bypass() {
 #[skuld::test]
 fn the_record_names_the_bypass_until_its_own_guard_deletes_it() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut routes = installed_guards(&SystemRouting::new(tmp.path().to_path_buf(), None));
+    let mut routes = installed_guards(&SystemRouting::new(tmp.path().to_path_buf(), None, None));
 
     routes.splits.teardown_with(|_, _| Ok(()));
     assert_eq!(
@@ -3606,7 +3628,7 @@ fn install_failing_at_split(
     deleted: &RefCell<Vec<Vec<String>>>,
     rollback: impl Fn(&[String]) -> Result<(), CommandFailure> + Copy,
 ) -> ManuallyDrop<InstallFailure<SystemServerBypass>> {
-    let result = SystemRouting::new(dir.to_path_buf(), None).install_with(
+    let result = SystemRouting::new(dir.to_path_buf(), None, None).install_with(
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
@@ -3733,7 +3755,7 @@ fn a_failed_install_whose_split_delete_fails_still_releases_the_bypass_through_i
 #[skuld::test]
 fn rollback_never_erases_extra_unconfirmed_mid_loop() {
     let tmp = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+    let routing = SystemRouting::new(tmp.path().to_path_buf(), None, None);
 
     let persisted = RouteState {
         tun_name: "utun7".into(),
@@ -3785,7 +3807,7 @@ fn delete_leftovers(
     delete: impl Fn(&[String]) -> Result<(), CommandFailure>,
 ) -> (Result<(), RoutingError>, Vec<Vec<String>>) {
     let deletes = RefCell::new(Vec::new());
-    let answer = sweep_record(&state::file(dir), None, &|cmd: &RouteCommand, _: BestEffortPhase| {
+    let answer = sweep(&[state::file(dir)], None, &|cmd: &RouteCommand, _: BestEffortPhase| {
         let words = argv_of(&cmd.op);
         let answer = delete(&words);
         deletes.borrow_mut().push(words);
@@ -3878,7 +3900,7 @@ fn an_install_over_a_record_that_names_a_route_runs_no_command() {
     let ran = RefCell::new(Vec::new());
 
     // Disarmed: the guards' drops issue REAL route commands.
-    let result = ManuallyDrop::new(SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
+    let result = ManuallyDrop::new(SystemRouting::new(tmp.path().to_path_buf(), None, None).install_with(
         &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),

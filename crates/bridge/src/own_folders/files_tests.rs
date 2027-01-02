@@ -25,13 +25,17 @@ fn what_lives_in_a_state_folder_is_known_only_there() {
             Some(OwnFile::Setting),
             Some(OwnFile::Setting),
         ),
+        ("bridge-routes.134122-a.json", Some(OwnFile::CrashRecord), None),
+        ("bridge-routes.a.b.json", None, None),
         // A volume can take these for the names above, and so for Hole's files.
         ("Bridge-DNS.superseded.json", Some(OwnFile::CrashRecord), None),
         ("bridge-dns.SUPERSEDED.2.json", Some(OwnFile::CrashRecord), None),
+        ("Bridge-Routes.134122-A.JSON", Some(OwnFile::CrashRecord), None),
         ("BRIDGE-target.json.unreadable.bak", Some(OwnFile::Setting), None),
         // What a store that was cut short leaves: it holds what the file was to hold.
         (".bridge-target.json.4242.0.tmp", Some(OwnFile::Setting), None),
         (".Bridge-Routes.json.4242.0.tmp", Some(OwnFile::Setting), None),
+        (".bridge-routes.134122-a.json.4242.0.tmp", Some(OwnFile::Setting), None),
         (".config.json.4242.0.tmp", None, None),
         ("bridge-settings.json.bak", None, None),
         ("config.json.unreadable.bak", None, None),
@@ -64,7 +68,12 @@ fn a_crash_marker_and_a_log_are_known_by_the_form_of_their_names() {
 
 #[skuld::test]
 fn a_record_set_aside_has_a_name_hole_does_not_know() {
-    for record in ["bridge-routes.json", "crash-bridge-42.marker", "bridge.log"] {
+    for record in [
+        "bridge-routes.json",
+        "bridge-routes.1.json",
+        "crash-bridge-42.marker",
+        "bridge.log",
+    ] {
         for n in [1, 2] {
             let aside = aside_name(OsStr::new(record), n);
             assert_eq!(numbered(FolderKind::State, &aside), None, "{aside:?}");

@@ -60,6 +60,18 @@ fn write_raw(dir: &Path, bytes: &str) -> PathBuf {
     path
 }
 
+/// The record's path, iff a connect must be refused over it.
+fn blocking(dir: &Path) -> Option<PathBuf> {
+    match read(&file(dir)) {
+        Found::Unreadable { path, cause } => {
+            assert!(RouteState::ROLE.blocks_connect(cause), "{cause}");
+            Some(path)
+        }
+        Found::Records(_) => None,
+        Found::Nothing => None,
+    }
+}
+
 #[skuld::test]
 fn save_then_load_roundtrip_ipv4() {
     let dir = tempfile::tempdir().unwrap();
@@ -741,4 +753,73 @@ fn a_corrupt_route_state_body_never_echoes_its_contents_into_the_log() {
         logs.contains("line 7"),
         "position must survive so the warning stays actionable: {logs}"
     );
+}
+
+/// What a rename to its name would lose. The folder's migration removes the second name that a cut-off store of Hole's own
+/// leaves, before any sweep, so a record that has one then has it from someone else.
+#[skuld::test]
+fn a_record_may_yet_tell_of_routes_unless_no_read_of_it_can() {
+    use util::versioned_file::UnreadableKind;
+
+    let failed = |kind| Loaded::Unreadable {
+        error: std::sync::Arc::new(io::ErrorKind::PermissionDenied.into()),
+        kind,
+    };
+    let value = sample_ipv4();
+    // What the bytes decide cannot be built here, so it is read. No bytes are `Obsolete` to this chain.
+    let read = |bytes: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(state_file(dir.path()), bytes).unwrap();
+        file(dir.path()).observe().loaded
+    };
+    let corrupt = read("{");
+    let newer = read(r#"{"version": 6}"#);
+    assert!(matches!(corrupt, Loaded::Corrupt { .. }), "{corrupt:?}");
+    assert!(matches!(newer, Loaded::Newer { .. }), "{newer:?}");
+    let table = [
+        (Loaded::Current { value, found: 5 }, true),
+        (Loaded::Absent, false),
+        (failed(UnreadableKind::File), true),
+        (failed(UnreadableKind::Unprobed), true),
+        (failed(UnreadableKind::Directory), true),
+        (failed(UnreadableKind::SecondName), false),
+        (failed(UnreadableKind::NotAFile), false),
+        (failed(UnreadableKind::ForeignFile), false),
+        (corrupt, false),
+        (newer, false),
+    ];
+    for (record, tells) in table {
+        assert_eq!(may_yet_tell(&record), tells, "{record:?}");
+    }
+}
+
+/// The troubleshooting page has a person run `scripts/network-reset.py` when a bypass stayed: it has to find each record
+/// that tells of one, whatever lies beside it.
+#[skuld::test]
+fn network_reset_finds_every_record_that_hole_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let boot = |id| BootId::new(id).unwrap();
+    for (file, server) in [
+        (own_file(dir.path(), Some(&boot("134122-this"))), "203.0.113.42"),
+        (own_file(dir.path(), Some(&boot("D5C7A9E0-0000"))), "2001:db8::1"),
+        (file(dir.path()), "203.0.113.43"),
+    ] {
+        let record = RouteState {
+            server_ip: server.parse().unwrap(),
+            ..sample_ipv4()
+        };
+        write(&file, &record, None).unwrap();
+    }
+    let damaged = own_file(dir.path(), Some(&boot("1-damaged")));
+    std::fs::write(damaged.path(), "{").unwrap();
+    std::fs::write(dir.path().join("bridge-dns.json"), "{}").unwrap();
+
+    let found = crate::routing::split::split_tests::ask_network_reset(
+        "(lambda found: [sorted(r['server_ip'] for r in found[0]), [p.name for p in found[1]]])\
+         (script['load_route_records']([Path(asked)]))",
+        &serde_json::json!(dir.path()),
+    );
+
+    let servers = ["2001:db8::1", "203.0.113.42", "203.0.113.43"];
+    assert_eq!(found, serde_json::json!([servers, ["bridge-routes.1-damaged.json"]]));
 }

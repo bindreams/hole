@@ -764,7 +764,7 @@ fn other_account_state_dirs() -> Vec<PathBuf> {
 /// record has no in-band recovery.
 ///
 /// Likewise it deletes no record in the service's own state dir.
-/// `bridge-routes.json` and `bridge-dns{,.superseded}.json` are what
+/// The route record and `bridge-dns{,.superseded}.json` are what
 /// `scripts/network-reset.py` reads to undo a leaked bypass route or a rewritten
 /// adapter's DNS, and `bridge-plugins.json` may be deleted only by something that
 /// has accounted for every plugin in it; an uninstall is when those become the

@@ -191,7 +191,7 @@ impl<S: VersionedState> VersionedFile<S> {
         let known = failure.is_some() && *last == failure;
         *last = failure;
         drop(last);
-        Loaded::from_read(read, known, at)
+        Loaded::from_read(&self.name, read, known, at)
     }
 
     /// Under this file's lock: read it, let `decide` choose, apply the choice, and say what happened to the file.
@@ -312,14 +312,14 @@ impl<S: VersionedState> VersionedFile<S> {
     fn finalize(&self, place: &dyn Placement, dir: &Dir) {
         if let Err(e) = place.after_publish(dir, self.file_name()) {
             tracing::warn!(
-                file = S::FILE_NAME,
+                file = %self.name,
                 error = &e as &dyn std::error::Error,
                 "a state file was published, but its after-publish step failed"
             );
         }
         if let Err(e) = place.sync_dir(dir) {
             tracing::warn!(
-                file = S::FILE_NAME,
+                file = %self.name,
                 error = &e as &dyn std::error::Error,
                 "a state file was published, but its directory could not be flushed"
             );

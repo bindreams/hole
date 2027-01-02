@@ -706,7 +706,11 @@ impl Routing for MockRouting {
         let routes = std::mem::take(&mut *self.leftover.lock().unwrap());
         match routes.is_empty() {
             true => Ok(()),
-            false => Err(tun_engine::LeftoverRoutes { routes }.into()),
+            false => Err(tun_engine::LeftoverRoutes {
+                routes,
+                unreadable_record: None,
+            }
+            .into()),
         }
     }
 
@@ -836,6 +840,12 @@ impl Routing for MockRouting {
 
     fn owner(&self) -> Option<(u32, u32)> {
         None
+    }
+
+    fn boot(&self) -> Option<&route_state::BootId> {
+        static THIS_START: std::sync::LazyLock<route_state::BootId> =
+            std::sync::LazyLock::new(|| route_state::BootId::new("this").unwrap());
+        Some(&THIS_START)
     }
 
     fn release_all_covers(&self, lock: &CoverLock) -> Result<(), ReleaseError> {

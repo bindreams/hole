@@ -376,8 +376,16 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             ProxyError::Gateway(GatewayError::NoServerRoute) => StartError::Failed {
                 message: NO_SERVER_ROUTE_MESSAGE.to_string(),
             },
-            ProxyError::LeftoverRoutes(_) => StartError::Failed {
-                message: LEFTOVER_ROUTE_MESSAGE.to_string(),
+            ProxyError::LeftoverRoutes(left) => StartError::Failed {
+                message: match &left.unreadable_record {
+                    // The file's advice comes first: after a restart Hole can give the file another name.
+                    Some(path) => {
+                        let path = path.to_path_buf();
+                        let record = ProxyError::from(tun_engine::RoutingError::StateUnreadable { path });
+                        format!("{record}. {LEFTOVER_ROUTE_MESSAGE}")
+                    }
+                    None => LEFTOVER_ROUTE_MESSAGE.to_string(),
+                },
             },
             ProxyError::ServerNeedsIpv6 => StartError::Failed {
                 message: SERVER_NEEDS_IPV6_MESSAGE.to_string(),

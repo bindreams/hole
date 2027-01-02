@@ -246,8 +246,10 @@ async fn run_lost_server_route_e2e(dist: &Path) {
     println!("[lost_server_route] split delete: {deleted:?}");
     assert_ne!(interface_to(in_first_split), tun, "HARNESS: the split is still there");
 
-    let record = state_dir.join(tun_engine::routing::state::STATE_FILE_NAME);
-    assert!(record.exists(), "a connected session has a route record");
+    // The spawned bridge names its record by the same start of the computer.
+    let boot = crate::boot_session::this_boot();
+    let record = tun_engine::routing::state::own_file(&state_dir, boot.as_ref());
+    assert!(record.path().exists(), "a connected session has a route record");
     let resp = harness
         .send(BridgeRequest::Stop { supersedes: Vec::new() })
         .await
@@ -256,7 +258,7 @@ async fn run_lost_server_route_e2e(dist: &Path) {
         matches!(resp, BridgeResponse::Ack),
         "with two of its routes gone already, a Disconnect has nothing to complain of, got {resp:?}"
     );
-    assert!(!record.exists(), "a route is still recorded after Stop");
+    assert!(!record.path().exists(), "a route is still recorded after Stop");
 
     // The bridge writes its log from a queue, in order: once the Stop's line is there, so is every earlier one.
     let read = loop {

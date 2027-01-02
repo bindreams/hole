@@ -8,16 +8,22 @@
 //! The file is a [`VersionedFile`] of role [`Role::OsRecord`]: it is the only
 //! evidence of what a run left in the routing table, so one this release
 //! cannot read (a newer schema, or corrupt) or whose read fails with an I/O
-//! error is never replaced, removed or acted on, and a connect is refused
-//! over it.
+//! error is not acted on, and a connect is refused over it.
+//!
+//! All of this holds only until the computer restarts, which empties the
+//! route table; then the record is removed unread. Its name says of which
+//! start it is ([`start_named_by`]).
 
+use std::ffi::{OsStr, OsString};
+use std::io;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use util::dir::Dir;
 use util::versioned_file::{
-    Change, DefaultPlacement, Loaded, Obsolete, Role, Schema, StoreError, UpdateOutcome, VersionedFile, VersionedState,
-    WhyUnreadable,
+    Change, DefaultPlacement, Loaded, Obsolete, Role, Schema, StoreError, UnreadableKind, UpdateOutcome, VersionedFile,
+    VersionedState, WhyUnreadable,
 };
 
 use super::split::HALVES;
@@ -66,13 +72,43 @@ pub struct RouteLuids {
     pub uplink: u64,
 }
 
-/// Filename of the persisted state file under `state_dir`. Exported so
-/// external tooling (notably `scripts/network-reset.py`) can reference the
-/// single source of truth.
+/// Names one start of the computer's kernel, with which its route table begins anew: a full boot or a **Restart**. Sleep,
+/// hibernation and a Windows power-on with Fast Startup keep the kernel, the routes and this name. ASCII letters, digits
+/// and hyphens, so that it can stand in a file's name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootId(String);
+
+impl BootId {
+    /// `None` if `id` has any other character, or none.
+    pub fn new(id: &str) -> Option<Self> {
+        let fits = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        fits.then(|| Self(id.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// The record whose writer did not know the start of the computer: a release up to 0.7.2, or a system that does not tell.
+/// `scripts/network-reset.py` and the installed tests know this name and the form of [`name_of`].
 pub const STATE_FILE_NAME: &str = "bridge-routes.json";
 
+const NAME_START: &str = "bridge-routes.";
+const NAME_END: &str = ".json";
+
+/// The name of the record of `boot`.
+fn name_of(boot: &BootId) -> String {
+    format!("{NAME_START}{}{NAME_END}", boot.as_str())
+}
+
+/// The start of the computer that `name` is the record of, or `None` if it is not [`name_of`] one.
+pub fn start_named_by(name: &OsStr) -> Option<BootId> {
+    BootId::new(name.to_str()?.strip_prefix(NAME_START)?.strip_suffix(NAME_END)?)
+}
+
 /// Routes and interfaces the caller installed for the current proxy run.
-/// Persisted to `<state_dir>/bridge-routes.json` while active, cleared on
+/// Persisted in `state_dir` ([`files`]) while active, cleared on
 /// clean shutdown. On next startup, recovery reads this file to clean up
 /// any routes leaked by a previous crashed run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -290,8 +326,91 @@ util::assert_contiguous!(RouteState);
 /// The route record's file. Every read and write of it goes through this type.
 pub type RouteFile = VersionedFile<RouteState>;
 
+/// The record that names no start of the computer.
 pub fn file(state_dir: &Path) -> RouteFile {
     VersionedFile::new(state_dir)
+}
+
+/// The record that a session writes: of the start `boot`, or the one that names none if the system does not tell.
+pub fn own_file(state_dir: &Path, boot: Option<&BootId>) -> RouteFile {
+    match boot {
+        Some(boot) => VersionedFile::named(state_dir, name_of(boot)),
+        None => file(state_dir),
+    }
+}
+
+/// The records that can name a route added since the computer started, which was `boot`. With `boot` unknown, a record
+/// that names a start ([`names_of_starts`]) is not among them: whether its routes are still Hole's cannot be told.
+pub fn files(state_dir: &Path, boot: Option<&BootId>) -> Vec<RouteFile> {
+    let older = boot.map(|_| file(state_dir));
+    [own_file(state_dir, boot)].into_iter().chain(older).collect()
+}
+
+/// The names of the records in `state_dir` that name a start of the computer, each with that start.
+pub fn names_of_starts(state_dir: &Path) -> io::Result<Vec<(OsString, BootId)>> {
+    match Dir::open(state_dir, false, None) {
+        Ok(dir) => names_of_starts_in(&dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+fn names_of_starts_in(dir: &Dir) -> io::Result<Vec<(OsString, BootId)>> {
+    let names = dir.reader()?.names()?;
+    Ok(names
+        .into_iter()
+        .filter_map(|name| start_named_by(&name).map(|start| (name, start)))
+        .collect())
+}
+
+/// Removes, unread, every record that names another start of the computer than `boot`. Answers each name with how that
+/// went.
+pub fn remove_of_other_starts(state_dir: &Path, boot: &BootId) -> io::Result<Vec<(OsString, io::Result<()>)>> {
+    let dir = match Dir::open(state_dir, false, None) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(names_of_starts_in(&dir)?
+        .into_iter()
+        .filter(|(_, start)| start != boot)
+        .map(|(name, _)| {
+            let removed = dir.unlink(&name);
+            (name, removed)
+        })
+        .collect())
+}
+
+/// Renames the record that names no start to `boot`'s name, and returns its new path. It replaces a record there that
+/// cannot be read. `None`, and both stay, if the one there [may yet tell](may_yet_tell) of routes.
+pub fn name_for(state_dir: &Path, boot: &BootId) -> io::Result<Option<PathBuf>> {
+    let own = own_file(state_dir, Some(boot));
+    if may_yet_tell(&own.observe().loaded) {
+        return Ok(None);
+    }
+    Dir::open(state_dir, false, None)?.rename(OsStr::new(STATE_FILE_NAME), OsStr::new(&name_of(boot)))?;
+    Ok(Some(own.path().to_owned()))
+}
+
+/// Whether this release can learn routes from the record, now or from a later read.
+fn may_yet_tell(record: &Loaded<RouteState>) -> bool {
+    match record {
+        Loaded::Current { .. } => true,
+        Loaded::Unreadable { kind, .. } => match kind {
+            UnreadableKind::Directory => true,
+            UnreadableKind::NotAFile => false,
+            UnreadableKind::ForeignFile => false,
+            // Nothing of Hole's takes this second name away: the one that a cut-off store leaves is removed by the
+            // folder's migration, which runs before any sweep.
+            UnreadableKind::SecondName => false,
+            UnreadableKind::File => true,
+            UnreadableKind::Unprobed => true,
+        },
+        Loaded::Absent => false,
+        Loaded::Corrupt { .. } => false,
+        Loaded::Obsolete { .. } => false,
+        Loaded::Newer { .. } => false,
+    }
 }
 
 /// What a caller that acts on route records finds in the file.
@@ -319,26 +438,9 @@ pub fn read(file: &RouteFile) -> Found {
     }
 }
 
-/// The raw load of the route record, for callers that need the [`Loaded`] variant.
+/// The raw load of the record that names no start, for callers that need the [`Loaded`] variant.
 pub fn load(state_dir: &Path) -> Loaded<RouteState> {
     file(state_dir).observe().loaded
-}
-
-/// The record's path, iff the connect gate must refuse to start over it: it
-/// is newer, corrupt, or its read fails. `None` for a readable record and no
-/// record.
-pub fn blocking(state_dir: &Path) -> Option<PathBuf> {
-    match read(&file(state_dir)) {
-        Found::Unreadable { path, cause } => {
-            assert!(
-                RouteState::ROLE.blocks_connect(cause),
-                "the route record is an OS record: every unreadable one blocks a connect ({cause})"
-            );
-            Some(path)
-        }
-        Found::Records(_) => None,
-        Found::Nothing => None,
-    }
 }
 
 /// Writes `state` atomically (same-directory temp file, `sync_all`, rename),

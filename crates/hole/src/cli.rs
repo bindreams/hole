@@ -172,7 +172,7 @@ pub(crate) enum BridgeAction {
         #[arg(long)]
         log_dir: Option<std::path::PathBuf>,
         /// Override the directory where the bridge writes its crash-recovery
-        /// state files (`bridge-routes.json`, `bridge-dns.json`,
+        /// state files (`bridge-routes.<start>.json`, `bridge-dns.json`,
         /// `bridge-plugins.json`). Default: platform-specific user state dir.
         #[arg(long)]
         state_dir: Option<std::path::PathBuf>,

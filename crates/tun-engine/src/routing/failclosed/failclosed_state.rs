@@ -10,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 use util::versioned_file::{Obsolete, Role, Schema, VersionedState};
 
-/// Filename under `state_dir`. Distinct from `bridge-routes.json` because the
+/// Filename under `state_dir`. Distinct from the route record because the
 /// cover lifecycle is independent of the route lifecycle (a cover is active
 /// precisely while routes are down, mid-cutover).
 pub const STATE_FILE_NAME: &str = "bridge-failclosed.json";

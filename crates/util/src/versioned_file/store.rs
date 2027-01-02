@@ -1,5 +1,6 @@
 //! Reading and writing one versioned file.
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
@@ -211,11 +212,12 @@ pub(super) enum Folder {
     Open(Dir),
 }
 
-/// One state file, `S::FILE_NAME` in a directory.
+/// One state file in a directory: `S::FILE_NAME`, or [another name](Self::named).
 ///
 /// Reads through one value warn of a read that fails once, until a read succeeds or fails in another way.
 pub struct VersionedFile<S: VersionedState> {
     pub(super) folder: Folder,
+    pub(super) name: Cow<'static, str>,
     path: PathBuf,
     pub(super) key: generation::Key,
     pub(super) fs: Arc<dyn Fs>,
@@ -229,14 +231,25 @@ impl<S: VersionedState> VersionedFile<S> {
     /// current directory.
     pub fn new(dir: &Path) -> Self {
         const { assert_unversioned_as_valid::<S>() };
+        Self::at(dir, Cow::Borrowed(S::FILE_NAME))
+    }
+
+    /// The file `name` in `dir`, for a state that has one file per something the name tells.
+    pub fn named(dir: &Path, name: String) -> Self {
+        const { assert_unversioned_as_valid::<S>() };
+        Self::at(dir, Cow::Owned(name))
+    }
+
+    fn at(dir: &Path, name: Cow<'static, str>) -> Self {
         let dir = if dir.as_os_str().is_empty() {
             Path::new(".")
         } else {
             dir
         };
-        let path = dir.join(S::FILE_NAME);
+        let path = dir.join(&*name);
         Self {
             folder: Folder::At(dir.to_path_buf()),
+            name,
             key: generation::Key::Path(path.clone()),
             path,
             fs: Arc::new(StdFs),
@@ -254,6 +267,7 @@ impl<S: VersionedState> VersionedFile<S> {
         const { assert_unversioned_as_valid::<S>() };
         Ok(Self {
             folder: Folder::Open(dir.try_clone()?),
+            name: Cow::Borrowed(S::FILE_NAME),
             key: generation::Key::InFolder(FileId::of(dir.file())?, S::FILE_NAME),
             path: PathBuf::from(S::FILE_NAME),
             fs: Arc::new(StdFs),
@@ -283,7 +297,7 @@ impl<S: VersionedState> VersionedFile<S> {
     pub(super) fn move_aside_in(&self, dir: &Dir) -> io::Result<Option<PathBuf>> {
         let mut attempt = 1u64;
         loop {
-            let backup = backup_name(S::FILE_NAME, attempt);
+            let backup = backup_name(&self.name, attempt);
             match self.fs.rename_noreplace(dir, self.file_name(), &backup) {
                 Ok(()) => {
                     self.log_backup("moved a state file aside", &backup);
@@ -304,13 +318,13 @@ impl<S: VersionedState> VersionedFile<S> {
             io::ErrorKind::Unsupported,
             format!(
                 "the filesystem holding {} has no no-replace rename, which it needs",
-                S::FILE_NAME
+                self.name
             ),
         )
     }
 
     pub(super) fn file_name(&self) -> &OsStr {
-        OsStr::new(S::FILE_NAME)
+        OsStr::new(&*self.name)
     }
 
     /// Hard-links the file to the first free backup name; the caller logs it once the write it precedes has
@@ -319,7 +333,7 @@ impl<S: VersionedState> VersionedFile<S> {
     pub(super) fn link_to_free_backup(&self, dir: &Dir) -> io::Result<Option<OsString>> {
         let mut attempt = 1u64;
         loop {
-            let backup = backup_name(S::FILE_NAME, attempt);
+            let backup = backup_name(&self.name, attempt);
             match self.fs.hard_link(dir, self.file_name(), &backup) {
                 Ok(()) => return Ok(Some(backup)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
@@ -335,7 +349,7 @@ impl<S: VersionedState> VersionedFile<S> {
     pub(super) fn take_back_backup(&self, dir: &Dir, backup: &OsStr) {
         if let Err(e) = self.fs.remove_file(dir, backup) {
             tracing::warn!(
-                file = S::FILE_NAME,
+                file = %self.name,
                 backup = %backup.to_string_lossy(),
                 error = &e as &dyn std::error::Error,
                 "a write failed after its backup was made, and the backup could not be removed"
@@ -344,7 +358,7 @@ impl<S: VersionedState> VersionedFile<S> {
     }
 
     pub(super) fn log_backup(&self, what: &str, backup: &OsStr) {
-        tracing::warn!(file = S::FILE_NAME, backup = %backup.to_string_lossy(), "{what}");
+        tracing::warn!(file = %self.name, backup = %backup.to_string_lossy(), "{what}");
     }
 }
 

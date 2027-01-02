@@ -30,7 +30,7 @@ fn the_choice_is_applied_once_in_a_boot() {
 #[skuld::test]
 fn a_record_of_another_boot_is_from_before_this_one() {
     let dir = tempfile::tempdir().unwrap();
-    let another = BootId("00000000-0000-0000-0000-000000000000".to_owned());
+    let another = BootId::new("00000000-0000-0000-0000-000000000000").unwrap();
     write(dir.path(), &crate::test_support::OWN, &another).unwrap();
     let session = ServiceBootSession::in_folder(dir.path());
 

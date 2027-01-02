@@ -535,13 +535,17 @@ class MachineView(Protocol):
         (`tun_engine::routing::split`)."""
         ...
 
-    def route_record_present(self) -> bool:
-        """Whether the installed bridge's record of the routes it installed is there now.
+    def state_files(self) -> list[str]:
+        """The names in the service's state directory (`hole_bridge::cutover::service_state_dir`), none when it is not
+        there. Raises `MachineReadError`."""
+        ...
 
-        The record is `tun_engine::routing::state::STATE_FILE_NAME` in the service's state directory
-        (`hole_bridge::cutover::service_state_dir`). A full tunnel's start writes it, and a stop that confirmed every
-        route gone removes it. Raises `MachineReadError` when its presence cannot be told.
-        """
+    def write_state_file(self, name: str, content: str) -> None:
+        """Put a file into the service's state directory, as an administrator."""
+        ...
+
+    def delete_state_file(self, name: str) -> None:
+        """Delete one from there, as an administrator."""
         ...
 
     def run_curl(self, *args: str) -> subprocess.CompletedProcess[str]:
@@ -1005,7 +1009,7 @@ def remains_problems(machine: MachineView, before: Snapshot, ending: Ending) -> 
     with watching(machine, problems) as watch:
         attempt(problems, what, lambda: ending.carry_out(problems))
         as_before = settle_back(watch, machine, before, problems, what)
-    if attempt(problems, f"the reading of the route record after {what}", machine.route_record_present):
+    if attempt(problems, f"the reading of the route record after {what}", lambda: route_records(machine)):
         problems.append(
             f"the route record is there after {what}: the next start's recovery replays deletes of routes that are gone"
         )
@@ -1014,12 +1018,31 @@ def remains_problems(machine: MachineView, before: Snapshot, ending: Ending) -> 
     return problems
 
 
+# A name of `tun_engine::routing::state`: a record that names a start of the computer, or `ROUTE_RECORD_OF_NO_START`.
+_ROUTE_RECORD = re.compile(r"bridge-routes(\.[A-Za-z0-9-]+)?\.json")
+ROUTE_RECORD_OF_NO_START = "bridge-routes.json"
+
+
+def route_records(machine: MachineView) -> list[str]:
+    """The installed bridge's records of the routes it installed. A full tunnel's start writes one, and a stop that
+    confirmed every route gone removes it. Raises `MachineReadError`."""
+    return sorted(name for name in machine.state_files() if _ROUTE_RECORD.fullmatch(name))
+
+
+def is_one_of_a_start(records: list[str]) -> bool:
+    """Whether `records` is a single one, and it names a start of the computer: the service was told which one this is."""
+    return len(records) == 1 and records != [ROUTE_RECORD_OF_NO_START]
+
+
 def stop_problems(machine: MachineView, before: Snapshot, ending: Ending) -> list[str]:
-    """`remains_problems` for a tunnel that is up: its route record must be there before `ending`."""
+    """`remains_problems` for a tunnel that is up: before `ending` it must have one route record, which names the start of
+    the computer."""
     problems: list[str] = []
-    recorded = attempt(problems, f"the reading of the route record before {ending.what}", machine.route_record_present)
-    if recorded is False:
-        problems.append("no route record while the tunnel is up, so its removal cannot be seen")
+    recorded = attempt(
+        problems, f"the reading of the route record before {ending.what}", lambda: route_records(machine)
+    )
+    if recorded is not None and not is_one_of_a_start(recorded):
+        problems.append(f"the route records while the tunnel is up are {recorded}, not one that names a start")
     return problems + remains_problems(machine, before, ending)
 
 

@@ -10,6 +10,7 @@ use futures_util::FutureExt;
 use tokio::sync::oneshot::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot, Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
+use tun_engine::routing::state::BootId;
 use tun_engine::routing::{Recovery, Routing};
 
 use crate::boot_session::{SharedBootSession, SystemStartup};
@@ -115,7 +116,7 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     P: Proxy + 'static,
     R: Routing + 'static,
     D: Dns + 'static,
-    F: FnOnce(&Path, Option<(u32, u32)>) -> Recovery + Send + 'static,
+    F: FnOnce(&Path, Option<(u32, u32)>, Option<&BootId>) -> Recovery + Send + 'static,
 {
     crate::route_recovery::recover_and_record(proxy, recover).await;
     let boot = Arc::clone(lifecycle.boot_session());
