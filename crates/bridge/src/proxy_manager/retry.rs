@@ -49,7 +49,7 @@ impl Pace {
 pub(super) struct Retry {
     source: SessionSource,
     unsaved: Option<Unsaved>,
-    /// The machine's default routes as last read. `None`: not read since the last try began, or the mode asks for none.
+    /// The machine's default routes as last read. `None`: never read, or the mode asks for none.
     seen: Option<Upstream>,
     published: PublishedRetry,
 }
@@ -88,19 +88,27 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             due: Instant::now() + wait,
         };
         tracing::info!(wait_secs = wait.as_secs(), "the connection will be tried again");
-        let published = match self.retry.take() {
+        let (published, seen) = match self.retry.take() {
             Some(last) => {
                 last.published.set(next);
-                last.published
+                (last.published, last.seen)
             }
-            None => self.connection.publish_retry(next),
+            None => (self.connection.publish_retry(next), None),
         };
         self.retry = Some(Retry {
             source: source.clone(),
             unsaved,
-            seen: found,
+            seen: found.or(seen),
             published,
         });
+    }
+
+    /// A person asks for the connection that is being tried: one that connects is saved, as their own would be.
+    /// `unblocks`: how many Unblocks had been saved when they asked.
+    pub(crate) fn save_later_success(&mut self, unblocks: u64) {
+        if let Some(retry) = &mut self.retry {
+            retry.unsaved = Some(Unsaved { unblocks });
+        }
     }
 
     /// The connection is not tried again, and the next one begins with the first wait.

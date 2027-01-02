@@ -892,6 +892,9 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
                     error!(error = e as &dyn std::error::Error, "proxy start failed");
                 }
             }
+            if matches!(result, Err(ProxyError::Reconnecting)) && !token.is_cancelled() {
+                pm.save_later_success(unblock_snapshot);
+            }
             let connected = match &result {
                 // The session is not of this start, which the user has taken back.
                 Err(ProxyError::AlreadyRunning) if token.is_cancelled() => None,

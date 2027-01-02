@@ -104,7 +104,8 @@ Every look reads the machine's default routes and decides with `net_step`
 - **A change of the settings** is tried at once, unless the command line gave the connection a config of its own.
 - **A connection that was made** resets the wait only if it still runs at the next look, 30 seconds later.
 - **A Disconnect ends the tries**, and so does a startup choice that is applied. A Connect is refused with
-  `StartError::Reconnecting`. An Unblock saves `Off` and lifts the block, and the tries go on.
+  `StartError::Reconnecting`. An Unblock saves `Off` and lifts the block, and the tries go on. A later try that connects is
+  saved as the target if a person's Connect, refused or failed, came after the last Unblock.
 - **During an Exit no try begins.** If the Exit fails, the tries go on.
 
 ### "On system startup" applies once per boot

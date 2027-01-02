@@ -210,6 +210,26 @@ fn a_network_that_cannot_be_read_is_no_missing_one() {
 }
 
 #[skuld::test]
+fn a_network_that_arrives_while_one_look_finds_nothing_out_is_tried_at_once() {
+    one_thread().block_on(async {
+        let (proxy, tries) = Tries::of_a_failing_proxy();
+        let starting = Starting::new("net-unread-then", proxy);
+        *starting.routing.upstream.lock().unwrap() = Some(none());
+        let booted = starting.boot_on_a_paused_clock();
+        booted.failed(&tries, 1).await;
+
+        *booted.routing.upstream.lock().unwrap() = None;
+        booted.failed(&tries, 2).await;
+        set_network(&booted, over_ipv4(7));
+        booted.routing.net_changes.announce(Ok(())).await;
+        booted.failed(&tries, 3).await;
+
+        assert_eq!(tries.waits(1), [5, 0]);
+        booted.stop().await;
+    });
+}
+
+#[skuld::test]
 fn a_subscription_that_fails_is_made_again_at_the_next_look() {
     one_thread().block_on(async {
         let (proxy, tries) = Tries::of_a_failing_proxy();
@@ -417,6 +437,34 @@ fn a_connect_while_reconnecting_changes_nothing() {
         assert_eq!(booted.target(), connected(test_config()));
         booted.stop_from(clock).await;
     });
+}
+
+/// The last of the two commands says whether the connection is wanted, once it is up.
+#[skuld::test]
+fn a_connect_and_an_unblock_while_reconnecting_decide_in_their_order_what_is_saved() {
+    for (is_connect_last, saved) in [(true, connected(test_config())), (false, Target::Off)] {
+        one_thread().block_on(async {
+            let (booted, _tries, clock) = reconnecting("net-connect-unblock").await;
+            let mut client = TestClient::without_socket(booted.router.clone()).await;
+            for connects in [!is_connect_last, is_connect_last] {
+                if connects {
+                    let answer = start_error_body(post_start(&mut client, &test_config(), "A").await).await;
+                    assert_eq!(answer, StartError::Reconnecting);
+                } else {
+                    assert_eq!(consume(post_unblock(&mut client).await).await, 200);
+                }
+            }
+
+            let_starts_work(&booted);
+            clock.advance(Duration::from_secs(5)).await;
+            booted.until(|| booted.state() == ConnectionState::Connected).await;
+            // The try has the proxy until it has saved.
+            drop(booted.manager.lock().await);
+
+            assert_eq!(booted.target(), saved, "connect last: {is_connect_last}");
+            booted.stop_from(clock).await;
+        });
+    }
 }
 
 /// It is no Disconnect.
