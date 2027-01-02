@@ -11,9 +11,10 @@
 use std::io;
 
 use tracing::{info, warn};
-use windows_service::service::Service;
+use windows_service::service::{Service, ServiceAccess};
 
 use super::scm_failure;
+use super::service_access::{let_the_group_start, let_the_group_start_the_service, ACCESS_LIST_RIGHTS};
 use super::service_sid::{apply_service_sid, ensure_own_service_sid, SidRepairOutcome};
 use super::SERVICE_DESCRIPTION;
 use crate::service_scm::call_error::ScmCall;
@@ -22,12 +23,29 @@ use crate::service_start::InstallNotice;
 /// The configuration of a just-created service that `install` cannot do
 /// without, so its failure fails the install: the description, and the service
 /// SID type that lets an uninstall tell the service's process from a stranger
-/// reusing its id (`ProcessHolds::hold_current`). Needs `CHANGE_CONFIG`.
+/// reusing its id (`ProcessHolds::hold_current`). Needs [`CONFIGURE_ACCESS`].
+///
+/// It also lets the `hole` group [start the service](let_the_group_start). A failure of that is a warning, since each
+/// start of the service does it again.
 pub fn configure_new_service(service: &Service) -> io::Result<()> {
     service
         .set_description(SERVICE_DESCRIPTION)
         .map_err(|e| scm_failure(ScmCall::ChangeServiceConfig2, e))?;
-    apply_service_sid(service)
+    apply_service_sid(service)?;
+    log_start_access(&let_the_group_start(service));
+    Ok(())
+}
+
+/// The rights that [`configure_new_service`] needs.
+pub const CONFIGURE_ACCESS: ServiceAccess = ServiceAccess::CHANGE_CONFIG.union(ACCESS_LIST_RIGHTS);
+
+fn log_start_access(set: &io::Result<()>) {
+    if let Err(e) = set {
+        warn!(
+            error = e as &dyn std::error::Error,
+            "could not let the hole group start the service; a member may need an administrator to start it"
+        );
+    }
 }
 
 /// The steps of `install`, in the order [`install_service`] takes them.
@@ -84,13 +102,15 @@ pub struct StartupRepairs {
     /// The service SID type, which only `bridge install` sets: a host updated
     /// in-app never got it.
     pub service_sid: io::Result<SidRepairOutcome>,
+    /// Who may start the service: the members of the `hole` group as they are now.
+    pub start_access: io::Result<()>,
 }
 
 /// The repairs the `--service` bridge makes to its own registration at startup,
 /// each logged here. A failure is a warning and never stops the start: these
-/// gate only the uninstaller's wait, and a bridge that will not start for them
-/// locks the user out. The SCM applies a repaired setting at the service's next
-/// start.
+/// gate only the uninstaller's wait and a start by a member of the group, and a
+/// bridge that will not start for them locks the user out. The SCM applies a
+/// repaired SID type at the service's next start.
 ///
 /// Called first in `run_service`, before anything that can wedge or be stopped.
 pub fn run_startup_repairs() -> StartupRepairs {
@@ -103,7 +123,12 @@ pub fn run_startup_repairs() -> StartupRepairs {
             "could not set the service SID type"
         ),
     }
-    StartupRepairs { service_sid }
+    let start_access = let_the_group_start_the_service();
+    log_start_access(&start_access);
+    StartupRepairs {
+        service_sid,
+        start_access,
+    }
 }
 
 /// The steps the `--service` bridge takes once it reports Running, up to its stop,

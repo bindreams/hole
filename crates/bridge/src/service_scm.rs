@@ -204,6 +204,42 @@ pub fn start_via_notify<A: ScmActor>(a: &mut A) -> std::io::Result<()> {
     }
 }
 
+/// What a wait for RUNNING does about a service that is STOPPED.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnStopped {
+    /// Ask for a start.
+    Start,
+    /// Ask for nothing: the wait is over.
+    Return,
+}
+
+/// Returns once the service is RUNNING. A start or a stop that is under way is waited out first, and only then is a
+/// STOPPED service started, if `on_stopped` says so. Else this returns once it is STOPPED.
+///
+/// A start that fails is an error, one that another caller made excepted: the service is waited for again.
+pub fn run_via_notify<A: ScmActor>(a: &mut A, on_stopped: OnStopped) -> std::io::Result<()> {
+    loop {
+        // The first arm reports the state that the service is in.
+        a.arm(WantState::Stopped, None)?;
+        loop {
+            match a.wait_callback()? {
+                Observed::Running => return Ok(()),
+                Observed::Stopped => break,
+                pending @ Observed::StartPending => a.arm(WantState::Stopped, Some(pending))?,
+                pending @ Observed::StopPending => a.arm(WantState::Stopped, Some(pending))?,
+            }
+        }
+        match on_stopped {
+            OnStopped::Return => return Ok(()),
+            OnStopped::Start => {}
+        }
+        match start_via_notify(a) {
+            Err(e) if call_error::is_already_running(&e) => {}
+            ended => return ended,
+        }
+    }
+}
+
 #[cfg(target_os = "windows")]
 mod system {
     //! Real `windows`-crate SCM impl. Raw FFI is sanctioned here (the isolation
@@ -218,7 +254,8 @@ mod system {
 
     use windows::core::HSTRING;
     use windows::Win32::Foundation::{
-        ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE, ERROR_SERVICE_NOTIFY_CLIENT_LAGGING,
+        ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_MARKED_FOR_DELETE,
+        ERROR_SERVICE_NOTIFY_CLIENT_LAGGING,
     };
     use windows::Win32::System::Services::{
         NotifyServiceStatusChangeW, StartServiceW, SERVICE_NOTIFY, SERVICE_NOTIFY_2W, SERVICE_NOTIFY_RUNNING,
@@ -234,6 +271,7 @@ mod system {
 
     // `call_error` classifies the control answers by number so its tests run on
     // any host; the numbers must be the Win32 ones.
+    const _: () = assert!(ERROR_SERVICE_ALREADY_RUNNING.0 == call_error::ERROR_SERVICE_ALREADY_RUNNING);
     const _: () = assert!(ERROR_SERVICE_DOES_NOT_EXIST.0 == call_error::ERROR_SERVICE_DOES_NOT_EXIST);
     const _: () = assert!(ERROR_SERVICE_MARKED_FOR_DELETE.0 == call_error::ERROR_SERVICE_MARKED_FOR_DELETE);
 
@@ -448,7 +486,7 @@ mod system {
         arming: Arming<NotifyRecord>,
         /// The state most recently awaited (for the debug trace).
         awaiting: WantState,
-        /// Whether `start()` has been issued. Gates the two-phase arm: the STOPPED
+        /// Whether `start()` has succeeded. Gates the two-phase arm: the STOPPED
         /// notify bit is added only after start (see [`super::states_to_arm`]).
         started: bool,
         hooks: H,
@@ -458,6 +496,11 @@ mod system {
         /// Open the SCM + service handles with start access.
         pub fn open(service_name: &str) -> io::Result<Self> {
             Self::open_with(service_name, NoHooks)
+        }
+
+        /// As [`open`](Self::open), with the right to wait for the service and not to start it. Every account has it.
+        pub fn open_to_wait(service_name: &str) -> io::Result<Self> {
+            Self::open_with_access(service_name, SERVICE_QUERY_STATUS, NoHooks)
         }
     }
 
@@ -572,9 +615,9 @@ mod system {
                 }
                 .into_io()
             });
-            // Mark started even if StartServiceW errored: the two-phase arm keys on
-            // "start was attempted", and the caller propagates the error anyway.
-            self.started = true;
+            // Not after a start that failed: the service may be STOPPED still, and the arm before the next one would
+            // report that.
+            self.started |= r.is_ok();
             r
         }
 

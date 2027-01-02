@@ -8,11 +8,17 @@ struct FakeScm<'a> {
     log: &'a RefCell<Vec<&'static str>>,
     /// `Observed`s the next `wait_callback` calls return, front to back.
     waits: std::collections::VecDeque<Observed>,
+    /// The Win32 codes the next `start` calls fail with, front to back. Those after them succeed.
+    refused_starts: std::collections::VecDeque<u32>,
 }
 
 impl<'a> FakeScm<'a> {
     fn new(log: &'a RefCell<Vec<&'static str>>, waits: std::collections::VecDeque<Observed>) -> Self {
-        Self { log, waits }
+        Self {
+            log,
+            waits,
+            refused_starts: Default::default(),
+        }
     }
 
     /// A scripted actor with no call log, for the terminal-state assertions.
@@ -31,7 +37,14 @@ impl ScmActor for FakeScm<'_> {
     }
     fn start(&mut self) -> std::io::Result<()> {
         self.log.borrow_mut().push("start");
-        Ok(())
+        match self.refused_starts.pop_front() {
+            None => Ok(()),
+            Some(code) => Err(call_error::ScmCallError {
+                call: call_error::ScmCall::StartService,
+                code,
+            }
+            .into_io()),
+        }
     }
     fn wait_callback(&mut self) -> std::io::Result<Observed> {
         self.log.borrow_mut().push("wait");
@@ -245,4 +258,115 @@ fn start_via_notify_rearms_on_pending_not_errs() {
     let mut fake = FakeScm::scripted(vec![Observed::StartPending, Observed::StopPending, Observed::Running]);
     assert!(start_via_notify(&mut fake).is_ok());
     assert_eq!(fake.arm_count(), 3); // initial + 2 re-arms
+}
+
+// The wait for a service that may already be on its way ===============================================================
+
+/// Runs [`run_via_notify`] over these states and refusals of a start. Returns how it ended and the steps it took, once
+/// each stated answer was used.
+fn run_over(
+    on_stopped: OnStopped,
+    waits: Vec<Observed>,
+    refused_starts: Vec<u32>,
+) -> (std::io::Result<()>, Vec<&'static str>) {
+    let log = RefCell::new(Vec::new());
+    let mut actor = FakeScm::new(&log, waits.into());
+    actor.refused_starts = refused_starts.into();
+    let ended = run_via_notify(&mut actor, on_stopped);
+    assert!(actor.waits.is_empty(), "states it did not wait for: {:?}", actor.waits);
+    assert!(actor.refused_starts.is_empty(), "starts it did not ask for");
+    (ended, log.into_inner())
+}
+
+#[skuld::test]
+fn a_wait_for_running_asks_for_no_start() {
+    use Observed::*;
+    for on_stopped in [OnStopped::Start, OnStopped::Return] {
+        let (ended, steps) = run_over(on_stopped, vec![StartPending, Running], vec![]);
+
+        ended.unwrap();
+        assert_eq!(
+            steps,
+            [
+                "arm_stopped",
+                "wait",
+                "got_start_pending",
+                "arm_stopped_except_start_pending",
+                "wait",
+                "got_running",
+            ]
+        );
+    }
+}
+
+/// Whoever waits looks at the service again then.
+#[skuld::test]
+fn a_wait_without_a_start_is_over_when_the_start_under_way_fails() {
+    use Observed::*;
+    let (ended, steps) = run_over(OnStopped::Return, vec![StartPending, Stopped], vec![]);
+
+    ended.unwrap();
+    assert!(!steps.contains(&"start"), "{steps:?}");
+}
+
+#[skuld::test]
+fn a_start_of_a_service_that_stops_comes_after_the_stop() {
+    use Observed::*;
+    let (ended, steps) = run_over(
+        OnStopped::Start,
+        vec![StopPending, Stopped, StartPending, Running],
+        vec![],
+    );
+
+    ended.unwrap();
+    assert_eq!(
+        steps,
+        [
+            "arm_stopped",
+            "wait",
+            "got_stop_pending",
+            "arm_stopped_except_stop_pending",
+            "wait",
+            "got_stopped",
+            "arm_running",
+            "start",
+            "wait",
+            "got_start_pending",
+            "arm_running_except_start_pending",
+            "wait",
+            "got_running",
+        ]
+    );
+}
+
+/// Another start came first. What became of it is waited for, and a service that it left stopped is started.
+#[skuld::test]
+fn a_start_that_comes_second_waits_for_the_first() {
+    use Observed::*;
+    let second = vec![call_error::ERROR_SERVICE_ALREADY_RUNNING];
+
+    let (ended, steps) = run_over(OnStopped::Start, vec![Stopped, StartPending, Running], second.clone());
+    ended.unwrap();
+    assert_eq!(steps.iter().filter(|step| **step == "start").count(), 1, "{steps:?}");
+
+    let (ended, steps) = run_over(OnStopped::Start, vec![Stopped, StartPending, Stopped, Running], second);
+    ended.unwrap();
+    assert_eq!(steps.iter().filter(|step| **step == "start").count(), 2, "{steps:?}");
+}
+
+#[skuld::test]
+fn a_refused_start_is_its_error() {
+    let refused = call_error::ERROR_ACCESS_DENIED;
+
+    let (ended, _) = run_over(OnStopped::Start, vec![Observed::Stopped], vec![refused]);
+
+    assert_eq!(call_error::scm_call_error(&ended.unwrap_err()).unwrap().code, refused);
+}
+
+#[skuld::test]
+fn a_start_that_ends_in_a_stop_is_an_error() {
+    use Observed::*;
+    let (ended, _) = run_over(OnStopped::Start, vec![Stopped, StartPending, Stopped], vec![]);
+
+    ended.unwrap_err();
 }

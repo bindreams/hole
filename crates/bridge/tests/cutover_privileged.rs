@@ -70,6 +70,9 @@ mod recording;
 #[path = "cutover_privileged/restart_probes.rs"]
 mod restart_probes;
 #[cfg(target_os = "windows")]
+#[path = "cutover_privileged/service_access_proofs.rs"]
+mod service_access_proofs;
+#[cfg(target_os = "windows")]
 #[path = "cutover_privileged/sid_probes.rs"]
 mod sid_probes;
 #[cfg(target_os = "windows")]
@@ -306,7 +309,7 @@ impl ProvisionedService {
                     | ServiceAccess::STOP
                     | ServiceAccess::QUERY_STATUS
                     | ServiceAccess::DELETE
-                    | ServiceAccess::CHANGE_CONFIG,
+                    | hole_bridge::platform::os::registration::CONFIGURE_ACCESS,
             )
             .expect("create the throwaway HoleBridge service");
         if with_sid {

@@ -39,7 +39,7 @@ use windows::core::PWSTR;
 use windows::Win32::Foundation::{LocalFree, GENERIC_EXECUTE, GENERIC_READ, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{
     GetSecurityInfo, SetEntriesInAclW, SetSecurityInfo, EXPLICIT_ACCESS_W, GRANT_ACCESS, SE_KERNEL_OBJECT,
-    TRUSTEE_IS_ALIAS, TRUSTEE_IS_SID, TRUSTEE_W,
+    SE_OBJECT_TYPE, TRUSTEE_IS_ALIAS, TRUSTEE_IS_SID, TRUSTEE_W,
 };
 use windows::Win32::Security::{
     CreateWellKnownSid, SetTokenInformation, TokenDefaultDacl, WinBuiltinAdministratorsSid, WinBuiltinUsersSid, ACL,
@@ -140,7 +140,7 @@ impl WellKnownGroup {
 }
 
 /// Memory `LocalAlloc`ed by the OS, freed on drop.
-struct LocalMemory(HLOCAL);
+pub(super) struct LocalMemory(pub(super) HLOCAL);
 
 impl Drop for LocalMemory {
     fn drop(&mut self) {
@@ -163,13 +163,25 @@ fn widened(old: *const ACL, entry: &EXPLICIT_ACCESS_W) -> io::Result<(LocalMemor
 fn apply_to_process(entry: &EXPLICIT_ACCESS_W) -> io::Result<()> {
     // SAFETY: plain FFI call; the pseudo-handle needs no close.
     let process = unsafe { GetCurrentProcess() };
+    change_dacl(process, SE_KERNEL_OBJECT, |old| widened(old, entry).map(Some)).map(|_written| ())
+}
+
+/// Replaces the DACL of `object` with the one that `change` makes of it, which the `T` beside it keeps alive. Returns
+/// whether it did: nothing is written for `None`, nor over a null DACL, which grants everyone everything already.
+/// `object` needs `READ_CONTROL` and `WRITE_DAC`.
+pub(super) fn change_dacl<T>(
+    object: HANDLE,
+    kind: SE_OBJECT_TYPE,
+    change: impl FnOnce(*const ACL) -> io::Result<Option<(T, *const ACL)>>,
+) -> io::Result<bool> {
     let mut old: *mut ACL = std::ptr::null_mut();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
-    // SAFETY: `process` is this process, which grants itself `READ_CONTROL`; `old` points into `descriptor`.
+    // SAFETY: the out-pointers are live locals, and a handle that is not live is an error; `old` points into
+    // `descriptor`.
     unsafe {
         GetSecurityInfo(
-            process,
-            SE_KERNEL_OBJECT,
+            object,
+            kind,
             DACL_SECURITY_INFORMATION,
             None,
             None,
@@ -182,23 +194,16 @@ fn apply_to_process(entry: &EXPLICIT_ACCESS_W) -> io::Result<()> {
     .map_err(|e| ScmCall::GetSecurityInfo.failed_with_windows(&e).into_io_unlogged())?;
     let _descriptor = LocalMemory(HLOCAL(descriptor.0));
     if old.is_null() {
-        return Ok(());
+        return Ok(false);
     }
-    let (_owner, new) = widened(old, entry)?;
-    // SAFETY: `process` is this process, which grants itself `WRITE_DAC`; `new` is a valid ACL.
-    unsafe {
-        SetSecurityInfo(
-            process,
-            SE_KERNEL_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            None,
-            None,
-            Some(new),
-            None,
-        )
-    }
-    .ok()
-    .map_err(|e| ScmCall::SetSecurityInfo.failed_with_windows(&e).into_io_unlogged())
+    let Some((_owner, new)) = change(old)? else {
+        return Ok(false);
+    };
+    // SAFETY: as above; `new` is a valid ACL that `_owner` keeps alive.
+    unsafe { SetSecurityInfo(object, kind, DACL_SECURITY_INFORMATION, None, None, Some(new), None) }
+        .ok()
+        .map_err(|e| ScmCall::SetSecurityInfo.failed_with_windows(&e).into_io_unlogged())?;
+    Ok(true)
 }
 
 /// Merges `entry` into the default DACL of this process's token.

@@ -60,6 +60,9 @@ pub mod process_access;
 mod process_exit;
 #[path = "windows/registration.rs"]
 pub mod registration;
+#[path = "windows/service_access.rs"]
+mod service_access;
+pub use service_access::let_the_group_start_the_service;
 #[path = "windows/service_processes.rs"]
 mod service_processes;
 pub use service_processes::scan_service_processes;
@@ -336,6 +339,9 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         let status =
             status_folder.map(|folder| server.publish_status(&state_folder, StatusWriter::of_the_service(folder)));
         // Socket is bound: sweep the marker, then report Running (see sweep_marker_then_ready).
+        //
+        // Running says that the socket's access list is final: the bind above has set it. Whoever is refused by a bridge
+        // that the SCM calls RUNNING is not admitted, and a client relies on that.
         sweep_marker_then_ready(&log_dir, || {
             status_handle_ready.set_service_status(&ServiceStatus {
                 service_type: ServiceType::OWN_PROCESS,
@@ -759,7 +765,7 @@ impl registration::NewServiceSteps for NewService<'_> {
 
     fn create(&mut self) -> std::io::Result<Self::Service> {
         self.manager
-            .create_service(self.info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)
+            .create_service(self.info, registration::CONFIGURE_ACCESS | FAILURE_ACTIONS_ACCESS)
             .map_err(|e| scm_failure(ScmCall::CreateService, e))
     }
 

@@ -694,6 +694,11 @@ fn hold_registration(own: &ServiceFolders, waits: &dyn Fn()) -> std::io::Result<
     lock_registration(own, &mut log, waits)
 }
 
+/// launchd starts the bridge for whoever connects to its socket, so the socket's own permissions say who may.
+pub fn let_the_group_start_the_service() -> std::io::Result<()> {
+    Ok(())
+}
+
 /// launchd has no start type to disable: there is nothing to repair.
 pub fn repair_interrupted_change() -> std::io::Result<crate::service_start::RepairStep> {
     Ok(crate::service_start::RepairStep::Nothing)

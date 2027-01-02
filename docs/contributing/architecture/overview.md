@@ -23,6 +23,12 @@ each start of the bridge compares the plist with the one it would install, and w
 Mac restarts, the updated bridge runs in the job launchd has. Where that job is from a release without the socket, the
 bridge binds the socket itself and launchd starts it again however it ends.
 
+On Windows the service's access list lets the `hole` group and each of its members start the service, and not stop it
+({src}`crates/bridge/src/platform/windows/service_access.rs`). Each member has an entry because a person who was added to
+the group since they signed in does not carry it in their token. The entries are brought up to date when the service is
+installed, each time it starts, and by `hole bridge grant-access`. An entry that allows an account the start and nothing else
+is taken to be one of these: it goes if the account is not in the group, even if an administrator made it.
+
 The two modes talk HTTP/1.1 with JSON bodies over an AF_UNIX socket on both platforms. The listener is
 {src}`crates/bridge/src/socket.rs` (`tokio::net::UnixListener` on macOS, `socket2` on Windows), the server is axum in
 {src}`crates/bridge/src/ipc.rs`, and the wire contract is {src}`crates/common/api/openapi.yaml`. Types shared by both

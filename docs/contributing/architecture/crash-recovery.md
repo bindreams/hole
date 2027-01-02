@@ -35,7 +35,8 @@ new update. On the foreground bridge and on macOS their order is:
 The Windows service path differs. Right after the bind and the
 liveness lock it sweeps the stale update marker and reports Running, before any other step. Its remaining steps
 (`registration::run_startup_steps`) then run in this order: the startup repairs (`registration::run_startup_repairs`),
-DNS recovery, the crash-marker sweep, the sweep of `hole.exe.old-*` leftovers from a cutover, the start of the ETW
+which set the service's SID type and let the members of the `hole` group [start the
+service](overview.md#two-modes-one-binary), DNS recovery, the crash-marker sweep, the sweep of `hole.exe.old-*` leftovers from a cutover, the start of the ETW
 consumer, the plugin reap, and `boot::recover_then_reconcile`.
 
 ### The connect at system startup

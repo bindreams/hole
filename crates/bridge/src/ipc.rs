@@ -1338,8 +1338,19 @@ async fn refresh_access<P: Proxy, R: Routing + 'static>(state: Arc<IpcState<P, R
     let list_set = {
         let _one_at_a_time = state.access_refresh.lock().await;
         let path = state.socket_path.clone();
-        // Blocking OS calls: the group's members, the list.
-        let set = tokio::task::spawn_blocking(move || apply_socket_permissions(&path));
+        let is_the_service = state.service_folder.is_some();
+        // Blocking OS calls: the group's members, the lists.
+        let set = tokio::task::spawn_blocking(move || {
+            if is_the_service {
+                if let Err(e) = crate::platform::os::let_the_group_start_the_service() {
+                    warn!(
+                        error = &e as &dyn std::error::Error,
+                        "could not let the hole group start the service"
+                    );
+                }
+            }
+            apply_socket_permissions(&path)
+        });
         set.await.map_err(std::io::Error::from).flatten()
     };
     // Logged here, since the client may be gone.
@@ -1972,49 +1983,82 @@ fn with_sddl_dacl(
 /// them cannot be set, the group's own entry is set alone ([`set_access_list`]) and the error is returned.
 #[cfg(target_os = "windows")]
 fn apply_socket_permissions(path: &Path) -> std::io::Result<()> {
-    let Some(group_sid) = crate::group::group_sid()? else {
+    let Some(accounts) = GroupAccounts::read()? else {
         warn!("'hole' group not found, IPC restricted to admin-only");
         return set_dacl_from_sddl(path, SDDL_BASE, false);
     };
-    let (member_sids, unread) = match crate::group::member_sids() {
-        Ok(sids) => (sids, None),
-        Err(e) => (Vec::new(), Some(e)),
-    };
-    set_access_list(path, &group_sid, &member_sids)?;
+    set_access_list(path, &accounts.group_sid, &accounts.member_sids)?;
     info!(
-        group = %group_sid,
-        members = ?member_sids,
+        group = %accounts.group_sid,
+        members = ?accounts.member_sids,
         "IPC restricted to SYSTEM + Administrators + the hole group and its members"
     );
-    unread.map_or(Ok(()), Err)
+    accounts.members_unread.map_or(Ok(()), Err)
 }
 
-/// Sets the access list of the socket at `path` for a group with these members ([`build_sddl`]).
+/// The `hole` group and its members as the account database holds them now, as SIDs.
+#[cfg(target_os = "windows")]
+pub(crate) struct GroupAccounts {
+    pub(crate) group_sid: String,
+    pub(crate) member_sids: Vec<String>,
+    /// Why the members could not be read. `member_sids` is empty then.
+    pub(crate) members_unread: Option<std::io::Error>,
+}
+
+#[cfg(target_os = "windows")]
+impl GroupAccounts {
+    /// `None` without a `hole` group. A group that cannot be looked up is an error.
+    pub(crate) fn read() -> std::io::Result<Option<Self>> {
+        let Some(group_sid) = crate::group::group_sid()? else {
+            return Ok(None);
+        };
+        let (member_sids, members_unread) = match crate::group::member_sids() {
+            Ok(sids) => (sids, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        Ok(Some(Self {
+            group_sid,
+            member_sids,
+            members_unread,
+        }))
+    }
+}
+
+/// Sets the access list of the socket at `path` for a group with these members ([`build_sddl`]), or for the group alone
+/// if the list with them cannot be set ([`with_members_or_group_alone`]).
+#[cfg(target_os = "windows")]
+pub(crate) fn set_access_list(path: &Path, group_sid: &str, member_sids: &[String]) -> std::io::Result<()> {
+    with_members_or_group_alone(member_sids, |members| {
+        set_dacl_from_sddl(path, &build_sddl(group_sid, members), false)
+    })
+}
+
+/// Has `set` set an access list for the group with these members.
 ///
-/// If that list cannot be set, the group's own entry is set without the members, and the error says so. An access list
+/// If that list cannot be set, `set` is called again without the members, and the error says so. An access list
 /// holds 64 KB, about 1800 members, and a group with more must not lose the entry that admits the members whose
 /// tokens carry it.
 #[cfg(target_os = "windows")]
-pub(crate) fn set_access_list(path: &Path, group_sid: &str, member_sids: &[String]) -> std::io::Result<()> {
-    let Err(with_members) = set_dacl_from_sddl(path, &build_sddl(group_sid, member_sids), false) else {
-        return Ok(());
+pub(crate) fn with_members_or_group_alone<T>(
+    member_sids: &[String],
+    set: impl Fn(&[String]) -> std::io::Result<T>,
+) -> std::io::Result<T> {
+    let with_members = match set(member_sids) {
+        Ok(done) => return Ok(done),
+        Err(e) if member_sids.is_empty() => return Err(e),
+        Err(e) => e,
     };
-    if member_sids.is_empty() {
-        return Err(with_members);
-    }
     let members = member_sids.len();
-    Err(std::io::Error::other(
-        match set_dacl_from_sddl(path, &build_sddl(group_sid, &[]), false) {
-            Ok(()) => format!(
-                "the access list could not be set with the group's {members} members ({with_members}); the group \
-                 alone is admitted, so a member who has not signed in since joining is refused"
-            ),
-            Err(group_alone) => format!(
-                "the access list could not be set with the group's {members} members ({with_members}), nor for the \
-                 group alone ({group_alone})"
-            ),
-        },
-    ))
+    Err(std::io::Error::other(match set(&[]) {
+        Ok(_) => format!(
+            "the access list could not be set with the group's {members} members ({with_members}); the group \
+             alone is admitted, so a member who has not signed in since joining is refused"
+        ),
+        Err(group_alone) => format!(
+            "the access list could not be set with the group's {members} members ({with_members}), nor for the \
+             group alone ({group_alone})"
+        ),
+    }))
 }
 
 /// Set up IPC access control so that the current interactive user can
@@ -2051,20 +2095,31 @@ pub(crate) fn is_valid_sid_string(s: &str) -> bool {
     s.starts_with("S-") && s.len() > 3 && s[2..].bytes().all(|b| b.is_ascii_digit() || b == b'-')
 }
 
-/// The socket's access list as SDDL: SYSTEM and Administrators ([`SDDL_BASE`]), then full control for the group and
-/// for each of its members, in the order given. A string that is not a SID is left out and reported without its
-/// text, so nothing passed here can add an entry of its own.
+/// The socket's access list as SDDL: SYSTEM and Administrators ([`SDDL_BASE`]), then full control for each of the
+/// [`admitted_sids`].
 #[cfg(target_os = "windows")]
 pub(crate) fn build_sddl(group_sid: &str, member_sids: &[String]) -> String {
     let mut sddl = SDDL_BASE.to_owned();
+    for sid in admitted_sids(group_sid, member_sids) {
+        sddl.push_str(&format!("(A;;GA;;;{sid})"));
+    }
+    sddl
+}
+
+/// The accounts that the access lists of the socket and of the service name for the group: the group and each of its
+/// members, in the order given. A string that is not a SID is left out and reported without its text, so nothing passed
+/// here can add an entry of its own.
+#[cfg(target_os = "windows")]
+pub(crate) fn admitted_sids<'a>(group_sid: &'a str, member_sids: &'a [String]) -> Vec<&'a str> {
+    let mut sids = Vec::new();
     for sid in std::iter::once(group_sid).chain(member_sids.iter().map(String::as_str)) {
         if is_valid_sid_string(sid) {
-            sddl.push_str(&format!("(A;;GA;;;{sid})"));
+            sids.push(sid);
         } else {
             warn!("ignoring malformed SID string in DACL");
         }
     }
-    sddl
+    sids
 }
 
 /// Set socket file ownership to root:hole and mode 0660 on macOS.

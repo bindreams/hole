@@ -8,7 +8,7 @@ use windows::core::{HSTRING, PWSTR};
 use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
-    GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
+    GetNamedSecurityInfoW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
 };
 use windows::Win32::Security::{SetKernelObjectSecurity, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
 
@@ -80,6 +80,28 @@ pub(crate) fn set_object_dacl(object: &impl AsRawHandle, sddl: &str) {
         let _ = LocalFree(Some(HLOCAL(psd.0)));
     }
     set.expect("SetKernelObjectSecurity failed");
+}
+
+/// The DACL of `object`, a handle with `READ_CONTROL`, as [`dacl_sddl`] gives a file's.
+pub(crate) fn object_dacl_sddl(object: &impl AsRawHandle) -> String {
+    let mut psd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `object` is a live handle; `psd` is an out-param Windows fills with a LocalAlloc'd descriptor that
+    // `descriptor_sddl` frees. The None out-params are documented as optional.
+    unsafe {
+        GetSecurityInfo(
+            HANDLE(object.as_raw_handle()),
+            SE_KERNEL_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            None,
+            Some(&mut psd),
+        )
+        .ok()
+        .expect("GetSecurityInfo failed");
+        descriptor_sddl(psd)
+    }
 }
 
 /// One entry of an access list in SDDL: `(type;flags;rights;;;trustee)`.

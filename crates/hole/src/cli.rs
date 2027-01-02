@@ -1417,6 +1417,10 @@ fn handle_grant_access(
         cli_log!(error, "failed to prepare IPC access: {e}");
         return 1;
     }
+    // Here too, since no bridge may be running to do it. The request below is sent either way.
+    if let Err(e) = hole_bridge::platform::os::let_the_group_start_the_service() {
+        cli_log!(error, "could not let the hole group start the service: {e}");
+    }
 
     grant_access_at(
         &hole_common::protocol::default_bridge_socket_path(),

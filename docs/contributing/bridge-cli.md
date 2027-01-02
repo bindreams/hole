@@ -16,7 +16,7 @@ command below; the definitions are in {src}`crates/hole/src/cli.rs`.
 | `hole bridge uninstall`                                      | Stops and removes the service.                                                                                                                                                   |
 | `hole bridge status`                                         | Prints whether the bridge is installed and running.                                                                                                                              |
 | `hole bridge log [path \| watch [--tail N]]`                 | With no argument, prints the bridge log; `path` prints where it is; `watch` streams it, after `N` lines.                                                                         |
-| `hole bridge grant-access`                                   | Creates the `hole` group and adds the current user to it, then asks a running bridge to read the group again. Needs elevation.                                                   |
+| `hole bridge grant-access`                                   | Creates the `hole` group and adds the current user to it, lets the group start the service (Windows), then asks a running bridge to read the group again. Needs elevation.       |
 | `hole bridge ipc-send (--base64 B64 \| --request-file PATH)` | Sends one IPC request to the installed bridge. Needs elevation.                                                                                                                  |
 
 Options of `bridge run`:
