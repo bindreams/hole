@@ -31,6 +31,9 @@ pub(super) const ACCESS_LIST_RIGHTS: ServiceAccess = ServiceAccess::READ_CONTROL
 /// Lets the members of the `hole` group start the service, as the account database holds them now. Leaves every other
 /// entry as it is. Without a service there is nothing to do.
 ///
+/// If the members cannot be read, those who have an entry keep it, the group's own is made sure of, and the error is
+/// returned.
+///
 /// Every caller runs it after the change of the group that it is for.
 pub fn let_the_group_start_the_service() -> io::Result<()> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
@@ -51,10 +54,15 @@ pub(super) fn let_the_group_start(service: &Service) -> io::Result<()> {
     let mut accounts = GroupAccounts::read()?;
     loop {
         let written = match &accounts {
+            // A member who has not signed in since joining can start the service by their own entry alone.
+            Some(group) if group.members_unread.is_some() => {
+                set_starters(object, SE_SERVICE, Starters::AtLeast(&group.group_sid))?
+            }
             Some(group) => with_members_or_group_alone(&group.member_sids, |members| {
-                set_starters(object, SE_SERVICE, &admitted_sids(&group.group_sid, members))
+                let admitted = admitted_sids(&group.group_sid, members);
+                set_starters(object, SE_SERVICE, Starters::Exactly(&admitted))
             })?,
-            None => set_starters(object, SE_SERVICE, &[])?,
+            None => set_starters(object, SE_SERVICE, Starters::Exactly(&[]))?,
         };
         if !written {
             break;
@@ -70,27 +78,48 @@ pub(super) fn let_the_group_start(service: &Service) -> io::Result<()> {
     accounts.and_then(|group| group.members_unread).map_or(Ok(()), Err)
 }
 
+/// Who is to have an entry that allows the start alone.
+#[derive(Debug, Clone, Copy)]
+enum Starters<'a> {
+    /// These, and no other account.
+    Exactly(&'a [&'a str]),
+    /// This one. The entries of others stay as they are.
+    AtLeast(&'a str),
+}
+
 fn names(accounts: &Option<GroupAccounts>) -> Option<(&str, &[String])> {
     accounts
         .as_ref()
         .map(|group| (group.group_sid.as_str(), group.member_sids.as_slice()))
 }
 
-/// Gives each of `starters`, and no other account, an entry in the access list of `object` that allows the start alone.
-/// Returns whether it wrote the list, which it does only to change it.
-fn set_starters(object: HANDLE, kind: SE_OBJECT_TYPE, starters: &[&str]) -> io::Result<bool> {
+/// Gives the `starters` their entries in the access list of `object`. Returns whether it wrote the list, which it does only
+/// to change it.
+fn set_starters(object: HANDLE, kind: SE_OBJECT_TYPE, starters: Starters<'_>) -> io::Result<bool> {
     change_dacl(object, kind, |old| {
         // SAFETY: `change_dacl` hands over a valid list that outlives this closure.
         let entries = unsafe { entries(old) }?;
-        let mut wanted = starters.to_vec();
-        wanted.sort_unstable();
-        wanted.dedup();
         let mut present: Vec<&str> = entries.iter().filter_map(|entry| entry.starter.as_deref()).collect();
-        present.sort_unstable();
-        if present == wanted {
-            return Ok(None);
-        }
-        let list = List::of(&entries, starters)?;
+        let wanted = match starters {
+            Starters::Exactly(starters) => {
+                let mut sorted = starters.to_vec();
+                sorted.sort_unstable();
+                sorted.dedup();
+                present.sort_unstable();
+                if present == sorted {
+                    return Ok(None);
+                }
+                starters.to_vec()
+            }
+            Starters::AtLeast(starter) => {
+                if present.contains(&starter) {
+                    return Ok(None);
+                }
+                present.push(starter);
+                present
+            }
+        };
+        let list = List::of(&entries, &wanted)?;
         let pointer = list.0.as_ptr().cast();
         Ok(Some((list, pointer)))
     })

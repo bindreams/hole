@@ -7,7 +7,7 @@ use windows::Win32::Security::{
 };
 
 use super::super::token::open_own_token;
-use super::set_starters;
+use super::{set_starters, Starters};
 use crate::test_support::dacl::{object_dacl_sddl, printed_sddl, set_object_dacl};
 
 const GROUP: &str = "S-1-5-21-1234567890-1234567890-1234567890-1093";
@@ -42,6 +42,10 @@ fn object_with(before: &str) -> OwnedHandle {
 
 /// Whether the list `before` was written over for these accounts, and what it is afterwards.
 fn after(before: &str, starters: &[&str]) -> (bool, String) {
+    after_setting(before, Starters::Exactly(starters))
+}
+
+fn after_setting(before: &str, starters: Starters<'_>) -> (bool, String) {
     let object = object_with(before);
     let written = set_starters(HANDLE(object.as_raw_handle()), SE_KERNEL_OBJECT, starters).unwrap();
     (written, object_dacl_sddl(&object))
@@ -87,6 +91,25 @@ fn a_former_member_loses_it() {
     assert_eq!(after(&before, &[]), (true, printed_sddl(OF_A_NEW_SERVICE)));
 }
 
+/// The accounts of the members cannot be read, and the group can.
+#[skuld::test]
+fn members_who_are_not_known_keep_the_right_that_they_have() {
+    let members = format!("{OF_A_NEW_SERVICE}{}{}", start(MEMBER), start(OTHER_MEMBER));
+    let with_the_group = format!("{members}{}", start(GROUP));
+
+    for (before, written, expected) in [
+        (OF_A_NEW_SERVICE, true, &format!("{OF_A_NEW_SERVICE}{}", start(GROUP))),
+        (&members, true, &with_the_group),
+        (&with_the_group, false, &with_the_group),
+    ] {
+        assert_eq!(
+            after_setting(before, Starters::AtLeast(GROUP)),
+            (written, printed_sddl(expected)),
+            "{before}"
+        );
+    }
+}
+
 /// What an administrator wrote: another right for a member, more rights than the start for a stranger, a denial, and a
 /// start right with a condition on it.
 #[skuld::test]
@@ -123,7 +146,12 @@ fn more_accounts_than_a_list_holds_are_an_error_that_writes_nothing() {
     let many: Vec<&str> = many.iter().map(String::as_str).collect();
     let object = object_with(OF_A_NEW_SERVICE);
 
-    set_starters(HANDLE(object.as_raw_handle()), SE_KERNEL_OBJECT, &many).unwrap_err();
+    set_starters(
+        HANDLE(object.as_raw_handle()),
+        SE_KERNEL_OBJECT,
+        Starters::Exactly(&many),
+    )
+    .unwrap_err();
 
     assert_eq!(object_dacl_sddl(&object), printed_sddl(OF_A_NEW_SERVICE));
 }
