@@ -2,9 +2,10 @@
 //!
 //! Two filter sets, each installed in one FWPM transaction under a persistent provider and sublayer. The standing cover
 //! (`build_lockdown_spec`) has permits for loopback (by address range on all four ALE layers, plus the `IS_LOOPBACK`
-//! flag at CONNECT), the TUN interface, the caller's App-IDs, the server address and the messages that keep the
-//! computer on its link (`crate::link`), and a block-all on `ALE_AUTH_CONNECT_V4`/`_V6` (the egress kill switch); it
-//! has no resolver permit. What goes to multicast and broadcast addresses it blocks a second time, packet by packet.
+//! flag at CONNECT, and by the interface, which alone matches multicast), the TUN interface, the caller's App-IDs, the
+//! server address and the messages that keep the computer on its link (`crate::link`), and a block-all on
+//! `ALE_AUTH_CONNECT_V4`/`_V6` (the egress kill switch); it has no resolver permit. What goes to multicast and broadcast
+//! addresses it blocks a second time, packet by packet.
 //! The transient cover (`build_cover_spec`) has permits for loopback and the server address, optionally one more scoped
 //! to `RESOLVER_PERMIT_PORT` that lets a plugin's ECH-config fetch through (see `Routing::install_failclosed_cover`),
 //! and the block-all; it has no TUN or App-ID permit. In both, permits sit at `PERMIT_WEIGHT` and the block-all at
@@ -142,12 +143,14 @@ impl FilterLifetime {
 pub enum Condition {
     /// Match the WFP loopback flag (`FWP_CONDITION_FLAG_IS_LOOPBACK`).
     Loopback,
+    /// Match what goes by the loopback interface, multicast included.
+    LoopbackInterface,
     /// Match the loopback network by `FWPM_CONDITION_IP_REMOTE_ADDRESS` range: V4 is 127.0.0.0/8, V6 is ::1/128 (the
     /// carried `IpAddr` selects only the family). `IS_LOOPBACK` is not reliably set at either ALE layer in some
     /// elevated environments, so the flag permit alone leaves a loopback flow denied by block-all. At CONNECT the
     /// remote is the destination and at RECV_ACCEPT the peer, both loopback for a loopback flow, so one range matches
     /// on all four layers. At CONNECT it co-exists with the [`Condition::Loopback`] flag permit; at RECV_ACCEPT it is
-    /// the only matcher.
+    /// the only matcher. Multicast over loopback has the group as its remote: [`Condition::LoopbackInterface`] matches it.
     LoopbackNet(IpAddr),
     /// Match a single remote host address (`FWPM_CONDITION_IP_REMOTE_ADDRESS`).
     RemoteIp(IpAddr),
@@ -174,7 +177,7 @@ pub enum Condition {
 impl From<crate::link::Condition> for Condition {
     fn from(condition: crate::link::Condition) -> Self {
         match condition {
-            crate::link::Condition::Loopback => Condition::Loopback,
+            crate::link::Condition::LoopbackInterface => Condition::LoopbackInterface,
             crate::link::Condition::Group => Condition::Group,
             crate::link::Condition::Message(message) => Condition::Link(message),
         }
@@ -366,7 +369,8 @@ pub fn build_lockdown_spec(server_ip: IpAddr, tun_luid: u64, files: &[PathBuf]) 
 /// The loopback permits of a cover, under the kinds it has for them. `flag` and `net` are two matches for one connect:
 /// `IS_LOOPBACK` is not reliably set at ALE_AUTH_CONNECT in CI's elevated lane, and the connect's destination range
 /// classifies deterministically. A loopback connect is authorized at RECV_ACCEPT too, where the remote address is the
-/// peer; permitting only at CONNECT denies the accept side and breaks the loopback SOCKS5 data plane.
+/// peer; permitting only at CONNECT denies the accept side and breaks the loopback SOCKS5 data plane. Multicast over
+/// loopback matches none of these, and the standing cover permits it by [`entries`].
 fn loopback_permits(flag: KeyKind, net: KeyKind, accept: KeyKind) -> Vec<FilterSpec> {
     let of_family = |family| {
         let range = Condition::LoopbackNet(match family {
@@ -752,6 +756,7 @@ unsafe fn add_filter(
     let mut conditions: Vec<FWPM_FILTER_CONDITION0> = Vec::new();
     match &f.condition {
         Condition::Loopback => conditions.push(link::loopback()),
+        Condition::LoopbackInterface => conditions.push(link::loopback_interface()),
         // IP_REMOTE_ADDRESS against the loopback range (layer-independent). addr and mask are host byte order, like
         // the RemoteIp(V4) arm's `u32::from`.
         Condition::LoopbackNet(IpAddr::V4(_)) => {

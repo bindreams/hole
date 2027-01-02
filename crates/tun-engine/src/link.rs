@@ -179,8 +179,8 @@ pub enum Stage {
 /// What a filter of [`entries`] matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Condition {
-    /// A packet on loopback.
-    Loopback,
+    /// What goes by the loopback interface, which never leaves the computer.
+    LoopbackInterface,
     /// A packet to a multicast or broadcast address.
     Group,
     Message(LinkMessage),
@@ -204,10 +204,10 @@ impl Entry {
     }
 }
 
-/// The filters that a set which blocks all connects of `family` needs beside that block: they let the messages of the
-/// link out, and no other multicast or broadcast behind them. The connect layer answers once for all that a socket sends
-/// to such addresses within a few seconds, so after a permitted message any other from the same port would pass. Hence the
-/// second block and the second permits, packet by packet.
+/// The filters that a set which blocks all connects of `family` needs beside that block: they permit the loopback
+/// interface and the messages of the link, and no other multicast or broadcast behind these. The connect layer answers once
+/// for all that a socket sends to such addresses within a few seconds, so after a permitted one any other from the same port
+/// would pass. Hence the second block and the second permits, packet by packet.
 pub fn entries(family: Family) -> Vec<Entry> {
     let entry = |stage, action, condition| Entry {
         family,
@@ -215,13 +215,14 @@ pub fn entries(family: Family) -> Vec<Entry> {
         action,
         condition,
     };
-    let mut entries = vec![
-        entry(Stage::Packet, Action::Permit, Condition::Loopback),
-        entry(Stage::Packet, Action::Block, Condition::Group),
-    ];
-    for message in LINK_MESSAGES.iter().filter(|message| message.family() == family) {
+    let messages = LINK_MESSAGES.iter().filter(|message| message.family() == family);
+    let permits = [Condition::LoopbackInterface]
+        .into_iter()
+        .chain(messages.map(|message| Condition::Message(*message)));
+    let mut entries = vec![entry(Stage::Packet, Action::Block, Condition::Group)];
+    for condition in permits {
         for stage in [Stage::Connect, Stage::Packet] {
-            entries.push(entry(stage, Action::Permit, Condition::Message(*message)));
+            entries.push(entry(stage, Action::Permit, condition));
         }
     }
     entries

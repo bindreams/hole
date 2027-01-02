@@ -1,5 +1,6 @@
 //! What both WFP filter sets name their layers and match the link's messages with.
 
+use windows::Win32::NetworkManagement::IpHelper::IF_TYPE_SOFTWARE_LOOPBACK;
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
 use windows::Win32::Networking::WinSock::{NlatBroadcast, NlatMulticast};
 
@@ -89,6 +90,19 @@ pub(crate) fn message(message: &LinkMessage, masks: &mut Masks) -> Vec<FWPM_FILT
         }
     }
     conditions
+}
+
+/// Match what goes by the loopback interface, at any layer. Multicast over loopback does not carry the WFP loopback flag,
+/// and its remote address is the group's. The copy that a computer hears of its own multicast by another adapter has that
+/// adapter's type.
+pub(crate) fn loopback_interface() -> FWPM_FILTER_CONDITION0 {
+    let value = FWP_CONDITION_VALUE0 {
+        r#type: FWP_UINT32,
+        Anonymous: FWP_CONDITION_VALUE0_0 {
+            uint32: IF_TYPE_SOFTWARE_LOOPBACK,
+        },
+    };
+    equal(FWPM_CONDITION_INTERFACE_TYPE, value)
 }
 
 /// Match the WFP loopback flag.

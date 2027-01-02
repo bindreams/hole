@@ -48,8 +48,8 @@ permit may get a key of its own. Found alone, such a permit is no sign of a bloc
 
 ### Windows permits that stay after going back to an older release
 
-Releases after 0.7.2 add 14 permits to the kill switch on Windows: for the messages that keep a computer on its network,
-and for loopback packets ([Windows: filters and the boot
+Releases after 0.7.2 add 16 permits to the kill switch on Windows: for the messages that keep a computer on its network,
+and for the loopback interface ([Windows: filters and the boot
 window](../architecture/kill-switch-windows.md#messages-of-the-local-network)). 0.7.2 and older do not delete them. They
 stay when such a release is installed while the kill switch's block is in force, or when an update rolls back to it
 ([#1242](https://github.com/bindreams/hole/issues/1242)).

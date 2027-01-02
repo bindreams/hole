@@ -306,6 +306,7 @@ unsafe fn add_filter(engine: HANDLE, spec: &ConfineSpec, f: &FilterSpec) -> Resu
             });
         }
         Condition::LoopbackFlag => conditions.push(link::loopback()),
+        Condition::LoopbackInterface => conditions.push(link::loopback_interface()),
         // No protocol or port condition: a server on port 53 must not be
         // locked out of its own tunnel.
         Condition::RemoteIp(IpAddr::V4(v4)) => {
