@@ -78,8 +78,8 @@ pub const LINK_MESSAGES: &[LinkMessage] = &[
         to: 547,
         destinations: Destinations::V6(DHCPV6_SERVERS),
     },
-    // DHCPv4, client to server (RFC 2131, 4.1). A renewal goes to the server's own address first, and is broadcast
-    // before the lease ends if no answer came.
+    // DHCPv4, client to server (RFC 2131, 4.1 and 4.4.5). A renewal goes to the server's own address first, and is
+    // broadcast before the lease ends if no answer came.
     LinkMessage {
         protocol: UDP,
         from: 68,

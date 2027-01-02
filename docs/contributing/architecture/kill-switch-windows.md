@@ -74,8 +74,12 @@ Without the permits, under the kill switch:
 - after the network cable was out, the IPv6 router and addresses are gone, and a server on the local network is out of
   reach once its neighbor entry is gone.
 
+With them, a computer that restarts under the cover has its address and its router within 20 seconds of the start of Windows,
+boot-time twins included (measured in a virtual machine, January 2027).
+
 ARP needs no permit: the filters see IP traffic only. A DHCPv4 renewal goes to the DHCP server's own address first, which
-stays blocked. Windows then broadcasts it before the lease ends.
+stays blocked. A client that gets no answer broadcasts it before the lease ends
+([RFC 2131, section 4.4.5](https://www.rfc-editor.org/rfc/rfc2131#section-4.4.5)).
 
 The filter matches the destination because the firewall does not see the hop limit, which is what keeps most of the IPv6
 messages on the link. A router can have a global address set by hand, and Windows asks for it at that address, so types 135
